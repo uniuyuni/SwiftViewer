@@ -13,7 +13,7 @@ struct SidebarView: View {
                 if let folder = folder {
                     viewModel.openFolder(folder)
                 } else {
-                    viewModel.currentFolder = nil
+                    viewModel.closeFolder()
                 }
             }
         )
@@ -39,7 +39,18 @@ struct SidebarView: View {
         }
         .sheet(isPresented: $showCatalogManager) {
             CatalogManagerView(
-                selectedCatalog: $viewModel.currentCatalog, isImporting: viewModel.isImporting
+                selectedCatalog: Binding(
+                    get: { viewModel.currentCatalog },
+                    set: { catalog in
+                        if let catalog {
+                            if viewModel.currentCatalog != catalog {
+                                viewModel.selectCatalog(catalog)
+                            }
+                        } else {
+                            viewModel.currentCatalog = nil
+                        }
+                    }),
+                isImporting: viewModel.isImporting
             )
             .interactiveDismissDisabled(true)
         }
@@ -116,28 +127,34 @@ struct SidebarView: View {
 
     @ViewBuilder
     private var thumbnailStatusView: some View {
-        if thumbnailService.isGenerating {
-            VStack(spacing: 4) {
-                HStack {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.8)
-                    Text(thumbnailService.statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
+        if thumbnailService.isGenerating || thumbnailService.incompleteCount > 0
+            || thumbnailService.unavailablePreviewCount > 0 {
+            VStack(alignment: .leading, spacing: 4) {
+                if thumbnailService.isGenerating {
+                    Text("オフラインプレビューを作成中 · 残り \(thumbnailService.remainingCount) 件")
+                    ProgressView(value: thumbnailService.progress)
+                        .progressViewStyle(.linear)
                 }
-
-                // Always show progress bar if generating
-                ProgressView(value: thumbnailService.progress)
-                    .progressViewStyle(.linear)
-                    .frame(height: 2)
+                if thumbnailService.incompleteCount > 0 {
+                    Text("作成できなかったプレビュー \(thumbnailService.incompleteCount) 件")
+                }
+                if thumbnailService.unavailablePreviewCount > 0 {
+                    Text("元画像の接続待ち \(thumbnailService.unavailablePreviewCount) 件")
+                }
+                if !thumbnailService.isGenerating, thumbnailService.incompleteCount > 0 {
+                    Button("未作成分を再試行") { viewModel.checkForMetadataMismatches() }
+                }
             }
+            .font(.caption)
+            .foregroundStyle(.secondary)
             .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(.regularMaterial)
-            .overlay(
-                Rectangle().frame(height: 1).foregroundStyle(Color(nsColor: .separatorColor)),
-                alignment: .top)
+        } else if viewModel.currentCatalog != nil, thumbnailService.statusMessage == "Finished" {
+            Label("オフラインプレビューの作成完了", systemImage: "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(8)
         }
     }
 
@@ -235,8 +252,31 @@ struct CatalogSection: View {
 
             }
 
+            if viewModel.isImporting {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: viewModel.importProgress) {
+                        Text(viewModel.importStatusMessage)
+                    }
+                    Button("取り込みを中止") { viewModel.cancelCatalogImport() }
+                        .disabled(viewModel.importProgress >= 0.95)
+                }
+                .padding(.horizontal, 8)
+            } else if !viewModel.importStatusMessage.isEmpty {
+                Text(viewModel.importStatusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 8)
+            }
+
             Button(action: { viewModel.presentImportDialog() }) {
                 Label("Import...", systemImage: "square.and.arrow.down")
+            }
+            .padding(.leading)
+            .disabled(viewModel.currentCatalog == nil || viewModel.isImporting)
+            Button {
+                viewModel.presentLightroomImportDialog()
+            } label: {
+                Label("Lightroom Classic から取り込む…", systemImage: "square.and.arrow.down.on.square")
             }
             .padding(.leading)
             .disabled(viewModel.currentCatalog == nil || viewModel.isImporting)
@@ -643,7 +683,6 @@ struct SidebarListView: View {
         }
         .listStyle(.sidebar)
         .frame(minWidth: 200)
-        .navigationTitle(viewModel.headerTitle)
     }
 }
 

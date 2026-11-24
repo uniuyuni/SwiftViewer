@@ -22,6 +22,52 @@ final class MetadataFilteringTests: XCTestCase {
         context = nil
         persistenceController = nil
     }
+
+    func testAttributeFilterCanIncludeOppositeFormatInSameFolder() {
+        let jpg = FileItem(url: URL(fileURLWithPath: "/album/DSCF1000.JPG"), isDirectory: false, rating: 4)
+        let raf = FileItem(url: URL(fileURLWithPath: "/album/DSCF1000.RAF"), isDirectory: false)
+        let png = FileItem(url: URL(fileURLWithPath: "/album/DSCF1000.png"), isDirectory: false)
+        let movie = FileItem(url: URL(fileURLWithPath: "/album/DSCF1000.mov"), isDirectory: false)
+        let otherFolder = FileItem(url: URL(fileURLWithPath: "/other/DSCF1000.RAF"), isDirectory: false)
+        let items = [jpg, raf, png, movie, otherFolder]
+
+        viewModel.allFiles = items
+        viewModel.filterCriteria.minRating = 4
+        XCTAssertEqual(viewModel.fileItems.map(\.url), [jpg.url])
+        viewModel.filterCriteria.includeRawRGBPairs = true
+        XCTAssertEqual(Set(viewModel.fileItems.map(\.url)), [jpg.url, raf.url])
+
+        var rawMetadata = ExifMetadata()
+        rawMetadata.colorLabel = "Green"
+        rawMetadata.flagStatus = 1
+        rawMetadata.isFavorite = true
+        viewModel.metadataCache[raf.url] = rawMetadata
+        var criteria = FilterCriteria(colorLabel: "Green")
+        criteria.flagFilter = .pick
+        criteria.showOnlyFavorites = true
+        criteria.includeRawRGBPairs = true
+        viewModel.filterCriteria = criteria
+        XCTAssertEqual(Set(viewModel.fileItems.map(\.url)), [jpg.url, raf.url, png.url])
+
+        // 属性条件を別々のペア画像で満たしても一致させない。
+        viewModel.filterCriteria.minRating = 4
+        XCTAssertTrue(viewModel.fileItems.isEmpty)
+    }
+
+    func testAttributePairRespectsTextAndFileTypeFiltersOnDisplayedItem() {
+        let jpg = FileItem(url: URL(fileURLWithPath: "/album/DSCF1000.JPG"), isDirectory: false, rating: 4)
+        let raf = FileItem(url: URL(fileURLWithPath: "/album/DSCF1000.RAF"), isDirectory: false)
+        viewModel.allFiles = [jpg, raf]
+        var criteria = FilterCriteria(minRating: 4)
+        criteria.includeRawRGBPairs = true
+        criteria.searchText = ".raf"
+        criteria.selectedFileTypes = ["RAF"]
+        viewModel.filterCriteria = criteria
+        XCTAssertEqual(viewModel.fileItems.map(\.url), [raf.url])
+
+        viewModel.filterCriteria.showImages = false
+        XCTAssertTrue(viewModel.fileItems.isEmpty)
+    }
     
     // MARK: - Maker フィルタ
     

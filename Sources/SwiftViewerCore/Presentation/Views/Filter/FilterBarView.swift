@@ -35,17 +35,6 @@ struct FilterBarView: View {
                 Group {
                     if viewModel.filterTabSelection == 0 {
                         TextFilterView(viewModel: viewModel)
-                            .disabled(viewModel.isLoadingMetadata)
-                            .overlay {
-                                if viewModel.isLoadingMetadata {
-                                    HStack(spacing: 4) {
-                                        ProgressView().scaleEffect(0.6)
-                                        Text("Loading metadata...")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
                     } else if viewModel.filterTabSelection == 1 {
                         AttributeFilterView(viewModel: viewModel)
                             .disabled(viewModel.isLoadingMetadata)
@@ -119,7 +108,6 @@ struct AttributeFilterView: View {
                             .foregroundStyle(.orange)
                             .onTapGesture {
                                 viewModel.filterCriteria.minRating = (viewModel.filterCriteria.minRating == star) ? 0 : star
-                                viewModel.applyFilter()
                             }
                     }
                 }
@@ -145,7 +133,6 @@ struct AttributeFilterView: View {
                                 } else {
                                     viewModel.filterCriteria.colorLabel = color
                                 }
-                                viewModel.applyFilter()
                             }
                     }
                 }
@@ -160,7 +147,6 @@ struct AttributeFilterView: View {
                     get: { viewModel.filterCriteria.showOnlyFavorites },
                     set: {
                         viewModel.filterCriteria.showOnlyFavorites = $0
-                        viewModel.applyFilter()
                     }
                 )) {
                     Image(systemName: viewModel.filterCriteria.showOnlyFavorites ? "heart.fill" : "heart")
@@ -178,7 +164,6 @@ struct AttributeFilterView: View {
                     get: { viewModel.filterCriteria.flagFilter },
                     set: {
                         viewModel.filterCriteria.flagFilter = $0
-                        viewModel.applyFilter()
                     }
                 )) {
                     ForEach(FilterCriteria.FlagFilter.allCases, id: \.self) { flag in
@@ -197,7 +182,6 @@ struct AttributeFilterView: View {
                         get: { viewModel.filterCriteria.showImages },
                         set: {
                             viewModel.filterCriteria.showImages = $0
-                            viewModel.applyFilter()
                         }
                     )) {
                         Image(systemName: "photo")
@@ -209,7 +193,6 @@ struct AttributeFilterView: View {
                         get: { viewModel.filterCriteria.showVideos },
                         set: {
                             viewModel.filterCriteria.showVideos = $0
-                            viewModel.applyFilter()
                         }
                     )) {
                         Image(systemName: "video")
@@ -220,6 +203,12 @@ struct AttributeFilterView: View {
                 
                 Spacer()
             }
+
+            Toggle(isOn: $viewModel.filterCriteria.includeRawRGBPairs) {
+                Label("RAW/RGB ペアも表示", systemImage: "link")
+            }
+            .toggleStyle(.button)
+            .help("属性条件に一致した画像と、同じフォルダにある同名の RAW/RGB 画像を表示します")
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -349,7 +338,6 @@ struct DynamicMetadataColumn: View {
                         } else {
                             selection.wrappedValue.insert(item)
                         }
-                        viewModel.applyFilter()
                     }
                 }
             }

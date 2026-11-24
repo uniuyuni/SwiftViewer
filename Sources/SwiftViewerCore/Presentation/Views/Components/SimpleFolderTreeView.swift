@@ -217,11 +217,12 @@ struct SimpleFolderNodeView: View {
     private func loadSubfolders() {
         Task {
             // Add a timeout to prevent infinite spinner
-            let task = Task {
-                // FileSystemService methods are now nonisolated (synchronous but thread-safe for reads)
-                let items = FileSystemService.shared.getContentsOfDirectory(at: folder.url)
-                let folders = items.filter { $0.isDirectory }
+            let url = folder.url
+            let task = Task.detached(priority: .userInitiated) {
+                let folders = FileSystemService.shared.getSubfolders(at: url)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.subfolders = folders
                 }
             }

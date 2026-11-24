@@ -50,6 +50,8 @@ final class RegressionTests: XCTestCase {
     }
     
     func testCatalogDeletion_RemovesThumbnails() throws {
+        let restoreCache = try useTemporaryThumbnailCache()
+        defer { restoreCache() }
         // Setup Core Data
         let context = PersistenceController.shared.container.viewContext
         let repository = CatalogRepository(context: context)
@@ -79,6 +81,8 @@ final class RegressionTests: XCTestCase {
     }
     
     func testFolderRemoval_RemovesThumbnails() throws {
+        let restoreCache = try useTemporaryThumbnailCache()
+        defer { restoreCache() }
         // Setup Core Data
         let context = PersistenceController.shared.container.viewContext
         let repository = CatalogRepository(context: context)
@@ -119,6 +123,18 @@ final class RegressionTests: XCTestCase {
         
         // Verify Thumbnail is gone
         XCTAssertFalse(FileManager.default.fileExists(atPath: thumbURL.path), "Thumbnail should be deleted after folder removal")
+    }
+
+    private func useTemporaryThumbnailCache() throws -> () -> Void {
+        let service = ThumbnailCacheService.shared
+        let previous = service.cachePath(for: UUID()).deletingLastPathComponent()
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        service.updateCacheDirectory(to: temporary)
+        return {
+            service.updateCacheDirectory(to: previous)
+            try? FileManager.default.removeItem(at: temporary)
+        }
     }
 }
 

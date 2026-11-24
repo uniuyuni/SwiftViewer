@@ -1,25 +1,73 @@
 import XCTest
 @testable import SwiftViewerCore
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 /// デュアルレイヤーキャッシング戦略の包括的なテスト
 /// メモリキャッシュ（NSCache）とディスクキャッシュの動作を検証します
 @MainActor
 final class CachingStrategyTests: XCTestCase {
     
+    private var previousDirectory: URL?
+    private var temporaryCache: URL?
+
     override func setUpWithError() throws {
         UserDefaults.standard.removeObject(forKey: "filterCriteria")
-        // テスト前にキャッシュをクリア
         ImageCacheService.shared.clearCache()
-        ThumbnailCacheService.shared.clearCache()
+        let cache = ThumbnailCacheService.shared
+        previousDirectory = cache.directory
+        let directory = try makeTemporaryCatalogTestDirectory()
+        temporaryCache = directory
+        cache.updateCacheDirectory(to: directory)
     }
-    
+
     override func tearDownWithError() throws {
-        // テスト後にキャッシュをクリア
         ImageCacheService.shared.clearCache()
-        ThumbnailCacheService.shared.clearCache()
+        if let previousDirectory { ThumbnailCacheService.shared.updateCacheDirectory(to: previousDirectory) }
+        if let temporaryCache { try FileManager.default.removeItem(at: temporaryCache) }
     }
-    
+
+    private func bitmap(width: Int, height: Int) throws -> NSImage {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        return NSImage(cgImage: try XCTUnwrap(context.makeImage()), size: NSSize(width: width, height: height))
+    }
+
+    func testDetailPreviewUsesOriginalAndFallsBackToCatalogWhenOffline() async throws {
+        let directory = try XCTUnwrap(temporaryCache)
+        let url = directory.appendingPathComponent("portrait.jpg")
+        let source = try bitmap(width: 2400, height: 1600)
+        let pixels = try XCTUnwrap(source.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, pixels, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+
+        let revision = Date()
+        let uuid = UUID()
+        let item = FileItem(url: url, isDirectory: false, uuid: uuid, modificationDate: revision)
+        let generator = ThumbnailGenerator.shared
+        let thumbnail = try bitmap(width: 80, height: 120)
+        XCTAssertTrue(ThumbnailCacheService.shared.saveThumbnail(image: thumbnail, for: uuid))
+
+        let original = await generator.resolveDetailImage(for: item, previewSide: 1600)
+        XCTAssertFalse(original.offline)
+        XCTAssertEqual(original.image?.size, CGSize(width: 1600, height: 2400))
+        let reopened = await generator.resolveDetailImage(for: item, previewSide: 1600)
+        XCTAssertTrue(original.image === reopened.image)
+        let changed = FileItem(url: url, isDirectory: false, uuid: uuid, modificationDate: revision.addingTimeInterval(1))
+        let refreshed = await generator.resolveDetailImage(for: changed, previewSide: 1600)
+        XCTAssertNotNil(refreshed.image)
+        XCTAssertFalse(original.image === refreshed.image)
+
+        try FileManager.default.removeItem(at: url)
+        let fallback = await generator.resolveDetailImage(for: item, previewSide: 1600)
+        XCTAssertTrue(fallback.offline)
+        XCTAssertEqual(fallback.image?.size, CGSize(width: 80, height: 120))
+    }
+
     // MARK: - メモリキャッシュ（ImageCacheService）
     
     func testMemoryCache_SaveAndRetrieve() {
@@ -76,12 +124,14 @@ final class CachingStrategyTests: XCTestCase {
     
     func testDiskCache_SaveAndRetrieve() throws {
         let uuid = UUID()
-        let testImage = NSImage(size: NSSize(width: 200, height: 200))
+        let testImage = try bitmap(width: 200, height: 200)
         
         // ディスクに保存
-        try ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid)
+        XCTAssertTrue(ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid))
         
-        // ディスクから読み取り
+        let cache = ThumbnailCacheService.shared
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cache.cachePath(for: uuid).path))
+        cache.updateCacheDirectory(to: cache.directory)
         let retrieved = ThumbnailCacheService.shared.loadThumbnail(for: uuid)
         
         XCTAssertNotNil(retrieved, "ディスクキャッシュから読み取れる")
@@ -98,10 +148,10 @@ final class CachingStrategyTests: XCTestCase {
     
     func testDiskCache_Delete() throws {
         let uuid = UUID()
-        let testImage = NSImage(size: NSSize(width: 150, height: 150))
+        let testImage = try bitmap(width: 150, height: 150)
         
         // 保存
-        try ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid)
+        XCTAssertTrue(ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid))
         XCTAssertNotNil(ThumbnailCacheService.shared.loadThumbnail(for: uuid))
         
         // 削除
@@ -114,11 +164,11 @@ final class CachingStrategyTests: XCTestCase {
     func testDiskCache_ClearAll() throws {
         let uuid1 = UUID()
         let uuid2 = UUID()
-        let testImage = NSImage(size: NSSize(width: 100, height: 100))
+        let testImage = try bitmap(width: 100, height: 100)
         
         // 複数保存
-        try ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid1)
-        try ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid2)
+        XCTAssertTrue(ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid1))
+        XCTAssertTrue(ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid2))
         
         XCTAssertNotNil(ThumbnailCacheService.shared.loadThumbnail(for: uuid1))
         XCTAssertNotNil(ThumbnailCacheService.shared.loadThumbnail(for: uuid2))
@@ -174,9 +224,9 @@ final class CachingStrategyTests: XCTestCase {
     
     func testConcurrentAccess_DiskCache() async throws {
         let uuid = UUID()
-        let testImage = NSImage(size: NSSize(width: 100, height: 100))
+        let testImage = try bitmap(width: 100, height: 100)
         
-        try ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid)
+        XCTAssertTrue(ThumbnailCacheService.shared.saveThumbnail(image: testImage, for: uuid))
         
         // 並行読み取り
         async let read1 = Task { ThumbnailCacheService.shared.loadThumbnail(for: uuid) }
@@ -193,9 +243,9 @@ final class CachingStrategyTests: XCTestCase {
     func testDiskCache_LargeImage() throws {
         let uuid = UUID()
         // 大きな画像（2000x2000）
-        let largeImage = NSImage(size: NSSize(width: 2000, height: 2000))
+        let largeImage = try bitmap(width: 2000, height: 2000)
         
-        try ThumbnailCacheService.shared.saveThumbnail(image: largeImage, for: uuid)
+        XCTAssertTrue(ThumbnailCacheService.shared.saveThumbnail(image: largeImage, for: uuid))
         
         let retrieved = ThumbnailCacheService.shared.loadThumbnail(for: uuid)
         XCTAssertNotNil(retrieved, "大きな画像も保存・取得可能")

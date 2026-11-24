@@ -1,6 +1,6 @@
 import Foundation
 
-struct FilterCriteria: Codable {
+struct FilterCriteria: Codable, Equatable {
     var minRating: Int = 0
     var colorLabel: String?
     var showImages: Bool = true
@@ -8,6 +8,7 @@ struct FilterCriteria: Codable {
     var searchText: String = ""
     var showOnlyFavorites: Bool = false
     var flagFilter: FlagFilter = .all
+    var includeRawRGBPairs = false
     
     enum FlagFilter: String, CaseIterable, Codable {
         case all = "All"
@@ -45,12 +46,15 @@ struct FilterCriteria: Codable {
         var id: String { rawValue }
     }
     
+    var hasAttributeSelection: Bool {
+        minRating > 0 || colorLabel != nil || showOnlyFavorites || flagFilter != .all
+    }
+
     var isActive: Bool {
-        minRating > 0 || colorLabel != nil || !showImages || !showVideos || !searchText.isEmpty ||
+        hasAttributeSelection || !showImages || !showVideos || !searchText.isEmpty ||
         !selectedMakers.isEmpty || !selectedCameras.isEmpty || !selectedLenses.isEmpty || !selectedISOs.isEmpty ||
         !selectedDates.isEmpty || !selectedFileTypes.isEmpty || !selectedShutterSpeeds.isEmpty ||
-        !selectedApertures.isEmpty || !selectedFocalLengths.isEmpty ||
-        showOnlyFavorites || flagFilter != .all
+        !selectedApertures.isEmpty || !selectedFocalLengths.isEmpty
     }
     
     // MARK: - Codable Implementation with Default Fallback for new properties
@@ -80,11 +84,11 @@ struct FilterCriteria: Codable {
         selectedApertures.removeAll()
         selectedFocalLengths.removeAll()
         
-        // PRESERVE: visibleColumns, showImages, showVideos
+        // 表示設定はフォルダを切り替えても維持する。
     }
     
     enum CodingKeys: String, CodingKey {
-        case minRating, colorLabel, showImages, showVideos, searchText, showOnlyFavorites, flagFilter
+        case minRating, colorLabel, showImages, showVideos, searchText, showOnlyFavorites, flagFilter, includeRawRGBPairs
         case selectedMakers, selectedCameras, selectedLenses, selectedISOs, selectedDates, selectedFileTypes, selectedShutterSpeeds, selectedApertures, selectedFocalLengths
         case visibleColumns
     }
@@ -99,6 +103,7 @@ struct FilterCriteria: Codable {
         searchText = try container.decodeIfPresent(String.self, forKey: .searchText) ?? ""
         showOnlyFavorites = try container.decodeIfPresent(Bool.self, forKey: .showOnlyFavorites) ?? false
         flagFilter = try container.decodeIfPresent(FlagFilter.self, forKey: .flagFilter) ?? .all
+        includeRawRGBPairs = try container.decodeIfPresent(Bool.self, forKey: .includeRawRGBPairs) ?? false
         
         selectedMakers = try container.decodeIfPresent(Set<String>.self, forKey: .selectedMakers) ?? []
         selectedCameras = try container.decodeIfPresent(Set<String>.self, forKey: .selectedCameras) ?? []
@@ -122,6 +127,7 @@ struct FilterCriteria: Codable {
         try container.encode(searchText, forKey: .searchText)
         try container.encode(showOnlyFavorites, forKey: .showOnlyFavorites)
         try container.encode(flagFilter, forKey: .flagFilter)
+        try container.encode(includeRawRGBPairs, forKey: .includeRawRGBPairs)
         
         try container.encode(selectedMakers, forKey: .selectedMakers)
         try container.encode(selectedCameras, forKey: .selectedCameras)

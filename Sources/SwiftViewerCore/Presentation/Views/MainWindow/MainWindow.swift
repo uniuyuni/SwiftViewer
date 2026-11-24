@@ -2,6 +2,11 @@ import SwiftUI
 
 public struct MainWindow: View {
     @StateObject private var viewModel = MainViewModel()
+    @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
+
+    private var showsOnlyFiles: Bool {
+        filesOnlyWithSidebar && !viewModel.isFullScreen && viewModel.columnVisibility != .detailOnly
+    }
 
     
     public init() {}
@@ -9,7 +14,7 @@ public struct MainWindow: View {
     public var body: some View {
         mainContent
             .task {
-                await viewModel.loadRootFolders()
+                await viewModel.loadRootFolders(restoreSelection: true)
             }
             // Global Quick Look Shortcut
             .background(
@@ -96,20 +101,31 @@ public struct MainWindow: View {
     }
 
     private var contentView: some View {
-        splitView
-            .modifier(MainViewModifiers(viewModel: viewModel))
+        VStack(spacing: 0) {
+            let url = viewModel.selectedFiles.count == 1 ? viewModel.selectedFiles.first?.url : nil
+            FilePathBar(title: url?.path ?? viewModel.headerTitle, url: url)
+            splitView
+        }
+            .modifier(HideWindowToolbarTitle())
             .frame(minWidth: 900, minHeight: 600)
             .background {
                 hiddenControls
             }
             .toolbar {
-                ToolbarItemGroup(placement: .navigation) {
-                    Button(action: { viewModel.toggleInspector() }) {
-                        Label("Inspector", systemImage: "info.circle")
+                ToolbarItem(placement: .navigation) {
+                    ToolbarControl { mode in
+                        Button(action: { viewModel.toggleInspector() }) {
+                            ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
+                        }
+                        .disabled(showsOnlyFiles)
                     }
-                    
-                    Button(action: { viewModel.isPreviewVisible.toggle() }) {
-                        Label("Preview", systemImage: "eye")
+                }
+                ToolbarItem(placement: .navigation) {
+                    ToolbarControl { mode in
+                        Button(action: { viewModel.isPreviewVisible.toggle() }) {
+                            ToolbarActionLabel("Preview", systemImage: "eye", mode: mode)
+                        }
+                        .disabled(showsOnlyFiles)
                     }
                 }
             }
@@ -159,10 +175,11 @@ public struct MainWindow: View {
                 // Full Screen Mode: Only Detail View (and Inspector if toggled)
                 DetailView(viewModel: viewModel)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if showsOnlyFiles {
+                GridView(viewModel: viewModel)
             } else {
                 PersistentSplitView(
                     autosaveName: "MainSplitView",
-                    isVertical: true,
                     hideSecondPane: !viewModel.isPreviewVisible
                 ) {
                     GridView(viewModel: viewModel)
@@ -171,7 +188,7 @@ public struct MainWindow: View {
                 }
             }
             
-            if viewModel.isInspectorVisible {
+            if viewModel.isInspectorVisible && !showsOnlyFiles {
                 Rectangle()
                     .fill(Color(nsColor: .separatorColor))
                     .frame(width: 1)
@@ -314,11 +331,51 @@ public struct MainWindow: View {
     }
 }
 
+private struct HideWindowToolbarTitle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.toolbar(removing: .title)
+        } else {
+            content.navigationTitle("")
+        }
+    }
+}
+
+private struct FilePathBar: View {
+    let title: String
+    let url: URL?
+
+    var body: some View {
+        GeometryReader { geometry in
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(title)
+                .contentShape(Rectangle())
+                .contextMenu {
+                    if let url { FilePathMenuItems(url: url) }
+                }
+                .frame(maxWidth: geometry.size.width * 0.8, alignment: .leading)
+                .frame(maxHeight: .infinity)
+                .padding(.leading, 14)
+        }
+        .frame(height: 26)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+}
+
 struct MainWindowAlerts: ViewModifier {
     @ObservedObject var viewModel: MainViewModel
     
     func body(content: Content) -> some View {
         content
+            .alert("エラー", isPresented: $viewModel.showError) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(viewModel.errorMessage)
+            }
             .alert("Move Files", isPresented: $viewModel.showMoveFilesConfirmation) {
                 Button("Move", role: .destructive) {
                     viewModel.confirmMoveFiles()
@@ -375,27 +432,5 @@ struct MainWindowAlerts: ViewModifier {
                     Text("Scanning...")
                 }
             }
-    }
-}
-
-
-
-struct MainViewModifiers: ViewModifier {
-    @ObservedObject var viewModel: MainViewModel
-    
-    func body(content: Content) -> some View {
-        content
-            .onChange(of: viewModel.currentFolder) { _, newFolder in
-                if let folder = newFolder {
-                    viewModel.openFolder(folder)
-                }
-            }
-            .onChange(of: viewModel.currentCatalog) { _, newCatalog in
-                if let catalog = newCatalog {
-                    viewModel.openCatalog(catalog)
-                }
-            }
-            .onChange(of: viewModel.filterCriteria.minRating) { _, _ in viewModel.applyFilter() }
-            .onChange(of: viewModel.filterCriteria.colorLabel) { _, _ in viewModel.applyFilter() }
     }
 }

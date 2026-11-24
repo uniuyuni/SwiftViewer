@@ -11,6 +11,14 @@ public protocol MediaRepositoryProtocol {
 
 public class MediaRepository: MediaRepositoryProtocol {
     private let context: NSManagedObjectContext
+    private static let importWriter = CatalogImportWriter()
+
+    private actor CatalogImportWriter {
+        func write<T>(in context: NSManagedObjectContext, _ changes: () throws -> T) throws -> T {
+            try Task.checkCancellation()
+            return try context.performAndWait(changes)
+        }
+    }
     
     public init(context: NSManagedObjectContext = PersistenceController.shared.container.viewContext) {
         self.context = context
@@ -92,191 +100,291 @@ public class MediaRepository: MediaRepositoryProtocol {
     
     // New method for background import
     public func importMediaItems(from urls: [URL], to catalogID: NSManagedObjectID, progress: (@Sendable (Double) -> Void)? = nil) async throws -> [NSManagedObjectID] {
-        let container = PersistenceController.shared.container
-        let allowedExtensions = FileConstants.allAllowedExtensions
-        
-        if Task.isCancelled { throw CancellationError() }
+        try await importMediaItems(from: urls, migration: nil, to: catalogID, progress: progress)
+    }
+
+    func importLightroomCatalog(
+        at url: URL, to catalogID: NSManagedObjectID, progress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> [NSManagedObjectID] {
+        let export: LightroomCatalogExport
+        do {
+            export = try JSONDecoder().decode(LightroomCatalogExport.self, from: Data(contentsOf: url, options: .mappedIfSafe))
+        } catch {
+            throw LightroomCatalogExport.ImportError.invalid("Lightroom Classic プラグインが書き出した JSON を指定してください。")
+        }
+        try export.validate()
+        return try await importMediaItems(from: [], migration: export, to: catalogID, progress: progress)
+    }
+
+    private func importMediaItems(
+        from urls: [URL], migration: LightroomCatalogExport?, to catalogID: NSManagedObjectID,
+        progress: (@Sendable (Double) -> Void)?
+    ) async throws -> [NSManagedObjectID] {
+        let coordinator = context.performAndWait { context.persistentStoreCoordinator }
+        guard let coordinator, catalogID.persistentStore?.persistentStoreCoordinator === coordinator else {
+            throw NSError(domain: "MediaRepository", code: 404, userInfo: [
+                NSLocalizedDescriptionKey: "取り込み先のカタログが見つかりません。"
+            ])
+        }
+        try Task.checkCancellation()
         progress?(0.05)
-        
-        // 1. Scan files (I/O) - Can be done in parallel
-        // We'll do a simple scan first
-        let filesToImport = scanFiles(from: urls, allowedExtensions: Set(allowedExtensions))
-        
-        if Task.isCancelled { throw CancellationError() }
+        let extensions = Set(FileConstants.allAllowedExtensions)
+        var migrationPhotos: [URL: LightroomCatalogExport.Photo] = [:]
+        let files: [URL]
+        if let migration {
+            for photo in migration.photos {
+                let url = URL(fileURLWithPath: photo.path).standardizedFileURL
+                guard extensions.contains(url.pathExtension.lowercased()), migrationPhotos[url] == nil else { continue }
+                migrationPhotos[url] = photo
+            }
+            files = Array(migrationPhotos.keys)
+        } else {
+            files = scanFiles(from: urls, allowedExtensions: extensions)
+        }
+        let exportedPhotos = migrationPhotos
+        try Task.checkCancellation()
+
+        let bgContext = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+        bgContext.persistentStoreCoordinator = coordinator
+        bgContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+
+        let existing = try await bgContext.perform {
+            try Self.existingPaths(in: bgContext, catalogID: catalogID, candidates: files)
+        }
+        let filesToImport = files.filter { !existing.contains($0.path) }
         progress?(0.1)
-        
-        if filesToImport.isEmpty {
-            progress?(1.0)
+        guard !filesToImport.isEmpty || !(migration?.collections.isEmpty ?? true) else {
+            progress?(1)
             return []
         }
-        
-        // 2. Read Exif Data (Async I/O)
-        // We do this BEFORE entering the Core Data context to avoid blocking the DB thread
-        // We can split this into chunks for progress
-        let totalFiles = Double(filesToImport.count)
-        var exifDataMap: [URL: ExifMetadata] = [:]
-        
-        // Chunk size for progress updates
-        let chunkSize = 50
-        // let chunks = filesToImport.chunked(into: chunkSize)
-        
-        var processedCount = 0
-        
-        for i in stride(from: 0, to: filesToImport.count, by: chunkSize) {
-            if Task.isCancelled { throw CancellationError() }
-            
-            let end = min(i + chunkSize, filesToImport.count)
-            let chunk = Array(filesToImport[i..<end])
-            
-            let chunkMap = await ExifReader.shared.readExifBatch(from: chunk)
-            exifDataMap.merge(chunkMap) { (_, new) in new }
-            
-            processedCount += chunk.count
-            let currentProgress = 0.1 + (0.7 * (Double(processedCount) / totalFiles)) // 10% to 80%
-            progress?(currentProgress)
+
+        let imageURLs = filesToImport.filter {
+            FileConstants.allowedImageExtensions.contains($0.pathExtension.lowercased())
+                && (migration == nil || FileManager.default.fileExists(atPath: $0.path))
         }
-        
-        if Task.isCancelled { throw CancellationError() }
-        
-        // 3. Write to DB (Core Data)
-        // Use newBackgroundContext and await perform to ensure we wait for completion
-        let bgContext = container.newBackgroundContext()
-        bgContext.automaticallyMergesChangesFromParent = true
-        bgContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-        
-        let result: [NSManagedObjectID] = try await bgContext.perform {
-            if Task.isCancelled { throw CancellationError() }
+        let exifDataMap = try await Self.readImportMetadata(for: imageURLs, progress: progress)
+        try Task.checkCancellation()
+
+        let cancellation = ImportCancellation()
+        let result = try await withTaskCancellationHandler {
+            try await Self.importWriter.write(in: bgContext) {
+                try cancellation.check()
+                guard let catalog = try bgContext.existingObject(with: catalogID) as? Catalog,
+                      !catalog.isDeleted else { throw CocoaError(.managedObjectReferentialIntegrity) }
+                // 同じカタログへの並行取り込みが先に保存した写真を再確認する。
+                let existingPaths = try Self.existingPaths(in: bgContext, catalogID: catalogID, candidates: filesToImport)
+
+                var savedCount = 0
             
-            guard let catalog = bgContext.object(with: catalogID) as? Catalog else { return [] }
+                var importedItems: [MediaItem] = []
+                var migratedItems: [String: MediaItem] = [:]
             
-            // Fetch existing paths to prevent duplicates
-            let existingPathsRequest: NSFetchRequest<NSFetchRequestResult> = MediaItem.fetchRequest()
-            existingPathsRequest.predicate = NSPredicate(format: "catalog == %@ AND originalPath IN %@", catalog, filesToImport.map { $0.path })
-            existingPathsRequest.resultType = .dictionaryResultType
-            existingPathsRequest.propertiesToFetch = ["originalPath"]
-            
-            let existingResults = try? bgContext.fetch(existingPathsRequest) as? [[String: String]]
-            let existingPathSet = Set(existingResults?.compactMap { $0["originalPath"] } ?? [])
-            
-            var savedCount = 0
-            
-            var importedItems: [MediaItem] = []
-            
-            for (_, url) in filesToImport.enumerated() {
-                if Task.isCancelled { throw CancellationError() }
-                
-                if existingPathSet.contains(url.path) {
-                    continue // Skip existing
-                }
-                
-                let item = MediaItem(context: bgContext)
-                item.id = UUID()
-                item.originalPath = url.path
-                item.fileName = url.lastPathComponent
-                item.catalog = catalog
-                item.importDate = Date()
-                item.modifiedDate = Date() // Default to now, update from attributes
-                item.fileExists = FileManager.default.fileExists(atPath: url.path)
-                
-                // Basic attributes
-                if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) {
-                    item.fileSize = (attributes[.size] as? Int64) ?? 0
-                    item.captureDate = (attributes[.creationDate] as? Date) ?? item.captureDate
-                    if let modDate = attributes[.modificationDate] as? Date {
-                        item.modifiedDate = modDate
+                for (index, url) in filesToImport.enumerated() {
+                    if index.isMultiple(of: 500) {
+                        try cancellation.check()
+                        progress?(0.8 + 0.15 * Double(index) / Double(filesToImport.count))
                     }
-                }
+                    guard !existingPaths.contains(url.path) else { continue }
                 
-                item.colorLabel = FileSystemService.shared.getColorLabel(from: url)
+                    let item = MediaItem(context: bgContext)
+                    item.id = UUID()
+                    item.originalPath = url.path
+                    item.fileName = url.lastPathComponent
+                    item.catalog = catalog
+                    item.importDate = Date()
+                    let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+                    item.fileExists = attributes != nil
+                    item.fileSize = (attributes?[.size] as? Int64) ?? 0
+                    item.captureDate = attributes?[.creationDate] as? Date
+                    item.modifiedDate = (attributes?[.modificationDate] as? Date) ?? Date()
+                    item.colorLabel = exifDataMap[url]?.colorLabel ?? FileSystemService.shared.getColorLabel(from: url)
                 
-                // Determine type
-                let ext = url.pathExtension.lowercased()
-                if FileConstants.allowedVideoExtensions.contains(ext) {
-                    item.mediaType = "video"
-                } else {
-                    item.mediaType = "image"
+                    // Determine type
+                    let ext = url.pathExtension.lowercased()
+                    if FileConstants.allowedVideoExtensions.contains(ext) {
+                        item.mediaType = "video"
+                    } else {
+                        item.mediaType = "image"
                     
-                    // Use pre-loaded EXIF
-                    if let metadata = exifDataMap[url] {
-                        // Map Item Level Metadata
-                        item.rating = Int16(metadata.rating ?? 0)
-                        item.colorLabel = metadata.colorLabel
-                        item.isFavorite = metadata.isFavorite ?? false
-                        item.flagStatus = Int16(metadata.flagStatus ?? 0)
-                        
-                        let exif = ExifData(context: bgContext)
-                        exif.id = UUID()
-                        exif.cameraMake = metadata.cameraMake
-                        exif.cameraModel = metadata.cameraModel
-                        exif.lensMake = metadata.lensMake
-                        exif.lensModel = metadata.lensModel
-                        exif.focalLength = metadata.focalLength ?? 0
-                        exif.aperture = metadata.aperture ?? 0
-                        exif.shutterSpeed = metadata.shutterSpeed
-                        exif.iso = Int32(metadata.iso ?? 0)
-                        exif.dateTimeOriginal = metadata.dateTimeOriginal
-                        
-                        // Extended Fields
-                        exif.software = metadata.software
-                        exif.meteringMode = metadata.meteringMode
-                        exif.flash = metadata.flash
-                        exif.whiteBalance = metadata.whiteBalance
-                        exif.exposureProgram = metadata.exposureProgram
-                        exif.exposureCompensation = metadata.exposureCompensation ?? 0.0
-                        
-                        // New Fields
-                        exif.brightnessValue = metadata.brightnessValue ?? 0.0
-                        exif.exposureBias = metadata.exposureBias ?? 0.0
-                        exif.serialNumber = metadata.serialNumber
-                        exif.title = metadata.title
-                        exif.caption = metadata.caption
-                        exif.latitude = metadata.latitude ?? 0.0
-                        exif.longitude = metadata.longitude ?? 0.0
-                        exif.altitude = metadata.altitude ?? 0.0
-                        exif.imageDirection = metadata.imageDirection ?? 0.0
-                        
-                        if let raw = metadata.rawProps {
-                            exif.rawProps = try? JSONSerialization.data(withJSONObject: raw, options: [])
+                        // Use pre-loaded EXIF
+                        if let metadata = exifDataMap[url] {
+                            Self.applyExifMetadata(metadata, to: item, in: bgContext)
                         }
-                        
-                        item.exifData = exif
-                        item.width = Int32(metadata.width ?? 0)
-                        item.height = Int32(metadata.height ?? 0)
-                        item.orientation = Int16(metadata.orientation ?? 1)
-                        
-                        if let date = metadata.dateTimeOriginal {
-                            item.captureDate = date
-                        }
+                    
+                        if item.fileExists { importedItems.append(item) }
                     }
-                    
-                    // Enqueue for background thumbnail generation
-                    importedItems.append(item)
+                    if let photo = exportedPhotos[url] {
+                        item.rating = Int16(min(max(photo.rating, 0), 5))
+                        item.colorLabel = photo.label
+                        item.flagStatus = Int16(min(max(photo.flag, -1), 1))
+                        migratedItems[url.path] = item
+                    }
+                    savedCount += 1
                 }
-                
-                savedCount += 1
-                if savedCount % 100 == 0 {
-                    if Task.isCancelled { throw CancellationError() }
-                    try? bgContext.save()
+
+                if let migration {
+                    try Self.importCollections(
+                        migration.collections, in: bgContext, catalog: catalog, newItems: migratedItems,
+                        supportedPaths: Set(files.map(\.path)))
                 }
+
+                try cancellation.check()
+                progress?(0.95)
+                if bgContext.hasChanges {
+                    try bgContext.save()
+                    print("カタログに \(savedCount) 件を保存しました。")
+                }
+                return importedItems.map(\.objectID)
             }
-            
-            if Task.isCancelled { throw CancellationError() }
-            
-            if bgContext.hasChanges {
-                try bgContext.save()
-                print("DEBUG: Import saved \(savedCount) items to Core Data.")
-            } else {
-                print("DEBUG: No changes to save in import.")
-            }
-            
-            // Return imported IDs for caller to handle thumbnails
-            return importedItems.map { $0.objectID }
+        } onCancel: {
+            cancellation.cancel()
         }
-        
-        progress?(1.0)
+        progress?(1)
         return result
     }
-    
+
+    static func applyExifMetadata(_ metadata: ExifMetadata, to item: MediaItem, in context: NSManagedObjectContext) {
+        item.rating = Int16(min(max(metadata.rating ?? 0, 0), 5))
+        item.colorLabel = metadata.colorLabel ?? item.colorLabel
+        item.isFavorite = metadata.isFavorite ?? false
+        item.flagStatus = Int16(metadata.flagStatus ?? 0)
+
+        let exif = item.exifData ?? ExifData(context: context)
+        if exif.id == nil { exif.id = UUID() }
+        exif.cameraMake = metadata.cameraMake
+        exif.cameraModel = metadata.cameraModel
+        exif.lensMake = metadata.lensMake
+        exif.lensModel = metadata.lensModel
+        exif.focalLength = metadata.focalLength ?? 0
+        exif.aperture = metadata.aperture ?? 0
+        exif.shutterSpeed = metadata.shutterSpeed
+        exif.iso = Int32(clamping: metadata.iso ?? 0)
+        exif.dateTimeOriginal = metadata.dateTimeOriginal
+
+        // Extended Fields
+        exif.software = metadata.software
+        exif.meteringMode = metadata.meteringMode
+        exif.flash = metadata.flash
+        exif.whiteBalance = metadata.whiteBalance
+        exif.exposureProgram = metadata.exposureProgram
+        exif.exposureCompensation = metadata.exposureCompensation ?? 0.0
+
+        // New Fields
+        exif.brightnessValue = metadata.brightnessValue ?? 0.0
+        exif.exposureBias = metadata.exposureBias ?? 0.0
+        exif.serialNumber = metadata.serialNumber
+        exif.title = metadata.title
+        exif.caption = metadata.caption
+        exif.latitude = metadata.latitude ?? 0.0
+        exif.longitude = metadata.longitude ?? 0.0
+        exif.altitude = metadata.altitude ?? 0.0
+        exif.imageDirection = metadata.imageDirection ?? 0.0
+
+        if let raw = metadata.rawProps {
+            exif.rawProps = try? JSONSerialization.data(withJSONObject: raw, options: [])
+        }
+
+        item.exifData = exif
+        item.width = Int32(clamping: metadata.width ?? 0)
+        item.height = Int32(clamping: metadata.height ?? 0)
+        item.orientation = Int16(clamping: metadata.orientation ?? 1)
+
+        if let date = metadata.dateTimeOriginal {
+            item.captureDate = date
+        }
+    }
+
+    private static func importCollections(
+        _ groups: [LightroomCatalogExport.Group], in context: NSManagedObjectContext,
+        catalog: Catalog, newItems: [String: MediaItem], supportedPaths: Set<String>
+    ) throws {
+        guard !groups.isEmpty else { return }
+        let request = MediaItem.fetchRequest()
+        request.predicate = NSPredicate(format: "catalog == %@", catalog)
+        var items = newItems
+        if supportedPaths.count > newItems.count {
+            for item in try context.fetch(request) {
+                guard let path = item.originalPath, supportedPaths.contains(path), items[path] == nil else { continue }
+                items[path] = item
+            }
+        }
+        let collectionRequest = NSFetchRequest<Collection>(entityName: "Collection")
+        collectionRequest.predicate = NSPredicate(format: "catalog == %@ AND type == %@", catalog, "regular")
+        var collections = Dictionary(
+            try context.fetch(collectionRequest).compactMap { item in item.name.map { ($0, item) } },
+            uniquingKeysWith: { first, _ in first })
+        for group in groups {
+            let name = group.name
+            let collection: Collection
+            if let existing = collections[name] {
+                collection = existing
+            } else {
+                collection = Collection(context: context)
+                collection.id = UUID()
+                collection.name = name
+                collection.type = "regular"
+                collection.catalog = catalog
+                collections[name] = collection
+            }
+            let members = group.paths.compactMap { items[URL(fileURLWithPath: $0).standardizedFileURL.path] }
+            collection.mutableSetValue(forKey: "mediaItems").addObjects(from: members)
+        }
+    }
+
+    private static func existingPaths(
+        in context: NSManagedObjectContext, catalogID: NSManagedObjectID, candidates: [URL]
+    ) throws -> Set<String> {
+        guard !candidates.isEmpty else { return [] }
+        let request = NSFetchRequest<NSDictionary>(entityName: "MediaItem")
+        if candidates.count <= 400 {
+            request.predicate = NSPredicate(format: "catalog == %@ AND originalPath IN %@", catalogID, candidates.map(\.path))
+        } else {
+            request.predicate = NSPredicate(format: "catalog == %@", catalogID)
+        }
+        request.resultType = .dictionaryResultType
+        request.propertiesToFetch = ["originalPath"]
+        return Set(try context.fetch(request).compactMap { $0["originalPath"] as? String })
+    }
+
+    private static func readImportMetadata(
+        for urls: [URL], progress: (@Sendable (Double) -> Void)?
+    ) async throws -> [URL: ExifMetadata] {
+        let chunks = urls.chunked(into: 200)
+        let workerCount = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+        return try await withThrowingTaskGroup(of: (Int, [URL: ExifMetadata]).self) { group in
+            var remaining = chunks.makeIterator()
+            for _ in 0..<workerCount {
+                guard let chunk = remaining.next() else { break }
+                group.addTask { (chunk.count, await ExifReader.shared.readExifBatch(from: chunk)) }
+            }
+            var metadata: [URL: ExifMetadata] = [:]
+            var completed = 0
+            while let (count, result) = try await group.next() {
+                try Task.checkCancellation()
+                completed += count
+                metadata.merge(result) { _, new in new }
+                progress?(0.1 + 0.7 * Double(completed) / Double(urls.count))
+                if let chunk = remaining.next() {
+                    group.addTask { (chunk.count, await ExifReader.shared.readExifBatch(from: chunk)) }
+                }
+            }
+            return metadata
+        }
+    }
+
+    private final class ImportCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.withLock { cancelled = true }
+        }
+
+        func check() throws {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+        }
+    }
+
     public func fetchMediaItems(in catalog: Catalog) throws -> [MediaItem] {
         let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
         request.predicate = NSPredicate(format: "catalog == %@", catalog)
@@ -302,25 +410,32 @@ public class MediaRepository: MediaRepositoryProtocol {
     
     private func scanFiles(from urls: [URL], allowedExtensions: Set<String>) -> [URL] {
         var filesToImport: [URL] = []
-        
+        var seenPaths = Set<String>()
+
+        func appendIfSupported(_ url: URL) {
+            guard allowedExtensions.contains(url.pathExtension.lowercased()),
+                  seenPaths.insert(url.path).inserted else { return }
+            filesToImport.append(url)
+        }
+
         for url in urls {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
-                if isDir.boolValue {
-                    if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
-                        for case let fileURL as URL in enumerator {
-                            let ext = fileURL.pathExtension.lowercased()
-                            if allowedExtensions.contains(ext) {
-                                filesToImport.append(fileURL)
-                            }
-                        }
-                    }
-                } else {
-                    let ext = url.pathExtension.lowercased()
-                    if allowedExtensions.contains(ext) {
-                        filesToImport.append(url)
+            guard !Task.isCancelled else { break }
+            let url = url.standardizedFileURL
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
+            if isDirectory.boolValue {
+                guard let enumerator = FileManager.default.enumerator(
+                    at: url, includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+                for case let fileURL as URL in enumerator {
+                    guard !Task.isCancelled else { break }
+                    if allowedExtensions.contains(fileURL.pathExtension.lowercased()),
+                        (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == false {
+                        appendIfSupported(fileURL.standardizedFileURL)
                     }
                 }
+            } else {
+                appendIfSupported(url)
             }
         }
         return filesToImport
@@ -329,7 +444,7 @@ public class MediaRepository: MediaRepositoryProtocol {
     // MARK: - Favorite and Flag Status
     
     public func updateFavorite(for items: [MediaItem], isFavorite: Bool) {
-        context.perform {
+        context.performAndWait {
             for item in items {
                 item.isFavorite = isFavorite
             }
@@ -338,7 +453,7 @@ public class MediaRepository: MediaRepositoryProtocol {
     }
     
     public func updateFlagStatus(for items: [MediaItem], status: Int16) {
-        context.perform {
+        context.performAndWait {
             for item in items {
                 item.flagStatus = status
                 // Also update legacy isFlagged for compatibility

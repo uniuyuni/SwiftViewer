@@ -44,7 +44,9 @@ class ExifReader {
     
     private let cache = NSCache<NSString, ExifMetadataWrapper>()
     
-    private init() {}
+    private init() {
+        cache.countLimit = 4_000
+    }
     
     private func log(_ message: String) {
         guard DocumentLogConfiguration.isEnabled else { return }
@@ -251,24 +253,14 @@ class ExifReader {
     }
 
     private func _readExif(from url: URL) -> ExifMetadata? {
-        // 1. Try ExifTool for ALL files (Robustness over speed)
-        // This ensures we get all extended metadata (Software, Metering, etc.) and XMP ratings
-        if let metadata = readExifUsingExifTool(from: url) {
-            return metadata
-        }
-        
-        // 2. Fallback to CGImageSource if ExifTool fails or is missing
-        print("ExifReader: ExifTool failed or missing for \(url.lastPathComponent). Falling back to CGImageSource.")
-        
-        // 2. Fallback to CGImageSource (Standard)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            print("ExifReader: CGImageSource creation failed for \(url.path)")
-            return nil
-        }
-        
-        return ExifReader.extractMetadata(from: source)
+        readExifUsingExifTool(from: url) ?? readImageProperties(from: url)
     }
-    
+
+    private func readImageProperties(from url: URL) -> ExifMetadata? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return Self.extractMetadata(from: source)
+    }
+
     // MARK: - ExifTool Integration
     
     // Explicitly list tags to ensure consistent behavior (Numeric vs String)
@@ -297,172 +289,101 @@ class ExifReader {
     
     func readExifBatch(from urls: [URL]) async -> [URL: ExifMetadata] {
         guard !urls.isEmpty else { return [:] }
-        
-        return await Task.detached(priority: .userInitiated) {
-            // Split into chunks to avoid command line length limits
-            let chunkSize = 50
-            var results: [URL: ExifMetadata] = [:]
-            
-            for chunk in urls.chunked(into: chunkSize) {
-                let chunkResults = self.readExifBatchChunk(from: chunk)
-                if chunkResults.isEmpty {
-                    // Fallback: Read individually if batch fails
-                    for url in chunk {
-                        if let meta = self.readExifSync(from: url) {
-                            results[url] = meta
-                        }
-                    }
+        let toolPath = getExifToolPath()
+        var results: [URL: ExifMetadata] = [:]
+
+        var chunks: [[URL]] = []
+        var next: [URL] = []
+        var pathBytes = 0
+        for url in urls {
+            let bytes = url.path.utf8.count + 1
+            if next.count == 200 || pathBytes + bytes > 96 * 1024 {
+                chunks.append(next)
+                next = []
+                pathBytes = 0
+            }
+            next.append(url)
+            pathBytes += bytes
+        }
+        if !next.isEmpty { chunks.append(next) }
+
+        for chunk in chunks {
+            guard !Task.isCancelled else { break }
+            var pending: [URL] = []
+            for url in chunk {
+                if let cached = cache.object(forKey: url.path as NSString) {
+                    results[url] = cached.metadata
                 } else {
-                    results.merge(chunkResults) { (_, new) in new }
+                    pending.append(url)
                 }
             }
-            
-            return results
-        }.value
-    }
-    
-    private func readExifBatchChunk(from urls: [URL]) -> [URL: ExifMetadata] {
-        log("ExifReader: Reading batch chunk of \(urls.count) files")
-        
-        guard let exifToolPath = getExifToolPath() else {
-            log("ExifReader: ExifTool not found for batch read")
-            return [:]
+            guard !pending.isEmpty else { continue }
+            let batch = toolPath.map { readExifWithTool(from: pending, toolPath: $0, structured: true) } ?? [:]
+            for url in pending {
+                guard !Task.isCancelled else { break }
+                if let metadata = batch[url.path] ?? readImageProperties(from: url) {
+                    results[url] = metadata
+                    cache.setObject(ExifMetadataWrapper(metadata: metadata), forKey: url.path as NSString)
+                }
+            }
+            await Task.yield()
         }
-        
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: exifToolPath)
-        var args = ["-j", "-struct"]
-        args.append(contentsOf: exifTags) // Use explicit tags
-        args.append(contentsOf: urls.map { $0.path })
-        process.arguments = args
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            
-            guard !data.isEmpty else {
-                log("ExifReader: Batch chunk returned empty data")
-                return [:]
-            }
-            
-            // Parse as Dictionary instead of Struct for flexibility
-            guard let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [[String: Any]] else {
-                log("ExifReader: Failed to parse JSON from ExifTool batch output")
-                return [:]
-            }
-            
-            var metadataMap: [URL: ExifMetadata] = [:]
-            
-            for output in json {
-                guard let sourceFile = output["SourceFile"] as? String else { continue }
-                let url = URL(fileURLWithPath: sourceFile)
-                
-                let meta = parseExifToolOutput(output)
-                metadataMap[url] = meta
-            }
-            
-            return metadataMap
-            
-        } catch {
-            log("ExifReader: Batch chunk failed with error: \(error)")
-            return [:]
-        }
+        return results
     }
-    
+
     private func getExifToolPath() -> String? {
-        // 1. Check standard locations
-        let paths = ["/usr/local/bin/exiftool", "/opt/homebrew/bin/exiftool", "/usr/bin/exiftool", "/opt/local/bin/exiftool"]
-        for path in paths {
-            if FileManager.default.fileExists(atPath: path) {
-                return path
-            }
-        }
-        
-        // 2. Check PATH environment variable
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            let searchPaths = pathEnv.components(separatedBy: ":")
-            for searchPath in searchPaths {
-                let fullPath = (searchPath as NSString).appendingPathComponent("exiftool")
-                if FileManager.default.fileExists(atPath: fullPath) {
-                    return fullPath
-                }
-            }
-        }
-        
-        // 3. Fallback: Try `which exiftool`
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-        process.arguments = ["exiftool"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        try? process.run()
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-             return path
-        }
-        
-        print("ExifReader: ExifTool NOT found in standard paths or PATH.")
-        return nil
+        let standardPaths = [
+            "/usr/local/bin/exiftool", "/opt/homebrew/bin/exiftool", "/usr/bin/exiftool", "/opt/local/bin/exiftool"
+        ]
+        let searchPaths = ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":").map {
+            URL(fileURLWithPath: String($0), isDirectory: true).appendingPathComponent("exiftool").path
+        } ?? []
+        return (standardPaths + searchPaths).first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     internal func readExifUsingExifTool(from url: URL) -> ExifMetadata? {
-        guard let exifToolPath = getExifToolPath() else {
-            log("ExifTool not found")
-            return nil
-        }
-        
+        guard let toolPath = getExifToolPath() else { return nil }
+        return readExifWithTool(from: [url], toolPath: toolPath, structured: false)[url.path]
+    }
+
+    private func readExifWithTool(
+        from urls: [URL], toolPath: String, structured: Bool
+    ) -> [String: ExifMetadata] {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: exifToolPath)
-        // Use explicit tags, NO -n (since we use # suffixes), NO -g
-        var args = ["-j"]
-        args.append(contentsOf: exifTags)
-        args.append(url.path)
-        process.arguments = args
-        process.environment = ProcessInfo.processInfo.environment // Inherit environment (PATH, etc.)
-        
+        process.executableURL = URL(fileURLWithPath: toolPath)
+        process.arguments = (structured ? ["-j", "-struct"] : ["-j"]) + exifTags + urls.map(\.path)
+
         let pipe = Pipe()
-        let errorPipe = Pipe() // Capture stderr
         process.standardOutput = pipe
-        process.standardError = errorPipe
-        
+        // 標準エラーのパイプが一杯になると、標準出力の読み取りが終了しなくなる。
+        process.standardError = FileHandle.nullDevice
+
         do {
             try process.run()
+            let timeout = DispatchWorkItem {
+                if process.isRunning { process.terminate() }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: timeout)
+            defer { timeout.cancel() }
+
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            
-            if !errorData.isEmpty {
-                if let errorString = String(data: errorData, encoding: .utf8) {
-                    log("ExifTool stderr for \(url.path): \(errorString)")
-                }
+            guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                return [:]
             }
-            
-            if !data.isEmpty {
-                // Parse as Dictionary instead of Struct for flexibility
-                if let json = try? JSONSerialization.jsonObject(with: data, options: []) as? [[String: Any]],
-                   let output = json.first {
-                    
-                    let meta = parseExifToolOutput(output)
-                    log("ExifReader: Successfully read metadata for \(url.path). Orientation: \(meta.orientation ?? -1)")
-                    return meta
-                }
+
+            var metadata: [String: ExifMetadata] = [:]
+            for row in rows {
+                guard row["Error"] == nil, let path = row["SourceFile"] as? String else { continue }
+                metadata[path] = parseExifToolOutput(row)
             }
-            
-            // If data was empty or parsing failed, log it
-            log("ExifTool returned empty or unparseable data for \(url.path)")
-            return nil
-            
+            return metadata
         } catch {
-            log("ExifTool failed: \(error)")
-            return nil
+            log("ExifTool からメタデータを取得できませんでした: \(error)")
+            return [:]
         }
     }
-    
+
     /// Robustly parse an ISO value from ExifTool output.
     /// Handles Int/Double, arrays (e.g. [0, 200]) and multi-value strings (e.g. "0 200"),
     /// returning the last positive integer. Zero/absent values yield nil (treated as Unknown).
@@ -651,13 +572,12 @@ class ExifReader {
         return formatter.date(from: dateString)
     }
     
-    private func formatShutterSpeed(_ time: Double) -> String {
-        if time >= 1 {
-            return String(format: "%.1f\"", time)
-        } else {
-            let denominator = Int(round(1.0 / time))
-            return "1/\(denominator)"
-        }
+    private func formatShutterSpeed(_ time: Double) -> String? {
+        guard time.isFinite, time > 0 else { return nil }
+        if time >= 1 { return String(format: "%.1f\"", time) }
+
+        guard let denominator = Int(exactly: (1 / time).rounded()) else { return nil }
+        return "1/\(denominator)"
     }
 }
 

@@ -24,6 +24,7 @@ public class MainViewModel: ObservableObject {
 
     @Published var fileItems: [FileItem] = []
     @Published var allFiles: [FileItem] = []  // Store all files in current folder/catalog before filtering
+    @Published private(set) var catalogListFilenameWidth: CGFloat = 0
     @Published var selectedFiles: Set<FileItem> = []
     @Published var currentFile: FileItem? {  // The most recently selected item (for DetailView)
         didSet {
@@ -53,27 +54,29 @@ public class MainViewModel: ObservableObject {
     @Published var appMode: AppMode = .folders
     @Published var currentCatalog: Catalog?
     
-    // Image Detail Zoom State
-    @Published var imageZoomScale: CGFloat? = nil
-
-    // Cursor info for Inspector Debug Info (nil when cursor is off-image)
-    @Published var cursorImagePoint: CGPoint? = nil
-    @Published var cursorRGB: PixelRGB? = nil
+    let previewZoom = PreviewZoomReadout()
+    let previewCursor = PreviewCursorReadout()
     
     /// 画像切り替え時に維持するズーム状態（nil = Fit表示）
     /// - persistedZoomScale: 画像の表示スケール（1.0=等倍、nil=fit）
     /// - persistedZoomCenterNormalized: 表示中心（画像座標の正規化 0.0〜1.0）。nil の場合は中央(0.5,0.5)扱い。
-    @Published var persistedZoomScale: CGFloat? = nil
-    @Published var persistedZoomCenterNormalized: CGPoint? = nil
+    var persistedZoomScale: CGFloat?
+    var persistedZoomCenterNormalized: CGPoint?
     
     @Published var filterCriteria = FilterCriteria() {
         didSet {
+            guard filterCriteria != oldValue else { return }
             saveFilterCriteria()
+            var previous = oldValue
+            previous.visibleColumns = filterCriteria.visibleColumns
+            if previous != filterCriteria, !isFilterDisabled {
+                applyFilter()
+            }
         }
     }
     @Published var isFilterDisabled: Bool = false {
         didSet {
-            applyFilter()
+            if oldValue != isFilterDisabled { applyFilter() }
         }
     }
     @Published var collections: [Collection] = []
@@ -314,34 +317,27 @@ public class MainViewModel: ObservableObject {
     }
 
     private func handleCoreDataStackChange() {
-        // Reload everything related to Core Data, e.g., catalogs and collections
-        print("CoreDataStackChanged notification received. Reloading catalogs.")
+        let wasViewingCatalog = appMode == .catalog && selectedPhotosGroupID == nil
+        cancelFolderWork()
+        currentCatalog = nil
+        catalogs = []
+        allMediaItems = []
+        collections = []
+        currentCollection = nil
+        selectedCatalogFolder = nil
 
-        // Reset state
-        self.currentCatalog = nil
-        self.fileItems = []
-        self.catalogs = []
-        self.allMediaItems = []
-        self.collections = []
-        self.currentCollection = nil
-        self.selectedCatalogFolder = nil
-
-        // Re-initialize repositories with new context
-        let newContext = persistenceController.container.viewContext
-        self.mediaRepository = MediaRepository(context: newContext)
-        self.collectionRepository = CollectionRepository(context: newContext)
-
-        // Reload
+        let context = persistenceController.container.viewContext
+        mediaRepository = MediaRepository(context: context)
+        collectionRepository = CollectionRepository(context: context)
         loadCatalogs()
         loadSavedPhotosLibraries()
-        // Collectionsは catalog 選択後に loadCollections(for:) で読み込む
 
-        // Initial refresh
-        refreshFolders()
-
-        // If we have a catalog, select it (optional, maybe select first one)
-        if let first = catalogs.first {
-            selectCatalog(first)
+        if wasViewingCatalog || UserDefaults.standard.string(forKey: "defaultAppMode") == "catalogs" {
+            fileItems = []
+            metadataCache = [:]
+            if let first = catalogs.first { selectCatalog(first) }
+        } else if let folder = currentFolder {
+            loadFiles(in: folder)
         }
     }
 
@@ -402,9 +398,18 @@ public class MainViewModel: ObservableObject {
     }
 
     func selectCatalog(_ catalog: Catalog) {
-        currentCatalog = catalog
-        loadMediaItems(from: catalog)
-        loadCollections(for: catalog)
+        openCatalog(catalog)
+    }
+
+    func closeFolder() {
+        guard currentFolder != nil else { return }
+        cancelFolderWork()
+        currentFolder = nil
+        selectedFiles = []
+        currentFile = nil
+        allFiles = []
+        fileItems = []
+        metadataCache = [:]
     }
 
     func refreshFolders() {
@@ -415,8 +420,7 @@ public class MainViewModel: ObservableObject {
             } else {
                 // Folder deleted externally?
                 // Navigate up or clear
-                currentFolder = nil
-                fileItems = []
+                closeFolder()
             }
         }
 
@@ -450,18 +454,9 @@ public class MainViewModel: ObservableObject {
                     loadMediaItems(from: catalog)
                     loadCollections(for: catalog)
                 }
-                // Refresh Metadata (if viewing a folder in catalog)
-                if let folder = selectedCatalogFolder {
-                    // We might need to re-apply filter or reload metadata
-                    applyFilter()
-                }
             } else {
                 // Folder Mode
                 refreshFolders()
-                // Refresh Metadata
-                if let folder = currentFolder {
-                    loadFiles(in: folder)
-                }
             }
 
             // Clear caches
@@ -479,9 +474,9 @@ public class MainViewModel: ObservableObject {
         // bar (populateMetadataCache rebuilds the available-options sets).
         // External file system changes are observed by FileSystemMonitor, so a
         // window-activation refresh is not required.
-        Task { @MainActor in
-            await loadMetadataForCurrentFolder()
-        }
+        guard !isLoading, !isLoadingMetadata,
+              currentFolder != nil || selectedPhotosGroupID != nil else { return }
+        startMetadataLoad(for: allFiles)
     }
 
     private func saveCurrentCatalogID() {
@@ -522,7 +517,7 @@ public class MainViewModel: ObservableObject {
     @Published var sortOption: SortOption = .name
     @Published var isSortAscending: Bool = true
 
-    public enum SortOption: String, CaseIterable, Identifiable {
+    public enum SortOption: String, CaseIterable, Identifiable, Sendable {
         case name = "Name"
         case date = "Date"
         case size = "Size"
@@ -533,7 +528,10 @@ public class MainViewModel: ObservableObject {
     @Published var fileSystemRefreshID = UUID()
 
     public func openFolder(_ folder: FileItem) {
-        ImageCacheService.shared.clearCache()
+        cancelFolderWork()
+        allFiles = []
+        fileItems = []
+        metadataCache = [:]
         appMode = .folders
         currentFolder = folder
 
@@ -569,51 +567,29 @@ public class MainViewModel: ObservableObject {
         // Cancel any running thumbnail generation to prevent freezing/contention
         ThumbnailGenerationService.shared.cancelAll()
 
-        metadataTask?.cancel()  // Cancel any running metadata task from folder mode
-
-        // NOTE: We do NOT cancel importTask here.
-        // If an import is running, it should finish writing to the OLD catalog's DB.
-        // The MediaRepository handles checking for cancellation if needed, but for catalog switching,
-        // we want the DB import to finish so data isn't lost.
-        // Thumbnail generation for the old catalog will be skipped because we called cancelAll().
+        cancelFolderWork()
 
         appMode = .catalog
         currentCatalog = catalog
+        allMediaItems = []
         saveCurrentCatalogID()  // Save selection
         currentFolder = nil  // Clear folder
         currentCollection = nil
         selectedFiles.removeAll()
         currentFile = nil
+        selectedPhotosGroupID = nil
+        selectedCatalogFolder = nil
         // Reset filters
         // Reset filters (Partial: Clear values, keep layout)
         filterCriteria.resetSelections()
         isFilterDisabled = false
 
-        selectedPhotosGroupID = nil  // Clear Photos selection
-
-        selectedCatalogFolder = nil  // Reset folder filter
-
-        // Clear pending imports from previous catalog to stop spinner
-        pendingImports.removeAll()
-        updateImportState()
-
         loadCollections(for: catalog)
         loadMediaItems(from: catalog)
-
-        // Restore last selected folder if valid
-        if let lastPath = UserDefaults.standard.string(forKey: "lastSelectedCatalogFolder") {
-            let url = URL(fileURLWithPath: lastPath)
-            // Verify it exists in our tree? Or just set it.
-            // If it's not in the tree, applyFilter might show nothing, which is fine (user sees empty).
-            // Or we can check if it's in catalogRootNodes (complex).
-            // Let's just set it.
-            selectCatalogFolder(url)
-        }
     }
 
     func selectCatalogFolder(_ url: URL?) {
-        print("DEBUG: selectCatalogFolder called with url=\(url?.path ?? "nil")")
-        metadataTask?.cancel()  // Cancel any running metadata task
+        cancelFolderWork()
         appMode = .catalog
         currentFolder = nil
         currentCollection = nil  // Clear collection selection
@@ -635,164 +611,109 @@ public class MainViewModel: ObservableObject {
     // ...
 
     func importFolderToCatalog(url: URL) {
-        guard let catalog = currentCatalog else { return }
+        startCatalogImport(urls: [url])
+    }
 
-        let catalogID = catalog.id
-        let catalogObjectID = catalog.objectID
+    private func startCatalogImport(urls: [URL], fromLightroom: Bool = false) {
+        guard let catalog = currentCatalog, importTask == nil, !isSyncingCatalog, !urls.isEmpty else { return }
+        let catalogID = catalog.objectID
+        let repository = mediaRepository
+        let requestID = UUID()
+        importRequestID = requestID
+        pendingImports = urls
+        importProgress = 0
+        importStatusMessage = "取り込み中"
+        isImporting = true
+        let accessed = urls.filter { $0.startAccessingSecurityScopedResource() }
 
-        // Prevent duplicate imports
-        if !pendingImports.contains(url) {
-            pendingImports.append(url)
-            updateImportState()
-        } else {
-            return  // Already importing
-        }
-
-        // Security Scope Access for App Sandbox
-        let access = url.startAccessingSecurityScopedResource()
-
-        importTask = Task.detached(priority: .utility) { [weak self] in
-            guard let self = self else {
-                if access { url.stopAccessingSecurityScopedResource() }
-                return
-            }
-
-            // Ensure cleanup happens regardless of success or failure
+        importTask = Task { [weak self] in
+            defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
+            guard let self else { return }
             defer {
-                if access {
-                    url.stopAccessingSecurityScopedResource()
-                }
-
+                pendingImports = []
+                isImporting = false
+                importTask = nil
+                importRequestID = nil
+            }
+            let updateProgress: @Sendable (Double) -> Void = { [weak self] progress in
                 Task { @MainActor in
-                    // Clear message after delay
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    if self.importStatusMessage == "Import complete." {
-                        self.importStatusMessage = ""
+                    guard let self, self.importRequestID == requestID else { return }
+                    self.importProgress = max(self.importProgress, min(progress, 1))
+                    if progress >= 1 {
+                        self.importStatusMessage = "一覧を更新中"
+                    } else if progress >= 0.8 {
+                        self.importStatusMessage = "カタログを保存中"
+                    } else if progress >= 0.1 {
+                        self.importStatusMessage = "メタデータを読み込み中"
                     }
                 }
             }
 
             do {
-                await MainActor.run {
-                    self.importStatusMessage = "Importing..."
-                    // Set isImporting flag
-                    if let catalog = self.currentCatalog {
-                        catalog.isImporting = true
-                        try? self.persistenceController.container.viewContext.save()
+                let ids: [NSManagedObjectID]
+                if fromLightroom {
+                    guard let migrationRepository = repository as? MediaRepository else {
+                        throw LightroomCatalogExport.ImportError.invalid("このカタログでは Lightroom からの取り込みを利用できません。")
                     }
+                    ids = try await migrationRepository.importLightroomCatalog(
+                        at: urls[0], to: catalogID, progress: updateProgress)
+                } else {
+                    ids = try await repository.importMediaItems(from: urls, to: catalogID, progress: updateProgress)
                 }
 
-                // 2. Import using Repository (background)
-                // Pass folder URL directly, repository handles recursion
-                let importedIDs = try await self.mediaRepository.importMediaItems(
-                    from: [url], to: catalogObjectID
-                ) { progress in
-                    Task { @MainActor in
-                        self.importProgress = progress
+                if appMode == .catalog, currentCatalog?.objectID == catalogID {
+                    await refreshCatalogAfterImport(catalogID)
+                    if let active = currentCatalog, active.objectID == catalogID {
+                        if fromLightroom { loadCollections(for: active) }
+                        ThumbnailGenerationService.shared.enqueue(items: ids)
                     }
+                } else if let folder = currentFolder, urls.contains(folder.url) {
+                    loadFiles(in: folder)
                 }
-
-                // 3. Enqueue Thumbnails (ONLY if we are still in the same catalog)
-                await MainActor.run {
-                    if self.currentCatalog?.objectID == catalogObjectID {
-                        ThumbnailGenerationService.shared.enqueue(items: importedIDs)
-                    } else {
-                        Logger.shared.log(
-                            "Import finished for previous catalog. Skipping thumbnail generation.")
-                    }
-                }
-
-                // 3. Refresh
-                await MainActor.run {
-                    // Only refresh catalog items if we are in Catalog Mode AND viewing the same catalog
-                    if self.appMode == .catalog, self.currentCatalog?.id == catalogID,
-                        let currentCatalog = self.currentCatalog
-                    {
-                        // Ensure we see the latest changes from background context
-                        self.persistenceController.container.viewContext.refreshAllObjects()
-                        self.loadMediaItems(from: currentCatalog)
-
-                        // Clear isImporting flag
-                        currentCatalog.isImporting = false
-                        try? self.persistenceController.container.viewContext.save()
-                    } else {
-                        // If we switched catalogs or are in Folder Mode, we still need to clear the flag for the target catalog
-                        let context = self.persistenceController.container.viewContext
-                        context.perform {
-                            if let targetCatalog = try? context.existingObject(
-                                with: catalogObjectID) as? Catalog
-                            {
-                                targetCatalog.isImporting = false
-                                try? context.save()
-                            }
-                        }
-
-                        // If in Folder Mode and viewing the imported folder, refresh it
-                        if self.appMode == .folders, let current = self.currentFolder,
-                            current.url == url
-                        {
-                            self.loadFiles(in: current)
-                        }
-                    }
-
-                    // Remove from pending imports AFTER refresh is done
-                    if let index = self.pendingImports.firstIndex(of: url) {
-                        self.pendingImports.remove(at: index)
-                    }
-                    self.updateImportState()
-
-                    self.importStatusMessage = "Import complete."
-                }
-
+                importProgress = 1
+                importStatusMessage = "取り込みが完了しました"
+            } catch is CancellationError {
+                importStatusMessage = "取り込みを中止しました"
             } catch {
-                print("Failed to import folder: \(error)")
-                await MainActor.run {
-                    self.importStatusMessage = "Import failed"
-
-                    // Clear isImporting flag on error
-                    if let catalog = self.currentCatalog {
-                        catalog.isImporting = false
-                        try? self.persistenceController.container.viewContext.save()
-                    }
-
-                    // Remove from pending imports
-                    if let index = self.pendingImports.firstIndex(of: url) {
-                        self.pendingImports.remove(at: index)
-                    }
-                    self.updateImportState()
-                }
+                importStatusMessage = "取り込みに失敗しました"
+                errorMessage = error.localizedDescription
+                showError = true
             }
         }
     }
 
+    private var importRequestID: UUID?
+
+    func cancelCatalogImport() {
+        guard importProgress < 0.95 else { return }
+        importTask?.cancel()
+    }
+
     func presentImportDialog() {
-        guard currentCatalog != nil else {
-            Logger.shared.log("Import cancelled: No catalog is selected.")
-            return
-        }
-        
+        guard currentCatalog != nil, !isImporting else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.prompt = "Import"
-        panel.message = "Select folders to import into the catalog"
+        panel.prompt = "取り込む"
+        panel.message = "カタログに取り込むフォルダを選択してください"
 
         panel.begin { [weak self] response in
-            guard let self = self, response == .OK else { return }
-
-            for url in panel.urls {
-                self.importFolderToCatalog(url: url)
-            }
+            guard response == .OK else { return }
+            self?.startCatalogImport(urls: panel.urls)
         }
     }
 
-    private func updateImportState() {
-        isImporting = !pendingImports.isEmpty
-        if pendingImports.isEmpty {
-            importStatusMessage = ""
-        } else if pendingImports.count > 1 {
-            importStatusMessage = "Importing \(pendingImports.count) folders..."
+    func presentLightroomImportDialog() {
+        guard currentCatalog != nil, !isImporting else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.prompt = "取り込む"
+        panel.message = "Lightroom Classic で書き出した SwiftViewer 用 JSON を選択してください"
+
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.startCatalogImport(urls: [url], fromLightroom: true)
         }
     }
 
@@ -845,43 +766,15 @@ public class MainViewModel: ObservableObject {
     }
 
     func openCollection(_ collection: Collection) {
+        cancelFolderWork()
+        currentFolder = nil
+        selectedPhotosGroupID = nil
+        appMode = .catalog
         currentCollection = collection
         selectedFiles.removeAll()
         currentFile = nil
         // filterCriteria = FilterCriteria() // Reset filters
-        // Load items from collection using FetchRequest for freshness
-        let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-        request.predicate = NSPredicate(format: "collections CONTAINS %@", collection)
-
-        do {
-            let items = try persistenceController.container.viewContext.fetch(request)
-            let mappedItems = items.compactMap { item -> FileItem? in
-                guard let path = item.originalPath else { return nil }
-                let url = URL(fileURLWithPath: path)
-                // Map ALL properties for Sort and Display
-                return FileItem(
-                    url: url,
-                    isDirectory: false,
-                    isAvailable: FileManager.default.fileExists(atPath: path),
-                    uuid: item.id ?? UUID(),
-                    colorLabel: item.colorLabel,
-                    creationDate: item.importDate,
-                    modificationDate: item.modifiedDate,
-                    fileSize: item.fileSize
-                )
-            }
-            // Populate metadata cache for these items so ratings show up immediately
-            populateMetadataCache(from: items)
-
-            fileItems = sortItems(mappedItems)
-
-            // Explicitly apply sort to ensure UI reflects current sort option
-            applySort()
-
-        } catch {
-            Logger.shared.log("Error loading collection items: \(error)")
-            fileItems = []
-        }
+        applyFilter()
     }
 
     func createCollection(name: String) {
@@ -1028,24 +921,29 @@ public class MainViewModel: ObservableObject {
 
     func deleteFile(_ item: FileItem) {
         do {
-            // Check mode
             if appMode == .catalog || currentCollection != nil {
-                // Only remove from Core Data and list
-                // Remove from list
-                if let index = fileItems.firstIndex(where: { $0.id == item.id }) {
-                    fileItems.remove(at: index)
+                guard let catalog = currentCollection?.catalog ?? currentCatalog else { return }
+                let context = persistenceController.container.viewContext
+                let request = MediaItem.fetchRequest()
+                if let uuid = item.uuid {
+                    request.predicate = NSPredicate(format: "catalog == %@ AND id == %@", catalog, uuid as CVarArg)
+                } else {
+                    request.predicate = NSPredicate(format: "catalog == %@ AND originalPath == %@", catalog, item.url.path)
                 }
-
-                // Remove from Core Data
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                if let mediaItem = try? persistenceController.container.viewContext.fetch(request)
-                    .first
-                {
-                    persistenceController.container.viewContext.delete(mediaItem)
+                guard let media = try context.fetch(request).first else { return }
+                let uuid = media.id
+                let id = media.objectID
+                context.delete(media)
+                do {
+                    try context.save()
+                } catch {
+                    context.rollback()
+                    throw error
                 }
-                try? persistenceController.container.viewContext.save()
-
+                ThumbnailGenerationService.shared.cancelGeneration(for: [id])
+                if let uuid { ThumbnailCacheService.shared.deleteThumbnail(for: uuid) }
+                allMediaItems.removeAll { $0.objectID == id }
+                applyFilter()
             } else {
                 // Folder mode: Delete from disk
                 try FileOperationService.shared.deleteFile(at: item.url)
@@ -1066,7 +964,8 @@ public class MainViewModel: ObservableObject {
             }
 
         } catch {
-            print("Failed to delete file: \(error)")
+            errorMessage = error.localizedDescription
+            showError = true
         }
     }
 
@@ -1080,156 +979,95 @@ public class MainViewModel: ObservableObject {
     }
 
     func applyFilter() {
-        print(
-            "DEBUG: applyFilter called. appMode=\(appMode), currentCatalog=\(currentCatalog?.name ?? "nil"), selectedCatalogFolder=\(selectedCatalogFolder?.url.path ?? "nil")"
-        )
-
-        // Track time
-        let startTime = Date()
-        if let collection = currentCollection {
-            // Filter within collection
-            // Use FetchRequest to ensure freshness and avoid stale relationship cache
+        if let collection = currentCollection, selectedPhotosGroupID == nil {
             let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
             request.predicate = NSPredicate(format: "collections CONTAINS %@", collection)
-
-            if let items = try? persistenceController.container.viewContext.fetch(request) {
-                // メタデータフィルタの候補一覧は「コレクション内の全アイテム」を基準に固定したい。
-                // ここで filtered を基準に cache を作ると、1つ選んだ瞬間に候補が消えて複数選択できなくなる。
-                populateMetadataCache(from: items)
-
-                let filtered = filterItems(items)
-                let mapped = filtered.compactMap { item -> FileItem? in
-                    guard let path = item.originalPath else { return nil }
-                    let url = URL(fileURLWithPath: path)
-                    // Use MediaItem ID for cache linking
-                    return FileItem(
-                        url: url, isDirectory: false, uuid: item.id ?? UUID(),
-                        colorLabel: item.colorLabel, isFavorite: item.isFavorite,
-                        flagStatus: item.flagStatus,
-                        creationDate: item.captureDate,
-                        modificationDate: item.modifiedDate, fileSize: item.fileSize,
-                        orientation: Int(item.orientation))
-                }
-                fileItems = sortItems(mapped)
-            }
-        } else if selectedPhotosGroupID != nil {
-            // Photos Mode: Filter from allFiles
-            if isFilterDisabled {
-                fileItems = sortItems(allFiles)
-            } else {
-                let filtered = filterFileItems(allFiles)
-                fileItems = sortItems(filtered)
-            }
-        } else if isFilterDisabled {
-            // If filters are disabled, show all items (subject to folder scope)
-            if appMode == .catalog {
-                print("DEBUG: Filter disabled. allMediaItems count: \(allMediaItems.count)")
-                var items = allMediaItems
-                if let folder = selectedCatalogFolder {
-                    let folderPath = folder.url.path
-                    items = items.filter { item in
-                        guard let path = item.originalPath else { return false }
-                        return URL(fileURLWithPath: path).deletingLastPathComponent().path
-                            == folderPath
-                    }
-                }
-                // Still populate cache for scope
-                populateMetadataCache(from: items)
-
-                let mapped = items.compactMap { item -> FileItem? in
-                    guard let path = item.originalPath else { return nil }
-                    let url = URL(fileURLWithPath: path)
-                    let isAvailable = FileManager.default.fileExists(atPath: path)
-                    return FileItem(
-                        url: url, isDirectory: false, isAvailable: isAvailable,
-                        uuid: item.id ?? UUID(), colorLabel: item.colorLabel,
-                        isFavorite: item.isFavorite, flagStatus: item.flagStatus,
-                        creationDate: item.captureDate, modificationDate: item.modifiedDate,
-                        fileSize: item.fileSize, orientation: Int(item.orientation))
-                }
-                fileItems = sortItems(mapped)
-            } else if appMode == .folders {
-                fileItems = sortItems(allFiles)
-            }
-
-        } else if appMode == .catalog, currentCatalog != nil {
-            // Filter from allMediaItems
-            print("DEBUG: Filter enabled. allMediaItems count: \(allMediaItems.count)")
-            print(
-                "DEBUG: Checking selectedCatalogFolder: \(selectedCatalogFolder?.url.path ?? "nil")"
-            )
-            var items = allMediaItems
-
-            // Apply Folder Filter if active
+            request.relationshipKeyPathsForPrefetching = ["exifData"]
+            let items = (try? persistenceController.container.viewContext.fetch(request)) ?? []
+            applyCatalogFilter(to: items)
+        } else if appMode == .catalog, selectedPhotosGroupID == nil, currentCatalog != nil {
+            let items: [MediaItem]
             if let folder = selectedCatalogFolder {
-                let folderPath = folder.url.path
-                print("DEBUG: Filtering for folder: \(folderPath)")
-                items = items.filter { item in
-                    guard let path = item.originalPath else { return false }
-                    let itemFolder = URL(fileURLWithPath: path).deletingLastPathComponent().path
-                    let match = itemFolder == folderPath
-                    if !match && items.count < 5 {  // Log first few mismatches
-                        print("DEBUG: Mismatch - Item: \(itemFolder) vs Target: \(folderPath)")
-                    }
-                    return match
+                items = allMediaItems.filter {
+                    guard let path = $0.originalPath else { return false }
+                    return URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL
+                        == folder.url.standardizedFileURL
                 }
-                print("DEBUG: Items after folder filter: \(items.count)")
             } else {
-                print("DEBUG: selectedCatalogFolder is nil inside applyFilter logic block")
+                items = allMediaItems
             }
-
-            // Update metadata cache to reflect the items in the current scope (Catalog or Catalog Folder)
-            // BEFORE applying attribute filters, so the filters show available options for this scope.
-            populateMetadataCache(from: items)
-
-            let filtered = filterItems(items)
-            print("DEBUG: Items after filterItems: \(filtered.count)")
-            let mapped = filtered.compactMap { item -> FileItem? in
-                guard let path = item.originalPath else { return nil }
-                let url = URL(fileURLWithPath: path)
-                let isAvailable = FileManager.default.fileExists(atPath: path)
-                return FileItem(
-                    url: url, isDirectory: false, isAvailable: isAvailable, uuid: item.id ?? UUID(),
-                    colorLabel: item.colorLabel, isFavorite: item.isFavorite,
-                    flagStatus: item.flagStatus,
-                    creationDate: item.captureDate,
-                    modificationDate: item.modifiedDate, fileSize: item.fileSize,
-                    orientation: Int(item.orientation))
-            }
-            fileItems = sortItems(mapped)
-
-        } else if appMode == .folders {
-            if isFilterDisabled {
-                fileItems = sortItems(allFiles)
-            } else {
-                // In folder mode, filter from allFiles instead of reloading from disk
-                let filtered = filterFileItems(allFiles)
-                fileItems = sortItems(filtered)
-                print("DEBUG: fileItems count after sort: \(fileItems.count)")
-            }
+            applyCatalogFilter(to: items)
+        } else {
+            fileItems = sortItems(isFilterDisabled ? allFiles : filterFileItems(allFiles))
         }
 
-        // Fix: Deselect files that are no longer visible
-        // Fix: Deselect files that are no longer visible, but try to preserve selection by ID
-        // Because FileItem equality includes colorLabel, if label changes, the old FileItem in selectedFiles won't match the new one in fileItems (which has new label).
-        // So we must find the new items by ID.
+        reconcileCatalogSelection()
+    }
 
-        let currentSelectionIDs = Set(selectedFiles.map { $0.id })
-        let newSelection = fileItems.filter { currentSelectionIDs.contains($0.id) }
-
-        if Set(newSelection) != selectedFiles {
-            selectedFiles = Set(newSelection)
-
-            // Also update currentFile
-            if let current = currentFile,
-                let newCurrent = fileItems.first(where: { $0.id == current.id })
-            {
-                currentFile = newCurrent
-            } else if let current = currentFile, !currentSelectionIDs.contains(current.id) {
-                // Current file is no longer in the list
-                currentFile = nil
-            }
+    private func reconcileCatalogSelection() {
+        guard !selectedFiles.isEmpty || currentFile != nil else { return }
+        let selectionIDs = Set(selectedFiles.map(\.id))
+        let newSelection = Set(fileItems.filter { selectionIDs.contains($0.id) })
+        if selectedFiles != newSelection {
+            selectedFiles = newSelection
         }
+        if let current = currentFile {
+            let visible = fileItems.first { $0.id == current.id } ?? fileItems.first { newSelection.contains($0) }
+            if visible != current { currentFile = visible }
+        }
+    }
+
+    private func applyCatalogFilter(to items: [MediaItem]) {
+        let (files, cache) = Self.catalogFilesAndMetadata(from: items)
+        metadataCache = cache
+        updateCatalogListFilenameWidth(Self.medianFilenameWidth(in: files))
+        fileItems = sortItems(isFilterDisabled ? files : filterFileItems(files))
+    }
+
+    nonisolated static func medianFilenameWidth(in files: [FileItem]) -> CGFloat {
+        guard !files.isEmpty else { return 0 }
+        // ファイル名をソートせず、文字数ごとの件数から中央値を求める。
+        var lengths: [Int: (count: Int, name: String)] = [:]
+        for file in files {
+            let length = file.name.count
+            lengths[length, default: (0, file.name)].count += 1
+        }
+        var middle = (files.count - 1) / 2
+        for length in lengths.keys.sorted() {
+            guard let entry = lengths[length] else { continue }
+            if middle < entry.count {
+                return ceil((entry.name as NSString).size(withAttributes: [
+                    .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)
+                ]).width)
+            }
+            middle -= entry.count
+        }
+        return 0
+    }
+
+    private func updateCatalogListFilenameWidth(_ width: CGFloat) {
+        if catalogListFilenameWidth != width { catalogListFilenameWidth = width }
+    }
+
+    nonisolated private static func catalogFilesAndMetadata(
+        from items: [MediaItem]
+    ) -> ([FileItem], [URL: ExifMetadata]) {
+        var files: [FileItem] = []
+        var cache: [URL: ExifMetadata] = [:]
+        files.reserveCapacity(items.count)
+        cache.reserveCapacity(items.count)
+        for item in items {
+            guard let path = item.originalPath else { continue }
+            let file = FileItem(
+                url: URL(fileURLWithPath: path), isDirectory: false, isAvailable: item.fileExists,
+                uuid: item.id, colorLabel: item.colorLabel, isFavorite: item.isFavorite,
+                flagStatus: item.flagStatus, creationDate: item.captureDate,
+                modificationDate: item.modifiedDate, fileSize: item.fileSize,
+                orientation: item.orientation == 0 ? nil : Int(item.orientation), rating: Int(item.rating))
+            files.append(file)
+            cache[file.url] = Self.catalogMetadata(from: item)
+        }
+        return (files, cache)
     }
 
     // Flag to prevent FS monitor from reloading during metadata updates
@@ -1309,152 +1147,6 @@ public class MainViewModel: ObservableObject {
     // Methods moved to extension/bottom to fix redeclaration and add selection update logic.
     // See updateRating and updateColorLabel below.
 
-    private func filterItems(_ items: [MediaItem]) -> [MediaItem] {
-        print(
-            "DEBUG: filterItems called with \(items.count) items. Criteria active: \(filterCriteria.isActive)"
-        )
-        if filterCriteria.isActive {
-            print(
-                "DEBUG: Criteria details - minRating: \(filterCriteria.minRating), color: \(filterCriteria.colorLabel ?? "nil"), fav: \(filterCriteria.showOnlyFavorites), flag: \(filterCriteria.flagFilter.rawValue)"
-            )
-        }
-        return items.filter { item in
-            if item.rating < filterCriteria.minRating { return false }
-            if let label = filterCriteria.colorLabel, item.colorLabel != label { return false }
-            if !filterCriteria.searchText.isEmpty {
-                if let name = item.fileName,
-                    !name.localizedCaseInsensitiveContains(filterCriteria.searchText)
-                {
-                    return false
-                }
-            }
-
-            // Media Type Filter
-            if let path = item.originalPath {
-                let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
-                let isImage = FileConstants.allowedImageExtensions.contains(ext)
-                let isVideo = FileConstants.allowedVideoExtensions.contains(ext)
-
-                if !filterCriteria.showImages && isImage { return false }
-                if !filterCriteria.showVideos && isVideo { return false }
-            }
-
-            // Favorite Filter
-            // Check metadata cache first (Folder Mode support), then item property (Catalog Mode)
-            let isFavorite: Bool
-            if let path = item.originalPath,
-                let cached = metadataCache[URL(fileURLWithPath: path).standardizedFileURL],
-                let fav = cached.isFavorite
-            {
-                isFavorite = fav
-            } else {
-                isFavorite = item.isFavorite
-            }
-
-            if filterCriteria.showOnlyFavorites && !isFavorite {
-                return false
-            }
-
-            // Flag Filter
-            let flagStatus: Int
-            if let path = item.originalPath,
-                let cached = metadataCache[URL(fileURLWithPath: path).standardizedFileURL],
-                let flag = cached.flagStatus
-            {
-                flagStatus = flag
-            } else {
-                flagStatus = Int(item.flagStatus)
-            }
-
-            if filterCriteria.flagFilter != .all {
-                switch filterCriteria.flagFilter {
-                case .flagged:
-                    if flagStatus == 0 { return false }  // Any flag (Pick or Reject)
-                case .pick:
-                    if flagStatus != 1 { return false }
-                case .reject:
-                    if flagStatus != -1 { return false }
-                case .unflagged:
-                    if flagStatus != 0 { return false }
-                case .all:
-                    break
-                }
-            }
-
-            // Attribute Filters
-            // We need metadata to filter by attributes. If metadata is missing, we exclude the item if a filter is active.
-            let metadata: ExifMetadata?
-            if let path = item.originalPath {
-                metadata = metadataCache[URL(fileURLWithPath: path).standardizedFileURL]
-            } else {
-                metadata = nil
-            }
-
-            if !filterCriteria.selectedMakers.isEmpty {
-                guard let make = metadata?.cameraMake, filterCriteria.selectedMakers.contains(make)
-                else { return false }
-            }
-
-            if !filterCriteria.selectedCameras.isEmpty {
-                guard let model = metadata?.cameraModel,
-                    filterCriteria.selectedCameras.contains(model)
-                else { return false }
-            }
-
-            if !filterCriteria.selectedLenses.isEmpty {
-                guard let lens = metadata?.lensModel, filterCriteria.selectedLenses.contains(lens)
-                else { return false }
-            }
-
-            if !filterCriteria.selectedISOs.isEmpty {
-                guard let iso = metadata?.iso, filterCriteria.selectedISOs.contains(String(iso))
-                else { return false }
-            }
-
-            if !filterCriteria.selectedDates.isEmpty {
-                // Date filtering usually works on YYYY-MM-DD or similar. Assuming the set contains formatted date strings.
-                // We need to format the item's date to match.
-                guard let date = metadata?.dateTimeOriginal else { return false }
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyy-MM-dd"
-                let dateString = formatter.string(from: date)
-                if !filterCriteria.selectedDates.contains(dateString) { return false }
-            }
-
-            if !filterCriteria.selectedFileTypes.isEmpty {
-                let ext: String
-                if let path = item.originalPath {
-                    ext = URL(fileURLWithPath: path).pathExtension.uppercased()
-                } else {
-                    ext = ""
-                }
-                if !filterCriteria.selectedFileTypes.contains(ext) { return false }
-            }
-
-            if !filterCriteria.selectedShutterSpeeds.isEmpty {
-                guard let speed = metadata?.shutterSpeed,
-                    filterCriteria.selectedShutterSpeeds.contains(speed)
-                else { return false }
-            }
-
-            if !filterCriteria.selectedApertures.isEmpty {
-                // Aperture is Double, but filter might be string representation like "f/2.8" or just "2.8"
-                // Assuming the filter set contains strings matching the formatted output
-                guard let aperture = metadata?.aperture else { return false }
-                let apertureString = String(format: "f/%.1f", aperture)
-                if !filterCriteria.selectedApertures.contains(apertureString) { return false }
-            }
-
-            if !filterCriteria.selectedFocalLengths.isEmpty {
-                guard let focal = metadata?.focalLength else { return false }
-                let focalString = String(format: "%.0f mm", focal)
-                if !filterCriteria.selectedFocalLengths.contains(focalString) { return false }
-            }
-
-            return true
-        }
-    }
-
     @Published var filterTabSelection: Int = 0
 
     // Computed properties for available metadata
@@ -1463,7 +1155,7 @@ public class MainViewModel: ObservableObject {
     /// Folders / Photos モードは metadataCache が他フォルダ分を蓄積するため allFiles で絞る。
     /// Catalog / Collection モードは populateMetadataCache がスコープ分でキャッシュを丸ごと置換済みのため全体を使う。
     private var metadataInScope: [ExifMetadata] {
-        if appMode == .folders || selectedPhotosGroupID != nil {
+        if (appMode == .folders && currentCollection == nil) || selectedPhotosGroupID != nil {
             return allFiles.compactMap { metadataCache[$0.url.standardizedFileURL] }
         }
         return Array(metadataCache.values)
@@ -1484,8 +1176,9 @@ public class MainViewModel: ObservableObject {
     }
 
     var availableFileTypes: [String] {
-        let types = allFiles.map { $0.url.pathExtension.uppercased() }
-        return Array(Set(types)).sorted()
+        let urls = (appMode == .catalog || currentCollection != nil) && selectedPhotosGroupID == nil
+            ? Array(metadataCache.keys) : allFiles.map(\.url)
+        return Set(urls.map { $0.pathExtension.uppercased() }).sorted()
     }
 
     var availableMakers: [String] {
@@ -1572,8 +1265,9 @@ public class MainViewModel: ObservableObject {
 
     var availableApertures: [String] {
         let scope = metadataInScope
-        let apertures = scope.compactMap { $0.aperture }
-        var result = Array(Set(apertures)).sorted().map { String(format: "f/%.1f", $0) }
+        let apertures = scope.compactMap { $0.aperture }.sorted()
+        var seen = Set<String>()
+        var result = apertures.map { String(format: "f/%.1f", $0) }.filter { seen.insert($0).inserted }
         if scope.contains(where: { $0.aperture == nil }) {
             result.insert("Unknown", at: 0)
         }
@@ -1582,200 +1276,104 @@ public class MainViewModel: ObservableObject {
 
     var availableFocalLengths: [String] {
         let scope = metadataInScope
-        let lengths = scope.compactMap { $0.focalLength }
-        var result = Array(Set(lengths)).sorted().map { String(format: "%.0f mm", $0) }
+        let lengths = scope.compactMap { $0.focalLength }.sorted()
+        var seen = Set<String>()
+        var result = lengths.map { String(format: "%.0f mm", $0) }.filter { seen.insert($0).inserted }
         if scope.contains(where: { $0.focalLength == nil }) {
             result.insert("Unknown", at: 0)
         }
         return result
     }
 
-    // Helper to filter FileItems in Locations mode using metadataCache
     func filterFileItems(_ items: [FileItem]) -> [FileItem] {
-        return items.filter { item in
-            // Basic text filter
-            if !filterCriteria.searchText.isEmpty {
-                if !item.name.localizedCaseInsensitiveContains(filterCriteria.searchText) {
-                    return false
+        Self.filterFileItems(items, criteria: filterCriteria, metadataCache: metadataCache)
+    }
+
+    private struct ImagePairKey: Hashable {
+        let folder: URL
+        let stem: String
+
+        init(_ item: FileItem) {
+            folder = item.url.deletingLastPathComponent()
+            stem = (item.name as NSString).deletingPathExtension
+        }
+    }
+
+    nonisolated private static func filterFileItems(
+        _ items: [FileItem], criteria: FilterCriteria, metadataCache: [URL: ExifMetadata]
+    ) -> [FileItem] {
+        guard criteria.isActive else { return items }
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "yyyy-MM-dd"
+
+        func matchesAttributes(_ item: FileItem, metadata: ExifMetadata?) -> Bool {
+            if let label = criteria.colorLabel, (metadata?.colorLabel ?? item.colorLabel) != label { return false }
+            if criteria.showOnlyFavorites, (metadata?.isFavorite ?? item.isFavorite) != true { return false }
+            if (metadata?.rating ?? item.rating ?? 0) < criteria.minRating { return false }
+
+            let flag = metadata?.flagStatus ?? Int(item.flagStatus ?? 0)
+            switch criteria.flagFilter {
+            case .flagged where flag == 0, .unflagged where flag != 0,
+                 .pick where flag != 1, .reject where flag != -1:
+                return false
+            default:
+                return true
+            }
+        }
+
+        var matchingRAW = Set<ImagePairKey>()
+        var matchingRGB = Set<ImagePairKey>()
+        if criteria.includeRawRGBPairs, criteria.hasAttributeSelection, criteria.showImages {
+            for item in items where !item.isDirectory && matchesAttributes(item, metadata: metadataCache[item.url]) {
+                let ext = item.url.pathExtension.lowercased()
+                guard FileConstants.allowedImageExtensions.contains(ext) else { continue }
+                if FileConstants.rawExtensions.contains(ext) {
+                    matchingRAW.insert(ImagePairKey(item))
+                } else {
+                    matchingRGB.insert(ImagePairKey(item))
                 }
             }
+        }
 
-            // Get metadata from cache (for Folders mode overlay support)
-            let cachedMeta = metadataCache[item.url.standardizedFileURL]
-
-            // Color Label Filter
-            if let label = filterCriteria.colorLabel {
-                let itemLabel = cachedMeta?.colorLabel ?? item.colorLabel
-                if itemLabel != label { return false }
-            }
-
-            // Favorites Filter
-            if filterCriteria.showOnlyFavorites {
-                let isFav = cachedMeta?.isFavorite ?? item.isFavorite
-                if isFav != true { return false }
-            }
-
-            // Flag Filter
-            let itemFlag = cachedMeta?.flagStatus ?? Int(item.flagStatus ?? 0)
-            switch filterCriteria.flagFilter {
-            case .all:
-                break
-            case .flagged:
-                if itemFlag == 0 { return false }
-            case .unflagged:
-                if itemFlag != 0 { return false }
-            case .pick:
-                if itemFlag != 1 { return false }
-            case .reject:
-                if itemFlag != -1 { return false }
-            }
-
-            // Media Type Filter
+        func matchesPair(_ item: FileItem) -> Bool {
+            guard !matchingRAW.isEmpty || !matchingRGB.isEmpty,
+                  !item.isDirectory else { return false }
             let ext = item.url.pathExtension.lowercased()
-            if !filterCriteria.showImages {
-                if FileConstants.allowedImageExtensions.contains(ext) { return false }
-            }
-            if !filterCriteria.showVideos {
-                if FileConstants.allowedVideoExtensions.contains(ext) { return false }
-            }
+            guard FileConstants.allowedImageExtensions.contains(ext) else { return false }
+            let opposite = FileConstants.rawExtensions.contains(ext) ? matchingRGB : matchingRAW
+            return !opposite.isEmpty && opposite.contains(ImagePairKey(item))
+        }
 
-            // Metadata/Attribute filter using Cache
-            if let exif = metadataCache[item.url.standardizedFileURL] {
-                // Attribute Filter
-                if filterCriteria.minRating > 0 {
-                    if let rating = exif.rating, rating < filterCriteria.minRating { return false }
-                    if exif.rating == nil { return false }
-                }
+        return items.filter { item in
+            if !criteria.searchText.isEmpty,
+                !item.name.localizedCaseInsensitiveContains(criteria.searchText) { return false }
 
-                // Metadata Filter (Multi-selection)
-                if !filterCriteria.selectedMakers.isEmpty {
-                    if let make = exif.cameraMake {
-                        if !filterCriteria.selectedMakers.contains(make) { return false }
-                    } else {
-                        if !filterCriteria.selectedMakers.contains("Unknown") { return false }
-                    }
-                }
-
-                if !filterCriteria.selectedCameras.isEmpty {
-                    if let model = exif.cameraModel {
-                        if !filterCriteria.selectedCameras.contains(model) { return false }
-                    } else {
-                        if !filterCriteria.selectedCameras.contains("Unknown") { return false }
-                    }
-                }
-
-                if !filterCriteria.selectedLenses.isEmpty {
-                    if let lens = exif.lensModel {
-                        if !filterCriteria.selectedLenses.contains(lens) { return false }
-                    } else {
-                        if !filterCriteria.selectedLenses.contains("Unknown") { return false }
-                    }
-                }
-
-                if !filterCriteria.selectedISOs.isEmpty {
-                    if let iso = exif.iso {
-                        if !filterCriteria.selectedISOs.contains(String(iso)) { return false }
-                    } else {
-                        if !filterCriteria.selectedISOs.contains("Unknown") { return false }
-                    }
-                }
-
-                if !filterCriteria.selectedDates.isEmpty {
-                    if let date = exif.dateTimeOriginal {
-                        let formatter = DateFormatter()
-                        formatter.dateFormat = "yyyy-MM-dd"
-                        let dateString = formatter.string(from: date)
-                        if !filterCriteria.selectedDates.contains(dateString) { return false }
-                    } else {
-                        if !filterCriteria.selectedDates.contains("Unknown") { return false }
-                    }
-                }
-
-                if !filterCriteria.selectedShutterSpeeds.isEmpty {
-                    if let speed = exif.shutterSpeed {
-                        if !filterCriteria.selectedShutterSpeeds.contains(speed) { return false }
-                    } else {
-                        if !filterCriteria.selectedShutterSpeeds.contains("Unknown") {
-                            return false
-                        }
-                    }
-                }
-
-                if !filterCriteria.selectedApertures.isEmpty {
-                    if let aperture = exif.aperture {
-                        let str = String(format: "f/%.1f", aperture)
-                        if !filterCriteria.selectedApertures.contains(str) { return false }
-                    } else {
-                        if !filterCriteria.selectedApertures.contains("Unknown") { return false }
-                    }
-                }
-
-                if !filterCriteria.selectedFocalLengths.isEmpty {
-                    if let focal = exif.focalLength {
-                        let str = String(format: "%.0f mm", focal)
-                        if !filterCriteria.selectedFocalLengths.contains(str) { return false }
-                    } else {
-                        if !filterCriteria.selectedFocalLengths.contains("Unknown") { return false }
-                    }
-                }
-
-            } else if filterCriteria.isActive {
-                // Item has no ExifData in cache (maybe not loaded yet, or failed)
-                // Treat as Unknown for all metadata filters
-                if !filterCriteria.selectedMakers.isEmpty
-                    && !filterCriteria.selectedMakers.contains("Unknown")
-                {
-                    return false
-                }
-                if !filterCriteria.selectedCameras.isEmpty
-                    && !filterCriteria.selectedCameras.contains("Unknown")
-                {
-                    return false
-                }
-                if !filterCriteria.selectedLenses.isEmpty
-                    && !filterCriteria.selectedLenses.contains("Unknown")
-                {
-                    return false
-                }
-                if !filterCriteria.selectedISOs.isEmpty
-                    && !filterCriteria.selectedISOs.contains("Unknown")
-                {
-                    return false
-                }
-                if !filterCriteria.selectedDates.isEmpty
-                    && !filterCriteria.selectedDates.contains("Unknown")
-                {
-                    return false
-                }
-                if !filterCriteria.selectedShutterSpeeds.isEmpty
-                    && !filterCriteria.selectedShutterSpeeds.contains("Unknown")
-                {
-                    return false
-                }
-                if !filterCriteria.selectedApertures.isEmpty
-                    && !filterCriteria.selectedApertures.contains("Unknown")
-                {
-                    return false
-                }
-                if !filterCriteria.selectedFocalLengths.isEmpty
-                    && !filterCriteria.selectedFocalLengths.contains("Unknown")
-                {
-                    return false
-                }
+            let metadata = metadataCache[item.url]
+            guard matchesAttributes(item, metadata: metadata) || matchesPair(item) else { return false }
+            let ext = item.url.pathExtension.lowercased()
+            if !criteria.showImages, FileConstants.allowedImageExtensions.contains(ext) { return false }
+            if !criteria.showVideos, FileConstants.allowedVideoExtensions.contains(ext) { return false }
+            if !criteria.selectedFileTypes.isEmpty, !criteria.selectedFileTypes.contains(ext.uppercased()) {
+                return false
             }
 
-            // File Type Filter (doesn't need EXIF cache necessarily, but consistent to check here)
-            if !filterCriteria.selectedFileTypes.isEmpty {
-                let ext = item.url.pathExtension.uppercased()
-                if !filterCriteria.selectedFileTypes.contains(ext) { return false }
+            func matches(_ selection: Set<String>, _ value: @autoclosure () -> String?) -> Bool {
+                selection.isEmpty || selection.contains(value() ?? "Unknown")
             }
 
-            return true
+            return matches(criteria.selectedMakers, metadata?.cameraMake)
+                && matches(criteria.selectedCameras, metadata?.cameraModel)
+                && matches(criteria.selectedLenses, metadata?.lensModel)
+                && matches(criteria.selectedISOs, metadata?.iso.map(String.init))
+                && matches(criteria.selectedDates, metadata?.dateTimeOriginal.map { dateFormatter.string(from: $0) })
+                && matches(criteria.selectedShutterSpeeds, metadata?.shutterSpeed)
+                && matches(criteria.selectedApertures, metadata?.aperture.map { String(format: "f/%.1f", $0) })
+                && matches(criteria.selectedFocalLengths, metadata?.focalLength.map { String(format: "%.0f mm", $0) })
         }
     }
 
     // Catalog Tree Node
-    struct CatalogFolderNode: Identifiable, Hashable {
+    struct CatalogFolderNode: Identifiable, Hashable, Sendable {
         let id = UUID()
         let url: URL
         var children: [CatalogFolderNode]?  // Optional for OutlineGroup
@@ -1796,7 +1394,7 @@ public class MainViewModel: ObservableObject {
         }
     }
 
-    @Published var allMediaItems: [MediaItem] = []  // Store all items in catalog
+    private var allMediaItems: [MediaItem] = []
     // MARK: - Photos Library Integration
     @Published var photosLibraries: [PhotosLibrary] = []
     @Published var photosLibraryGroups: [UUID: [PhotosDateGroup]] = [:]  // Library ID -> Groups
@@ -2027,6 +1625,8 @@ public class MainViewModel: ObservableObject {
     }
 
     func selectPhotosGroup(_ group: PhotosDateGroup, libraryID: UUID) {
+        cancelFolderWork()
+        metadataCache = [:]
         self.selectedPhotosGroupID = "\(libraryID.uuidString)/\(group.id)"
 
         // Convert PhotosAssets to FileItems
@@ -2053,10 +1653,8 @@ public class MainViewModel: ObservableObject {
         self.selectedCatalogFolder = nil  // Clear Catalog folder selection
         // self.currentCatalog = nil // Keep catalog open as requested by user
 
-        // Trigger metadata loading
-        Task {
-            await loadMetadataForCurrentFolder(items: items.map { $0.url })
-        }
+        applyFilter()
+        startMetadataLoad(for: items, needsCatalogOverlay: true)
 
         // Update UI
         self.objectWillChange.send()
@@ -2069,40 +1667,34 @@ public class MainViewModel: ObservableObject {
     @Published var catalogRootNodes: [CatalogFolderNode] = []  // Hierarchical folders
     @Published var pendingImports: [URL] = []  // Folders currently being imported
 
+    private var catalogDisplayTask: Task<Void, Never>?
+
     private func loadMediaItems(from catalog: Catalog) {
+        catalogDisplayTask?.cancel()
+        let catalogID = catalog.objectID
+        let context = persistenceController.container.viewContext
+        let count = MediaItem.fetchRequest()
+        count.predicate = NSPredicate(format: "catalog == %@", catalogID)
+        if (try? context.count(for: count)).map({ $0 > 5_000 }) == true {
+            isLoading = true
+            catalogDisplayTask = Task {
+                await refreshCatalogAfterImport(catalogID)
+                guard !Task.isCancelled, currentCatalog?.objectID == catalogID else { return }
+                isLoading = false
+                catalogDisplayTask = nil
+                checkForMetadataMismatches()
+            }
+            return
+        }
+        isLoading = false
+
         do {
             let items = try mediaRepository.fetchMediaItems(in: catalog)
             allMediaItems = items  // Store all items
 
-            // Populate metadata cache from ALL items to ensure filters show all options
-            populateMetadataCache(from: items)
+            catalogRootNodes = Self.buildCatalogTree(paths: items.compactMap(\.originalPath))
 
-            // Build Catalog Tree
-            let paths = Set(items.compactMap { $0.originalPath }).map {
-                URL(fileURLWithPath: $0).deletingLastPathComponent().standardizedFileURL
-            }
-            let uniqueFolders = Array(Set(paths)).sorted { $0.path < $1.path }
-            catalogRootNodes = buildCatalogTree(from: uniqueFolders)
-
-            // Apply current filter
-            let filteredItems = filterItems(items)
-
-            let mapped = filteredItems.compactMap { item -> FileItem? in
-                guard let path = item.originalPath else { return nil }
-                let url = URL(fileURLWithPath: path)
-                // Use MediaItem ID for cache linking
-                return FileItem(
-                    url: url, isDirectory: false, uuid: item.id ?? UUID(),
-                    colorLabel: item.colorLabel, isFavorite: item.isFavorite,
-                    flagStatus: item.flagStatus,
-                    creationDate: item.importDate,
-                    modificationDate: item.modifiedDate, fileSize: item.fileSize,
-                    orientation: item.orientation == 0 ? nil : Int(item.orientation))
-            }
-            fileItems = sortItems(mapped)
-
-            // Start background thumbnail pre-fetching
-            startBackgroundThumbnailLoading(for: fileItems)
+            applyFilter()
 
             // Resume thumbnail generation if needed
             // Resume thumbnail generation if needed
@@ -2116,38 +1708,70 @@ public class MainViewModel: ObservableObject {
         }
     }
 
-    private func buildCatalogTree(from folders: [URL]) -> [CatalogFolderNode] {
-        guard !folders.isEmpty else { return [] }
+    /// 保存後の大量の Core Data オブジェクトの読み込み・ツリー構築・ソートは UI の外で行う。
+    func refreshCatalogAfterImport(_ catalogID: NSManagedObjectID) async {
+        let viewContext = persistenceController.container.viewContext
+        let context = persistenceController.newBackgroundContext()
 
-        // Only show explicitly added folders as roots (or their parents if reconstructed by buildTree).
-
-        // Calculate file counts (recursive for each root)
-        var fileCounts: [String: Int] = [:]
-        for item in allMediaItems {
-            if let path = item.originalPath {
-                // Check which root this file belongs to
-                // We use the longest matching root to handle nested roots correctly
-                var bestMatch: URL?
-                var maxLen = 0
-
-                for root in folders {
-                    if path.hasPrefix(root.path) {
-                        if root.path.count > maxLen {
-                            maxLen = root.path.count
-                            bestMatch = root
+        while appMode == .catalog, currentCatalog?.objectID == catalogID, !Task.isCancelled {
+            let collectionID = currentCollection?.objectID
+            let folder = selectedCatalogFolder?.url
+            let criteria = filterCriteria
+            let disabled = isFilterDisabled
+            let order = sortOption
+            let ascending = isSortAscending
+            do {
+                let result = try await context.perform {
+                    let request = MediaItem.fetchRequest()
+                    request.predicate = NSPredicate(format: "catalog == %@", catalogID)
+                    request.relationshipKeyPathsForPrefetching = ["exifData"]
+                    let all = try context.fetch(request)
+                    let tree = Self.buildCatalogTree(paths: all.compactMap(\.originalPath))
+                    let scoped: [MediaItem]
+                    if let collectionID {
+                        request.predicate = NSPredicate(format: "catalog == %@ AND collections CONTAINS %@", catalogID, collectionID)
+                        scoped = try context.fetch(request)
+                    } else if let folder {
+                        scoped = all.filter { item in
+                            guard let path = item.originalPath else { return false }
+                            return URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL == folder
                         }
+                    } else {
+                        scoped = all
                     }
+                    let (files, cache) = Self.catalogFilesAndMetadata(from: scoped)
+                    let filtered = disabled ? files : Self.filterFileItems(files, criteria: criteria, metadataCache: cache)
+                    let sorted = FileSortService.sortFiles(filtered, by: order, ascending: ascending, metadataCache: cache)
+                    return (all.map(\.objectID), tree, sorted, cache, Self.medianFilenameWidth(in: files))
                 }
-
-                if let match = bestMatch {
-                    let key = match.path.lowercased()
-                    fileCounts[key, default: 0] += 1
-                }
+                guard !Task.isCancelled, appMode == .catalog, currentCatalog?.objectID == catalogID,
+                      viewContext === persistenceController.container.viewContext else { return }
+                guard collectionID == currentCollection?.objectID, folder == selectedCatalogFolder?.url,
+                      criteria == filterCriteria, disabled == isFilterDisabled,
+                      order == sortOption, ascending == isSortAscending else { continue }
+                allMediaItems = result.0.compactMap { viewContext.object(with: $0) as? MediaItem }
+                catalogRootNodes = result.1
+                fileItems = result.2
+                metadataCache = result.3
+                updateCatalogListFilenameWidth(result.4)
+                reconcileCatalogSelection()
+                return
+            } catch {
+                Logger.shared.log("カタログの一覧を更新できませんでした: \(error)")
+                return
             }
         }
+    }
 
-        // Build Hierarchical Tree
-        return buildTree(urls: folders, fileCounts: fileCounts)
+    nonisolated private static func buildCatalogTree(paths: [String]) -> [CatalogFolderNode] {
+        var folders = Set<URL>()
+        var counts: [String: Int] = [:]
+        for path in paths {
+            let folder = URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL
+            folders.insert(folder)
+            counts[folder.path, default: 0] += 1
+        }
+        return buildTree(urls: folders.sorted { $0.path < $1.path }, fileCounts: counts)
     }
 
     // Helper Class for building
@@ -2172,22 +1796,22 @@ public class MainViewModel: ObservableObject {
         }
     }
 
-    private func buildTree(urls: [URL], fileCounts: [String: Int]) -> [CatalogFolderNode] {
+    nonisolated private static func buildTree(urls: [URL], fileCounts: [String: Int]) -> [CatalogFolderNode] {
         var nodes: [String: NodeBuilder] = [:]  // Key: Lowercase Path
 
         for url in urls {
-            let key = url.path.lowercased()
+            let key = url.path
             nodes[key] = NodeBuilder(url: url, fileCount: fileCounts[key] ?? 0)
         }
 
         var roots: [NodeBuilder] = []
 
         for url in urls {
-            let key = url.path.lowercased()
+            let key = url.path
             guard let node = nodes[key] else { continue }
 
             let parentURL = url.deletingLastPathComponent()
-            let parentKey = parentURL.path.lowercased()
+            let parentKey = parentURL.path
 
             if let parentNode = nodes[parentKey], parentKey != key {  // Ensure we don't parent to self (root)
                 parentNode.children.append(node)
@@ -2222,61 +1846,34 @@ public class MainViewModel: ObservableObject {
         return flattenedRoots.map { $0.toStruct() }.sorted { $0.name < $1.name }
     }
 
-    private func populateMetadataCache(from items: [MediaItem]) {
-        // Extract ObjectIDs on MainActor to avoid thread safety issues
-        let objectIDs = items.map { $0.objectID }
+    nonisolated private static func catalogMetadata(from item: MediaItem) -> ExifMetadata {
+        var metadata = ExifMetadata()
+        metadata.orientation = Int(item.orientation)
+        metadata.rating = Int(item.rating)
+        metadata.isFavorite = item.isFavorite
+        metadata.flagStatus = Int(item.flagStatus)
+        metadata.width = Int(item.width)
+        metadata.height = Int(item.height)
+        metadata.colorLabel = item.colorLabel
 
-        // Offload to background to avoid blocking Main Thread with Fault firing
-        let controller = self.persistenceController
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self = self else { return }
-            var newCache: [URL: ExifMetadata] = [:]
-
-            let bgContext = controller.newBackgroundContext()
-
-            await bgContext.perform {
-                for id in objectIDs {
-                    guard let item = try? bgContext.existingObject(with: id) as? MediaItem,
-                        let path = item.originalPath
-                    else { continue }
-                    let url = URL(fileURLWithPath: path)
-
-                    var meta = ExifMetadata()
-                    meta.orientation = Int(item.orientation)
-                    meta.rating = Int(item.rating)
-                    meta.isFavorite = item.isFavorite
-                    meta.flagStatus = Int(item.flagStatus)
-                    meta.width = Int(item.width)
-                    meta.height = Int(item.height)
-                    meta.colorLabel = item.colorLabel
-
-                    if let exif = item.exifData {
-                        meta.cameraMake = exif.cameraMake
-                        meta.cameraModel = exif.cameraModel
-                        meta.lensMake = exif.lensMake
-                        meta.lensModel = exif.lensModel
-                        meta.focalLength = exif.focalLength
-                        meta.aperture = exif.aperture
-                        meta.shutterSpeed = exif.shutterSpeed
-                        meta.iso = Int(exif.iso)
-                        meta.dateTimeOriginal = exif.dateTimeOriginal
-                        meta.software = exif.software
-                        meta.meteringMode = exif.meteringMode
-                        meta.flash = exif.flash
-                        meta.whiteBalance = exif.whiteBalance
-                        meta.exposureProgram = exif.exposureProgram
-                        meta.exposureCompensation = exif.exposureCompensation
-                    }
-                    newCache[url] = meta
-                }
-            }
-
-            let finalCache = newCache
-            await MainActor.run {
-                self.metadataCache = finalCache
-                self.objectWillChange.send()  // Trigger UI update
-            }
+        if let exif = item.exifData {
+            metadata.cameraMake = exif.cameraMake
+            metadata.cameraModel = exif.cameraModel
+            metadata.lensMake = exif.lensMake
+            metadata.lensModel = exif.lensModel
+            metadata.focalLength = exif.focalLength > 0 ? exif.focalLength : nil
+            metadata.aperture = exif.aperture > 0 ? exif.aperture : nil
+            metadata.shutterSpeed = exif.shutterSpeed
+            metadata.iso = exif.iso > 0 ? Int(exif.iso) : nil
+            metadata.dateTimeOriginal = exif.dateTimeOriginal
+            metadata.software = exif.software
+            metadata.meteringMode = exif.meteringMode
+            metadata.flash = exif.flash
+            metadata.whiteBalance = exif.whiteBalance
+            metadata.exposureProgram = exif.exposureProgram
+            metadata.exposureCompensation = exif.exposureCompensation
         }
+        return metadata
     }
 
     var expandedFolders: Set<String> = [] {
@@ -2325,150 +1922,118 @@ public class MainViewModel: ObservableObject {
 
     private var loadingTask: Task<Void, Never>?
 
+    private func cancelMetadataLoad() {
+        metadataTask?.cancel()
+        metadataTask = nil
+        isLoadingMetadata = false
+    }
+
+    private func cancelFolderWork() {
+        catalogDisplayTask?.cancel()
+        catalogDisplayTask = nil
+        loadingTask?.cancel()
+        loadingTask = nil
+        isLoading = false
+        cancelMetadataLoad()
+        folderRefreshTask?.cancel()
+        FileSystemMonitor.shared.stopMonitoring()
+    }
+
+    private var folderRefreshTask: Task<Void, Never>?
+
     // Internal for testing
     func loadFiles(in folder: FileItem) {
-        // Cancel previous tasks
         loadingTask?.cancel()
-        metadataTask?.cancel()
-
-        // Run in background to prevent UI blocking (spinner)
-        // Run in background to prevent UI blocking (spinner)
-        // Use Task.detached to ensure it runs off the MainActor
-
-        // Capture sort options for background sorting
-        let currentSortOption = self.sortOption
-        let currentSortAscending = self.isSortAscending
+        cancelMetadataLoad()
+        isLoading = true
+        let folderURL = folder.url
+        let oldFiles = allFiles
+        let previousCache = metadataCache
+        let order = sortOption
+        let ascending = isSortAscending
+        let persistence = persistenceController
 
         loadingTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let startTime = Date()
-            Logger.shared.log("DEBUG: Start loadFiles at \(startTime)")
-
-            guard let self = self else { return }
-
-            // Capture URL to avoid accessing actor-isolated property in detached task if possible,
-            // but we need 'folder'. 'folder' is a struct (FileItem), so capturing it is fine.
-            let folderURL = folder.url
-
-            // Disable count calculation for grid view loading (significant performance boost)
-            // Disable count calculation for grid view loading (significant performance boost)
-            // Disable count calculation for grid view loading (significant performance boost)
-            // FileSystemService methods are now nonisolated (synchronous)
-            let items = FileSystemService.shared.getContentsOfDirectory(
-                at: folderURL, calculateCounts: false)
-            let fsTime = Date()
-            Logger.shared.log(
-                "DEBUG: FS load took \(fsTime.timeIntervalSince(startTime))s for \(items.count) items"
-            )
-
-            let allowedExtensions = FileConstants.allAllowedExtensions
-
-            // Filter by extension only first
-            let rawFiles = items.filter { item in
-                !item.isDirectory && allowedExtensions.contains(item.url.pathExtension.lowercased())
+            guard let self else { return }
+            let items: [FileItem]
+            do {
+                items = try FileSystemService.shared.getFiles(in: folderURL, fetchMetadata: false)
+            } catch {
+                Logger.shared.log("フォルダ内のファイルを取得できませんでした: \(error)")
+                items = []
             }
-
-            // Sort in background (now fast due to pre-fetched attributes)
-            var sortedFiles = FileSortService.sortFiles(
-                rawFiles, by: currentSortOption, ascending: currentSortAscending)
-
-            // Enrich with Catalog Data (Overlay)
-            // We do this in background to avoid blocking Main Thread
-            // Enrich with Catalog Data (Overlay)
-            // We do this in background to avoid blocking Main Thread
-            // We do this in background to avoid blocking Main Thread
-            sortedFiles = self.enrichItemsWithCatalogData(
-                sortedFiles, persistenceController: self.persistenceController)
-            let sortTime = Date()
-            Logger.shared.log("DEBUG: Sort took \(sortTime.timeIntervalSince(fsTime))s")
-
-            if Task.isCancelled { return }
+            guard !Task.isCancelled else { return }
+            let previous = Dictionary(oldFiles.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+            let unchanged = Set(items.compactMap { file -> URL? in
+                if let old = previous[file.url], old.modificationDate == file.modificationDate,
+                    old.fileSize == file.fileSize { return file.url }
+                ExifReader.shared.invalidateCache(for: file.url)
+                return nil
+            })
+            let cache = previousCache.filter { unchanged.contains($0.key) }
+            let sorted = FileSortService.sortFiles(items, by: order, ascending: ascending, metadataCache: cache)
 
             await MainActor.run {
-                let mainStart = Date()
-                // Ensure we are still looking at the same folder
-                guard self.currentFolder?.url == folderURL else { return }
-
-                self.allFiles = sortedFiles  // Store sorted files
-
-                // Apply current filters (Main Thread, but usually fast)
-                // Note: Filter should preserve order
-                let filtered = self.filterFileItems(self.allFiles)
-                self.fileItems = filtered
-
-                // Apply current sort (just in case filter messed up order, but usually filter preserves)
-                // Actually, we already sorted `allFiles`. `filterFileItems` preserves order.
-
-                let mainEnd = Date()
-                // Logger.shared.log("DEBUG: MainActor update took \(mainEnd.timeIntervalSince(mainStart))s")
-
+                guard !Task.isCancelled, self.currentFolder?.url == folderURL else { return }
                 self.isLoading = false
-
-                // Start background metadata loading
-                Task {
-                    await self.loadMetadataForCurrentFolder()
+                self.isLoadingMetadata = !sorted.isEmpty
+                self.allFiles = sorted
+                self.metadataCache = cache
+                if self.sortOption == order, self.isSortAscending == ascending {
+                    self.fileItems = self.isFilterDisabled ? sorted : self.filterFileItems(sorted)
+                    self.reconcileCatalogSelection()
+                } else {
+                    self.applyFilter()
                 }
+            }
+            guard !Task.isCancelled, !sorted.isEmpty else { return }
 
-                // Start background thumbnail pre-fetching
-                self.startBackgroundThumbnailLoading(for: filtered)
+            let tagged = sorted.map { file in
+                var item = file
+                if !Task.isCancelled { item.colorLabel = FileSystemService.shared.getColorLabel(from: file.url) }
+                return item
+            }
+            guard !Task.isCancelled else { return }
+            let enriched = self.enrichItemsWithCatalogData(tagged, persistenceController: persistence)
+            await MainActor.run {
+                guard !Task.isCancelled, self.currentFolder?.url == folderURL else { return }
+                let selectedURLs = Set(self.selectedFiles.map(\.url))
+                let currentURL = self.currentFile?.url
+                let latest = Dictionary(self.allFiles.map { ($0.url, $0) },
+                                        uniquingKeysWith: { first, _ in first })
+                self.allFiles = enriched.map { file in
+                    var item = file
+                    if let edit = latest[item.url] {
+                        item.rating = edit.rating ?? item.rating ?? previous[item.url]?.rating
+                        item.colorLabel = edit.colorLabel ?? item.colorLabel
+                        item.isFavorite = edit.isFavorite ?? item.isFavorite
+                        item.flagStatus = edit.flagStatus ?? item.flagStatus
+                    }
+                    return item
+                }
+                if !selectedURLs.isEmpty {
+                    self.selectedFiles = Set(self.allFiles.filter { selectedURLs.contains($0.url) })
+                    self.currentFile = self.allFiles.first { $0.url == currentURL }
+                }
+                self.applyFilter()
+                self.startMetadataLoad(for: self.allFiles)
             }
         }
 
-        // Start monitoring (MainActor is fine for setup, but callback is async)
-        FileSystemMonitor.shared.startMonitoring(url: folder.url) { [weak self] in
+        FileSystemMonitor.shared.startMonitoring(url: folderURL) { [weak self] in
             Task { @MainActor in
-                guard let self = self else { return }
-
-                // Skip reload if we are actively updating metadata (prevents flash/selection loss)
-                if self.isUpdatingMetadata { return }
-
-                // Debounce
-                try? await Task.sleep(nanoseconds: 500_000_000)  // 0.5s
-
-                // Check again after sleep
-                if self.isUpdatingMetadata { return }
-
-                if let current = self.currentFolder, current.url.standardizedFileURL == folder.url.standardizedFileURL {
-                    self.loadFiles(in: current)
-                    // Also trigger global refresh for sidebar
-                    self.fileSystemRefreshID = UUID()
-                }
-
-                // Catalog Mode Sync
-                if self.appMode == .catalog, let catalogFolder = self.selectedCatalogFolder,
-                    catalogFolder.url.standardizedFileURL == folder.url.standardizedFileURL
-                {
-                    Logger.shared.log(
-                        "MainViewModel: FileSystem change detected in Catalog Folder: \(folder.url.lastPathComponent)"
-                    )
-                    // We need to refresh the view.
-                    // Since we are in Catalog Mode, fileItems come from MediaItems.
-                    // If a file was added/removed externally, it won't be in MediaItems until we import/update.
-                    // But if metadata changed (e.g. label), we should update it.
-
-                    // 1. Invalidate Exif Cache for visible items
-                    // We don't know which file changed, so we might need to invalidate all in this folder?
-                    // Or just rely on the fact that if we reload, we re-read?
-
-                    // 2. Reload MediaItems?
-                    // loadMediaItems(from: currentCatalog) reloads ALL items. Expensive.
-                    // But applyFilter filters them.
-
-                    // Let's try to just re-apply filter to refresh the view?
-                    // But applyFilter uses existing allMediaItems.
-
-                    // If we want to see *external* changes, we might need to re-fetch from DB?
-                    // But DB doesn't have external changes yet.
-
-                    // The user wants "Sync".
-                    // If they changed a label in Finder, we want to see it.
-                    // We need to re-read metadata for the displayed items.
-
-                    // Trigger a metadata reload for current items
-                    Task {
-                        await self.loadMetadataForCurrentFolder()
+                guard let self, !self.isUpdatingMetadata, self.currentFolder?.url == folderURL else { return }
+                self.folderRefreshTask?.cancel()
+                self.folderRefreshTask = Task {
+                    do {
+                        try await Task.sleep(for: .milliseconds(500))
+                    } catch {
+                        return
                     }
-
-                    // Also, if we want to support "Update Catalog" automatically:
+                    guard !self.isUpdatingMetadata, let current = self.currentFolder,
+                          current.url == folderURL else { return }
+                    self.loadFiles(in: current)
+                    self.fileSystemRefreshID = UUID()
                 }
             }
         }
@@ -2481,371 +2046,206 @@ public class MainViewModel: ObservableObject {
     nonisolated func enrichItemsWithCatalogData(
         _ items: [FileItem], persistenceController: PersistenceController
     ) -> [FileItem] {
-        // We need to access Core Data. Since we are in detached task, use newBackgroundContext.
+        guard !items.isEmpty else { return [] }
         let context = persistenceController.newBackgroundContext()
-        var enrichedItems = items
 
-        context.performAndWait {
-            // Optimize: Fetch all relevant MediaItems in one go
-            // We match by originalPath.
-            let paths = items.map { $0.url.path }
-            let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-            request.predicate = NSPredicate(format: "originalPath IN %@", paths)
-
-            do {
-                let mediaItems = try context.fetch(request)
-                // Create a map for fast lookup
-                let mediaItemMap = Dictionary(
-                    uniqueKeysWithValues: mediaItems.compactMap { item -> (String, MediaItem)? in
-                        guard let path = item.originalPath else { return nil }
-                        return (path, item)
-                    })
-
-                // Update FileItems
-                for i in 0..<enrichedItems.count {
-                    let path = enrichedItems[i].url.path
-                    if let mediaItem = mediaItemMap[path] {
-                        var item = enrichedItems[i]
-
-                        // Overlay Metadata
-                        // Rating
-                        item.rating = Int(mediaItem.rating)
-
-                        // Label (Color)
-                        if let label = mediaItem.colorLabel {
-                            item.colorLabel = label
-                        }
-
-                        // Favorite
-                        item.isFavorite = mediaItem.isFavorite
-
-                        // Flag
-                        item.flagStatus = mediaItem.flagStatus
-
-                        // UUID (Link to Catalog Item)
-                        item.uuid = mediaItem.id
-
-                        enrichedItems[i] = item
-                    }
-                }
-            } catch {
-                Logger.shared.log("Failed to fetch catalog data for enrichment: \(error)")
-            }
-        }
-
-        return enrichedItems
-    }
-
-    private var thumbnailLoadingTask: Task<Void, Never>?
-
-    private func startBackgroundThumbnailLoading(for items: [FileItem]) {
-        thumbnailLoadingTask?.cancel()
-
-        let size = CGSize(width: thumbnailSize, height: thumbnailSize)
-        // Capture items and size
-        thumbnailLoadingTask = Task.detached(priority: .utility) {
-            for item in items {
-                if Task.isCancelled { return }
-
-                // Check if already cached (Memory)
-                let key = "\(item.url.path)_\(Int(size.width))x\(Int(size.height))_v4"
-                if ImageCacheService.shared.image(forKey: key) != nil {
-                    continue
-                }
-
-                // Generate (will cache automatically)
-                // We don't need the result here, just trigger generation/caching
-                _ = await ThumbnailGenerator.shared.generateThumbnail(for: item.url, size: size)
-
-                // Yield to allow other tasks (like UI scrolling) to take precedence
-                await Task.yield()
-            }
-        }
-    }
-
-    func loadRootFolders() async {
-        // FileSystemService methods are now nonisolated (synchronous)
-        let roots = FileSystemService.shared.getRootFolders()
-        await MainActor.run {
-            self.rootFolders = roots
-            // Restore last used catalog
-            self.loadCurrentCatalogID()
-            
-            // Restore last used folder if we are not in catalog mode by default
-            let defaultMode = UserDefaults.standard.string(forKey: "defaultAppMode")
-            if defaultMode != "catalogs" {
-                var folderToOpen: URL? = nil
-                
-                if let lastPath = UserDefaults.standard.string(forKey: "lastOpenedFolder"),
-                   FileManager.default.fileExists(atPath: lastPath) {
-                    folderToOpen = URL(fileURLWithPath: lastPath)
-                } else {
-                    // Fallback to default (Pictures)
-                    folderToOpen = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
-                }
-                
-                if let targetURL = folderToOpen {
-                    // Temporarily set a default FileItem. openFolder will handle the rest.
-                    self.openFolder(FileItem(url: targetURL, isDirectory: true))
+        return context.performAndWait {
+            var filesByPath: [String: Int] = [:]
+            for (index, item) in items.enumerated() {
+                let path = item.url.path
+                filesByPath[path] = index
+                if path.hasPrefix("/var/") {
+                    filesByPath["/private" + path] = index
+                } else if path.hasPrefix("/private/var/") {
+                    filesByPath[String(path.dropFirst(8))] = index
                 }
             }
-        }
-    }
 
-    public func loadMetadataForCurrentFolder(items: [URL]? = nil, localRatings: [URL: Int16]? = nil)
-        async
-    {
-        isLoadingMetadata = true
-        // NOTE: metadataCacheはここでクリアしない。
-        // クリアするとフォルダ切り替え直後の非同期ロード中にapplyFilterが走って
-        // 評価が0扱いになりフィルター誤動作が発生するため、個別上書きで対応する。
-
-        let itemsToLoad: [FileItem]
-        if let urls = items {
-            // Create temporary FileItems for loading if passed directly
-            itemsToLoad = urls.map { FileItem(url: $0, isDirectory: false) }
-        } else {
-            itemsToLoad = allFiles
-        }
-
-        // Pre-fetch ratings from Core Data to prevent overwrite by empty Exif
-        // Pre-fetch ratings from Core Data to prevent overwrite by empty Exif
-        var localRatingsMap: [URL: Int16] = localRatings ?? [:]
-
-        if localRatings == nil {
-            let context = persistenceController.newBackgroundContext()
-            await context.perform {
+            var result = items
+            var matchedIndices = Set<Int>()
+            // 分割して SQLite のバインド変数上限を超えないようにする。
+            let folderPaths = Set(items.map { $0.url.deletingLastPathComponent().path })
+            let folder = folderPaths.count == 1 ? folderPaths.first : nil
+            let groups: [[String]] = filesByPath.count > 400 && folder != nil
+                ? [[]] : Array(filesByPath.keys).chunked(into: 400)
+            for paths in groups {
+                guard !Task.isCancelled else { break }
                 let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                let paths = itemsToLoad.map { $0.url.path }
-                request.predicate = NSPredicate(format: "originalPath IN %@", paths)
-                if let items = try? context.fetch(request) {
-                    for item in items {
-                        if let path = item.originalPath {
-                            localRatingsMap[URL(fileURLWithPath: path)] = item.rating
-                        }
+                if paths.isEmpty, let folder {
+                    let prefix = folder == "/" ? "/" : folder + "/"
+                    let alias = prefix.hasPrefix("/private/var/") ? String(prefix.dropFirst(8)) : "/private" + prefix
+                    request.predicate = NSPredicate(
+                        format: "originalPath BEGINSWITH %@ OR originalPath BEGINSWITH %@", prefix, alias)
+                } else {
+                    request.predicate = NSPredicate(format: "originalPath IN %@", paths)
+                }
+                request.sortDescriptors = [NSSortDescriptor(key: "id", ascending: true)]
+                do {
+                    for media in try context.fetch(request) {
+                        guard let path = media.originalPath, let index = filesByPath[path],
+                              matchedIndices.insert(index).inserted else { continue }
+                        result[index].rating = Int(media.rating)
+                        result[index].colorLabel = media.colorLabel ?? result[index].colorLabel
+                        result[index].isFavorite = media.isFavorite
+                        result[index].flagStatus = media.flagStatus
+                        result[index].uuid = media.id
                     }
+                } catch {
+                    Logger.shared.log("カタログの属性を取得できませんでした: \(error)")
                 }
             }
+            return result
         }
+    }
 
-        // Let's fetch everything into a struct map here.
-        var localMetadataMap: [URL: (rating: Int16, isFavorite: Bool, flagStatus: Int16, colorLabel: String?, uuid: UUID?)] = [:]
+    func loadRootFolders(restoreSelection: Bool = false) async {
+        let roots = await Task.detached(priority: .utility) {
+            FileSystemService.shared.getRootFolders()
+        }.value
+        rootFolders = roots
+        guard restoreSelection, !Task.isCancelled, currentFolder == nil,
+              currentCatalog == nil, selectedPhotosGroupID == nil else { return }
 
-        let context = persistenceController.newBackgroundContext()
-        await context.perform {
-            let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-            let paths = itemsToLoad.flatMap { item -> [String] in
-                let p = item.url.path
-                var variants = [p]
-                if p.hasPrefix("/var/") { variants.append("/private" + p) }
-                if p.hasPrefix("/private/var/") { variants.append(String(p.dropFirst(8))) }
-                return variants
-            }
-            print("DEBUG VM: Fetching paths: \(paths)")
-            request.predicate = NSPredicate(format: "originalPath IN %@", paths)
-            if let items = try? context.fetch(request) {
-                print("DEBUG VM: Fetched \(items.count) MediaItems from CoreData")
-                for item in items {
-                    if let path = item.originalPath {
-                        print("DEBUG VM: Mapping path: \(path) -> \(item.colorLabel ?? "nil")")
-                        if let matched = itemsToLoad.first(where: { $0.url.path == path || "/private" + $0.url.path == path || $0.url.path == "/private" + path }) {
-                            print("DEBUG VM: Matched item! \(matched.url.standardizedFileURL)")
-                            localMetadataMap[matched.url.standardizedFileURL] = (
-                                item.rating, item.isFavorite, item.flagStatus, item.colorLabel, item.id
-                            )
-                        }
-                    }
+        loadCurrentCatalogID()
+        guard UserDefaults.standard.string(forKey: "defaultAppMode") != "catalogs" else { return }
+
+        let folder: URL?
+        if let lastPath = UserDefaults.standard.string(forKey: "lastOpenedFolder"),
+            FileManager.default.fileExists(atPath: lastPath) {
+            folder = URL(fileURLWithPath: lastPath)
+        } else {
+            folder = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+        }
+        if let folder {
+            openFolder(FileItem(url: folder, isDirectory: true))
+        }
+    }
+
+    public func loadMetadataForCurrentFolder(items: [URL]? = nil, localRatings: [URL: Int16]? = nil) async {
+        guard items != nil || currentFolder != nil || selectedPhotosGroupID != nil else { return }
+        let files = items?.map { FileItem(url: $0, isDirectory: false) } ?? allFiles
+        let task = startMetadataLoad(
+            for: files, needsCatalogOverlay: items != nil || selectedPhotosGroupID != nil,
+            localRatings: localRatings ?? [:])
+        await task?.value
+    }
+
+    @discardableResult
+    private func startMetadataLoad(
+        for files: [FileItem], needsCatalogOverlay: Bool = false, localRatings: [URL: Int16] = [:]
+    ) -> Task<Void, Never>? {
+        cancelMetadataLoad()
+        guard !files.isEmpty else { return nil }
+        isLoadingMetadata = true
+        let initialFiles = Dictionary(allFiles.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let items: [FileItem]
+            if needsCatalogOverlay {
+                let lookup = Task.detached(priority: .userInitiated) {
+                    self.enrichItemsWithCatalogData(files, persistenceController: self.persistenceController)
+                }
+                items = await withTaskCancellationHandler {
+                    await lookup.value
+                } onCancel: {
+                    lookup.cancel()
                 }
             } else {
-                print("DEBUG VM: Fetch failed entirely")
+                items = files
             }
-        }
 
-        metadataTask = Task {
             var batch: [URL: ExifMetadata] = [:]
-
-            // Separate RAWs and Non-RAWs
-            let rawExtensions = FileConstants.allowedImageExtensions.filter {
-                !["jpg", "jpeg", "png", "heic", "tiff", "gif", "webp"].contains($0)
+            var lastPublish = ContinuousClock.now
+            for chunk in items.chunked(into: 200) {
+                guard !Task.isCancelled else { return }
+                let metadata = await ExifReader.shared.readExifBatch(from: chunk.map(\.url))
+                guard !Task.isCancelled else { return }
+                for item in chunk {
+                    let url = item.url
+                    var data = metadata[url] ?? ExifMetadata()
+                    let catalogRating = item.isFavorite == nil ? nil : item.rating
+                    data.rating = catalogRating ?? localRatings[url].map(Int.init) ?? data.rating
+                    data.isFavorite = item.isFavorite ?? data.isFavorite
+                    data.flagStatus = item.flagStatus.map(Int.init) ?? data.flagStatus
+                    if item.isFavorite != nil { data.colorLabel = item.colorLabel }
+                    batch[url] = data
+                }
+                if lastPublish.duration(to: .now) >= .milliseconds(350) {
+                    self.metadataCache.merge(batch) { _, new in new }
+                    batch.removeAll(keepingCapacity: true)
+                    lastPublish = .now
+                }
             }
 
-            let rawItems = itemsToLoad.filter {
-                rawExtensions.contains($0.url.pathExtension.lowercased())
-            }
-            let otherItems = itemsToLoad.filter {
-                !rawExtensions.contains($0.url.pathExtension.lowercased())
-            }
-
-            // 1. Process RAWs in batches (ExifTool)
-
-            // We can process all RAWs in one go or chunks. readExifBatch handles chunks.
-            if !rawItems.isEmpty {
-                let rawURLs = rawItems.map { $0.url }
-                let rawMetadata = await ExifReader.shared.readExifBatch(from: rawURLs)
-
-                // Process results and merge with local ratings
-                // Process results and merge with local ratings
-                await MainActor.run {
-                    for item in rawItems {
-                        var data = rawMetadata[item.url] ?? ExifMetadata()
-
-                        // Dimensions are already swapped by ExifReader
-                        // if [5, 6, 7, 8].contains(data.orientation ?? 1) { ... }
-
-                        // Merge Rating and Flags
-                        if let local = localMetadataMap[item.url.standardizedFileURL] {
-                            data.rating = Int(local.rating)
-                            data.isFavorite = local.isFavorite
-                            data.flagStatus = Int(local.flagStatus)
-                            data.colorLabel = local.colorLabel
-                        } else if let localRating = localRatingsMap[item.url.standardizedFileURL] {
-                            // Fallback if map failed but rating map exists (unlikely)
-                            data.rating = Int(localRating)
-                        }
-                        self.metadataCache[item.url.standardizedFileURL] = data
+            guard !Task.isCancelled else { return }
+            if !batch.isEmpty { self.metadataCache.merge(batch) { _, new in new } }
+            if self.currentFolder != nil {
+                var edits: [URL: ExifMetadata] = [:]
+                self.allFiles = self.allFiles.map { file in
+                    guard let original = initialFiles[file.url], var metadata = self.metadataCache[file.url]
+                    else { return file }
+                    var updated = file
+                    if file.rating != original.rating {
+                        metadata.rating = file.rating
+                    } else {
+                        updated.rating = metadata.rating
                     }
-                    
-                    self.syncFileItemsWithMetadataMap(localMetadataMap)
-
-                    // Re-sort if needed (e.g. if sorting by Date which depends on Exif)
-                    if self.sortOption == .date { self.applySort() }
-                }
-            }
-
-            if Task.isCancelled { return }
-
-            // 2. Process others one by one (CGImageSource is fast enough usually, or we can batch if needed)
-            var count = 0
-            for item in otherItems {
-                if Task.isCancelled { break }
-
-                var exif = await ExifReader.shared.readExif(from: item.url) ?? ExifMetadata()
-
-                // Merge Rating and Flags
-                if let local = localMetadataMap[item.url.standardizedFileURL] {
-                    exif.rating = Int(local.rating)
-                    exif.isFavorite = local.isFavorite
-                    exif.flagStatus = Int(local.flagStatus)
-                    exif.colorLabel = local.colorLabel
-                } else if let localRating = localRatingsMap[item.url.standardizedFileURL] {
-                    exif.rating = Int(localRating)
-                }
-
-                batch[item.url.standardizedFileURL] = exif
-                count += 1
-
-                // Batch update every 200 items to reduce UI flickering
-                if count >= 200 {
-                    let currentBatch = batch
-                    await MainActor.run {
-                        for (url, data) in currentBatch {
-                            self.metadataCache[url.standardizedFileURL] = data
-                        }
-                        if self.sortOption == .date { self.applySort() }
+                    if file.colorLabel != original.colorLabel { metadata.colorLabel = file.colorLabel }
+                    if file.isFavorite != original.isFavorite { metadata.isFavorite = file.isFavorite }
+                    if file.flagStatus != original.flagStatus { metadata.flagStatus = file.flagStatus.map(Int.init) }
+                    if file.rating != original.rating || file.colorLabel != original.colorLabel
+                        || file.isFavorite != original.isFavorite || file.flagStatus != original.flagStatus {
+                        edits[file.url] = metadata
                     }
-                    batch.removeAll()
-                    count = 0
-                    try? await Task.sleep(nanoseconds: 5_000_000)  // 5ms yield
+                    return updated
                 }
+                if !edits.isEmpty { self.metadataCache.merge(edits) { _, new in new } }
             }
-
-            // MARK: - Thumbnail Service
-            @ObservedObject var thumbnailService = ThumbnailGenerationService.shared
-
-            var isGeneratingThumbnails: Bool { thumbnailService.isGenerating }
-            var thumbnailProgress: Double { thumbnailService.progress }
-            var thumbnailStatusMessage: String { thumbnailService.statusMessage }
-
-            // ...
-
-            // Final batch for others
-            let finalBatch = batch
-            await MainActor.run {
-                for (url, data) in finalBatch {
-                    // Fix: Use standardized URL for cache key to match FileItem
-                    self.metadataCache[url.standardizedFileURL] = data
-                }
-                self.syncFileItemsWithMetadataMap(localMetadataMap)
-                self.isLoadingMetadata = false
-
-                // Re-sort if needed (e.g. if sorting by Date which depends on Exif)
-                if self.sortOption == .date {
-                    self.applySort()
-                }
-
-                // メタデータロード完了後に必ずフィルターを再適用する。
-                // syncFileItemsWithMetadataMap は allFiles に変化がない場合 applyFilter を呼ばないため、
-                // メタデータロード前にフィルターを設定してもキャッシュが揃った時点で再反映が必要。
-                self.applyFilter()
-            }
+            self.isLoadingMetadata = false
+            self.metadataTask = nil
+            self.applyFilter()
         }
-    }
-
-    private func syncFileItemsWithMetadataMap(_ map: [URL: (rating: Int16, isFavorite: Bool, flagStatus: Int16, colorLabel: String?, uuid: UUID?)]) {
-        if appMode != .folders { return }
-        var changed = false
-        for i in 0..<allFiles.count {
-            let url = allFiles[i].url.standardizedFileURL
-            if let local = map[url] {
-                if allFiles[i].rating != Int(local.rating) ||
-                   allFiles[i].isFavorite != local.isFavorite ||
-                   allFiles[i].flagStatus != local.flagStatus ||
-                   allFiles[i].colorLabel != local.colorLabel ||
-                   allFiles[i].uuid != local.uuid {
-                   
-                    allFiles[i].rating = Int(local.rating)
-                    allFiles[i].isFavorite = local.isFavorite
-                    allFiles[i].flagStatus = local.flagStatus
-                    allFiles[i].colorLabel = local.colorLabel
-                    if let uuid = local.uuid {
-                        allFiles[i].uuid = uuid
-                    }
-                    changed = true
-                }
-            }
-        }
-        if changed {
-            applyFilter()
-        }
+        metadataTask = task
+        return task
     }
 
     // MARK: - Thumbnail Resume
     func checkForMetadataMismatches() {
-        guard let catalog = currentCatalog else { return }
-        let catalogID = catalog.objectID
-
-        let controller = self.persistenceController
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self = self else { return }
-            let context = controller.newBackgroundContext()
-
-            var missingIDs: [NSManagedObjectID] = []
-
-            await context.perform {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+        guard let catalogID = currentCatalog?.objectID else { return }
+        let context = persistenceController.newBackgroundContext()
+        let cache = ThumbnailCacheService.shared
+        let directory = cache.directory
+        Task {
+            let (missingIDs, unavailable) = await context.perform {
+                let request = MediaItem.fetchRequest()
                 request.predicate = NSPredicate(format: "catalog == %@", catalogID)
-
-                if let items = try? context.fetch(request) {
-                    for item in items {
-                        let uuid = item.id ?? UUID()
-                        if ThumbnailCacheService.shared.loadThumbnail(for: uuid) == nil {
-                            // Check if file is available
-                            if let path = item.originalPath,
-                                FileManager.default.fileExists(atPath: path)
-                            {
-                                missingIDs.append(item.objectID)
-                            }
-                        }
+                request.fetchBatchSize = 500
+                guard let items = try? context.fetch(request) else { return ([NSManagedObjectID](), 0) }
+                var missing: [NSManagedObjectID] = []
+                var unavailable = 0
+                let fs = FileManager.default
+                for item in items {
+                    guard let uuid = item.id, let path = item.originalPath,
+                          FileConstants.allowedImageExtensions.contains((path as NSString).pathExtension.lowercased())
+                    else { continue }
+                    let original = URL(fileURLWithPath: path)
+                    if fs.fileExists(atPath: cache.cachePath(for: uuid, in: directory, originalURL: original).path),
+                       fs.fileExists(atPath: cache.cachePath(for: uuid, type: .preview, in: directory, originalURL: original).path) {
+                        continue
+                    }
+                    if fs.fileExists(atPath: path) {
+                        missing.append(item.objectID)
+                    } else if original.pathExtension.lowercased() != "raf"
+                                || !fs.fileExists(atPath: cache.cachePath(for: uuid, in: directory).path)
+                                || !fs.fileExists(atPath: cache.cachePath(for: uuid, type: .preview, in: directory).path) {
+                        unavailable += 1
                     }
                 }
+                return (missing, unavailable)
             }
-
-            if !missingIDs.isEmpty {
-                let idsToQueue = missingIDs
-                await MainActor.run {
-                    ThumbnailGenerationService.shared.enqueue(items: idsToQueue)
-                }
-            }
+            guard currentCatalog?.objectID == catalogID, cache.directory == directory else { return }
+            ThumbnailGenerationService.shared.updateUnavailablePreviewCount(unavailable)
+            ThumbnailGenerationService.shared.enqueue(items: missingIDs)
         }
     }
 
@@ -3214,74 +2614,40 @@ public class MainViewModel: ObservableObject {
     }
 
     func removeFolderFromCatalog(_ folderURL: URL) {
-        guard let catalog = currentCatalog else { return }
-        let catalogID = catalog.objectID
-        let folderPath = folderURL.path
-
-        let controller = self.persistenceController
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self = self else { return }
-
-            let context = controller.newBackgroundContext()
-
-            // 1. Perform DB operations (Synchronous block inside perform)
-            await context.perform {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                guard let ctxCatalog = context.object(with: catalogID) as? Catalog else { return }
-
-                request.predicate = NSPredicate(
-                    format: "catalog == %@ AND originalPath BEGINSWITH %@", ctxCatalog, folderPath)
-
-                do {
-                    let items = try context.fetch(request)
-
-                    // Cancel generation first
-                    let objectIDs = items.map { $0.objectID }
-                    Task { @MainActor in
-                        ThumbnailGenerationService.shared.cancelGeneration(for: objectIDs)
-                    }
-
-                    for item in items {
-                        // Remove thumbnail
-                        let uuid = item.id ?? UUID()
-                        ThumbnailCacheService.shared.deleteThumbnail(for: uuid)
-
-                        context.delete(item)
-                    }
-
-                    try context.save()
-
-                } catch {
-                    print("Failed to remove folder from catalog: \(error)")
-                }
-            }
-
-            // 2. UI Updates on MainActor (After DB op is done)
-            await MainActor.run {
-                // If current file is in the removed folder, clear it
-                if let current = self.currentFile, current.url.path.hasPrefix(folderPath) {
-                    self.currentFile = nil
-                }
-
-                // Refresh catalog view
-                if let currentCatalog = self.currentCatalog, currentCatalog.objectID == catalogID {
-                    self.loadMediaItems(from: currentCatalog)
-
-                    // Clear selection if we removed the selected folder or its parent
-                    if let selected = self.selectedCatalogFolder,
-                        selected.url.path.hasPrefix(folderPath)
-                    {
-                        self.selectedCatalogFolder = nil
-                        self.applyFilter()
-                    }
-                }
+        Task {
+            do {
+                try await removeCatalogFolder(folderURL)
+            } catch {
+                errorMessage = error.localizedDescription
+                showError = true
             }
         }
     }
 
-    // filterByFolder is not needed as public method anymore since we use selectedCatalogFolder state + applyFilter
-    // But we can keep it if needed or remove it. The previous implementation was unused.
-    // Let's rely on applyFilter logic we added earlier.
+    func removeCatalogFolder(_ folderURL: URL) async throws {
+        guard let catalogID = currentCatalog?.objectID else { return }
+        let path = folderURL.standardizedFileURL.path
+        let prefix = path == "/" ? path : path + "/"
+        let context = persistenceController.newBackgroundContext()
+        let removed = try await context.perform {
+            let request = MediaItem.fetchRequest()
+            request.predicate = NSPredicate(format: "catalog == %@ AND originalPath BEGINSWITH %@", catalogID, prefix)
+            let items = try context.fetch(request)
+            let removed = items.map { ($0.objectID, $0.id) }
+            items.forEach(context.delete)
+            if context.hasChanges { try context.save() }
+            return removed
+        }
+        ThumbnailGenerationService.shared.cancelGeneration(for: removed.map(\.0))
+        guard currentCatalog?.objectID == catalogID else { return }
+        for (_, uuid) in removed {
+            if let uuid { ThumbnailCacheService.shared.deleteThumbnail(for: uuid) }
+        }
+        if let selected = selectedCatalogFolder?.url.path, selected == path || selected.hasPrefix(prefix) {
+            selectedCatalogFolder = nil
+        }
+        await refreshCatalogAfterImport(catalogID)
+    }
 
     @Published var thumbnailSize: CGFloat = 150
 
@@ -4099,7 +3465,7 @@ public class MainViewModel: ObservableObject {
     }
 
     func regenerateThumbnails(for items: [FileItem]) {
-        let uuids = items.map { $0.uuid }
+        let uuids = items.compactMap(\.uuid)
         guard !uuids.isEmpty else { return }
 
         // Fetch ObjectIDs for UUIDs
@@ -4112,7 +3478,7 @@ public class MainViewModel: ObservableObject {
                 let objectIDs = mediaItems.map { $0.objectID }
 
                 Task { @MainActor in
-                    ThumbnailGenerationService.shared.enqueue(items: objectIDs)
+                    ThumbnailGenerationService.shared.enqueue(items: objectIDs, regenerate: true)
                     Logger.shared.log(
                         "MainViewModel: Enqueued \(objectIDs.count) items for thumbnail regeneration."
                     )
@@ -4151,302 +3517,71 @@ public class MainViewModel: ObservableObject {
     }
 
     func checkForUpdates(catalog: Catalog, scope: URL? = nil) async -> CatalogUpdateStats {
-        isScanningCatalog = true
-        defer { isScanningCatalog = false }
-
         let catalogID = catalog.objectID
+        let context = persistenceController.newBackgroundContext()
+        let root = scope?.standardizedFileURL
 
-        let controller = self.persistenceController
-
-        return await Task.detached(priority: .userInitiated) {
-            var stats = CatalogUpdateStats()
-
-            // 1. Get all known files in DB
-            let context = controller.newBackgroundContext()
-
-            var dbFiles: [URL: (date: Date?, rating: Int, label: String?, hasExifData: Bool)] = [:]
-
-            // Create request inside the block to avoid Sendable warning
-            context.performAndWait {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                if let scope = scope {
+        return await Task.detached(priority: .utility) {
+            let known = await context.perform {
+                let request = MediaItem.fetchRequest()
+                if let root {
+                    let prefix = root.path == "/" ? "/" : root.path + "/"
                     request.predicate = NSPredicate(
-                        format: "catalog == %@ AND originalPath BEGINSWITH %@", catalogID,
-                        scope.path)
+                        format: "catalog == %@ AND originalPath BEGINSWITH %@", catalogID, prefix)
                 } else {
                     request.predicate = NSPredicate(format: "catalog == %@", catalogID)
                 }
-
-                if let items = try? context.fetch(request) {
-                    for item in items {
-                        if let path = item.originalPath {
-                            let url = URL(fileURLWithPath: path)
-                            dbFiles[url] = (
-                                item.modifiedDate, Int(item.rating), item.colorLabel,
-                                item.exifData != nil
-                            )
-                        }
+                request.relationshipKeyPathsForPrefetching = ["exifData"]
+                let items = (try? context.fetch(request)) ?? []
+                return Dictionary(items.compactMap { item in
+                    item.originalPath.map {
+                        (URL(fileURLWithPath: $0).standardizedFileURL,
+                         (item.modifiedDate, Int(item.rating), item.colorLabel, item.exifData != nil))
                     }
-                }
+                }, uniquingKeysWith: { first, _ in first })
             }
 
-            // 2. Scan disk
-            // We need to know which folders are in the catalog.
-            // Catalog has root folders?
-            // Actually, `importFolderToCatalog` adds items.
-            // We should scan the folders that are *roots* of the catalog.
-            // But `Catalog` doesn't explicitly store "root folders" list in a simple way if we imported multiple.
-            // We can infer roots from `dbFiles` or if we have a separate `CatalogFolder` entity?
-            // We don't have `CatalogFolder` entity persisted?
-            // Wait, `CatalogFolderNode` is built from `MediaItem` paths.
-            // So we should scan the common ancestors?
-            // Or just iterate all folders that contain at least one file?
-            // Better: The user usually imports a specific folder.
-            // If we imported `/Photos/2023` and `/Photos/2024`.
-            // We should scan those.
-            // But we don't store the "Imported Roots".
-            // We only have `MediaItem`s.
-            // This is a limitation of the current schema if we want to detect *new* files in those folders.
-            // We can try to deduce roots: Find shortest paths.
-            // Or, we can just assume the user wants to update files *already in the catalog* (check for deleted/updated)
-            // AND check for new files *in the same directories* as existing files.
-
-            var directoriesToScan: Set<URL> = []
-            if let scope = scope {
-                directoriesToScan.insert(scope)
-                // Also add subdirectories of scope that are in DB?
-                // Actually, if we want to find NEW files in subfolders, we should scan recursively?
-                // Or just scan the folders we know about + the scope root?
-                // If the user says "Update Folder", they usually expect recursive update.
-                // But our scan logic (lines 3236+) is non-recursive on `directoriesToScan`.
-                // So we need to add all subdirectories of `scope` that are in `dbFiles`.
-                // AND we should probably walk the directory tree of `scope` to find NEW subfolders?
-                // For now, let's stick to "folders known in DB" + "scope root".
-                // If a new subfolder was added on disk, we won't see it unless we do a recursive scan.
-                // Given the user request "Update Folder", recursive scan is expected.
-                // But implementing full recursive scan here might be complex.
-                // Let's assume `directoriesToScan` collects all known folders.
-                for url in dbFiles.keys {
-                    directoriesToScan.insert(url.deletingLastPathComponent())
-                }
-                // Ensure scope is included (in case it's empty in DB)
-                directoriesToScan.insert(scope)
-            } else {
-                for url in dbFiles.keys {
-                    directoriesToScan.insert(url.deletingLastPathComponent())
-                }
-            }
-
-            let fileManager = FileManager.default
-
-            // Check for Removed and Updated
-            // Check for Removed, Updated, and Metadata Mismatches
-            for (url, info) in dbFiles {
-                var isDir: ObjCBool = false
-                if fileManager.fileExists(atPath: url.path, isDirectory: &isDir) {
-                    if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
-                        let fileDate = attrs[.modificationDate] as? Date
-                    {
-                        // Check if updated (allow some tolerance)
-                        // Check if updated (allow some tolerance)
-                        if let dbDate = info.date, fileDate.timeIntervalSince(dbDate) > 1.0 {
-                            stats.updated.append(url)
-                        } else if !info.hasExifData {
-                            // Missing metadata (e.g. RAW file imported before fix)
-                            // Treat as updated to force re-read
-                            stats.updated.append(url)
-                        }
-
-                        // Check Metadata Mismatches
-                        // We use ExifTool via ExifReader to ensure we read exactly what we wrote (XMP/IPTC).
-                        // CGImageSource (readExifSync) might not read XMP-xmp:Label correctly.
-                        // We also enable this for RAW files now that we use ExifTool which is robust.
-
-                        // Use a detached task or just call synchronous ExifTool wrapper?
-                        // Since we are already in a detached task, we can call ExifTool synchronously.
-                        // But ExifReader.readExifUsingExifTool is private or not exposed?
-                        // Let's check ExifReader. It has `readExifBatch` or `readExifUsingExifTool`.
-                        // `readExifUsingExifTool` is internal/private.
-                        // We should expose a method `readMetadataSync(from: URL)` that tries ExifTool first.
-
-                        // For now, let's use ExifReader.shared.readExifSync(from: url) but we need to improve IT.
-                        // Wait, I can't easily change ExifReader to use ExifTool for *everything* inside readExifSync without performance hit.
-                        // But for "Check for Updates", accuracy is more important than speed?
-                        // Or maybe we should only use ExifTool if it's a candidate for mismatch?
-                        // No, we need to know IF it's a mismatch.
-
-                        // Let's rely on `ExifReader.shared.readExifSync` BUT update it to use ExifTool if needed?
-                        // Or better: In this loop, we can use `ExifReader.shared.readExifUsingExifTool(from: url)` if I make it public.
-                        // Or I can add a new method `readMetadataAccurate(from: url)`.
-
-                        // Actually, let's look at ExifReader again.
-                        // ... (comments)
-
-                        // `_readExif` (private) uses ExifTool for RAWs.
-                        // For non-RAWs (JPG), it uses CGImageSource.
-                        // But my writeMetadataBatch writes XMP to JPGs too!
-                        // So CGImageSource reading JPG might miss XMP Label.
-                        // I MUST use ExifTool for JPGs too if I want to verify XMP Label.
-
-                        // So, I will modify ExifReader to allow forcing ExifTool, OR I will call ExifTool here directly.
-                        // Calling ExifTool for every file in the catalog (even if not modified) is SLOW.
-                        // But wait, we only check `if fileDate > dbDate` (line 2763) for UPDATES.
-                        // For MISMATCHES, we check... wait.
-                        // Line 2763: `if let dbDate = info.date, fileDate.timeIntervalSince(dbDate) > 1.0` -> `stats.updated.append`.
-                        // Line 2767: `Check Metadata Mismatches`.
-                        // This block runs for EVERY file that exists?
-                        // No, it's inside `if fileManager.fileExists`.
-                        // It runs for EVERY file in the DB!
-                        // If I run `exiftool` for 10,000 files, it will take forever.
-                        // We should ONLY check metadata if the file modification date is DIFFERENT?
-                        // If date is same, metadata "should" be same (unless external tool touched it without changing date, which is rare/impossible).
-                        // BUT, `writeMetadataBatch` updates file. Does it update DB date?
-                        // `performCatalogUpdate` updates DB date.
-
-                        // If I edit in App -> Write File -> Update DB (Date + Metadata).
-                        // File Date == DB Date.
-                        // So we shouldn't need to check.
-
-                        // But the user says "No matter how much I sync...".
-                        // This implies `fileDate` != `dbDate`?
-                        // Or maybe the check runs regardless of date?
-                        // In the code I see:
-                        /*
-                        if let dbDate = info.date, fileDate.timeIntervalSince(dbDate) > 1.0 {
-                            stats.updated.append(url)
-                        }
-                        
-                        // Check Metadata Mismatches
-                        */
-                        // It runs ALWAYS.
-                        // This is the problem!
-                        // We should ONLY check for metadata mismatches if the date matches (or is close),
-                        // OR if we suspect something.
-                        // Actually, if date is different, it's an "Update".
-                        // If date is SAME, but metadata is different -> Mismatch?
-                        // No, if date is same, content hasn't changed.
-                        // So why check?
-                        // Maybe to detect "Metadata changed but date didn't"? (e.g. `touch -m`?)
-                        // That's rare.
-
-                        // However, if the user says "Mismatch detected", it means this code IS finding a difference.
-                        // If I use `exiftool` here, it will be slow.
-                        // But maybe I should only check if `fileDate` is strictly different?
-                        // No, the code separates "Updated" (Date changed) vs "Mismatch" (Content diff).
-
-                        // Let's look at the logic again.
-                        // If I use `readExifSync` (CGImageSource) on a JPG, and it returns `nil` for Label (because it can't read XMP),
-                        // but DB has "Red".
-                        // Then `nil != "Red"` -> Mismatch.
-                        // This happens even if Date is identical!
-
-                        // So I MUST fix `readExifSync` to read XMP Label correctly for JPGs.
-                        // OR I must use ExifTool.
-
-                        // I will modify `ExifReader.swift` to support XMP Label reading via `CGImageSource` (if possible) or fallback.
-                        // `CGImageSource` *can* read XMP if we access the `metadata` property of `CGImageSource`?
-                        // `CGImageSourceCopyPropertiesAtIndex` returns a dictionary.
-                        // `{XMP}` key might contain the raw XMP packet.
-                        // Parsing raw XMP is hard.
-
-                        // Alternative: Use `exiftool` but ONLY if `CGImageSource` fails to match DB?
-                        // i.e. Double Check Strategy.
-                        // If `CGImageSource` says "No Label", but DB says "Red", THEN run `exiftool` to verify if it's really "No Label" or just "Can't read".
-                        // This is efficient!
-
-                        // Let's implement this Double Check in `MainViewModel`.
-
-                        if let exif = ExifReader.shared.readExifSync(from: url) {
-                            // Skip RAW files for mismatch check (User Request Round 16)
-                            // Since RAWs are read-only, catalog metadata (user edits) will naturally differ from file metadata.
-                            let ext = url.pathExtension.lowercased()
-                            if FileConstants.rawExtensions.contains(ext) {
-                                continue
-                            }
-
-                            let fileRating = exif.rating ?? 0
-                            let dbRating = info.rating
-
-                            let fileLabel = exif.colorLabel
-                            let dbLabel = info.label
-
-                            if fileRating != dbRating || fileLabel != dbLabel {
-                                // Potential mismatch.
-                                // If fileLabel is nil and dbLabel is not, it might be a read error.
-                                // Verify with ExifTool if needed.
-                                var confirmedMismatch = true
-
-                                if fileLabel == nil && dbLabel != nil {
-                                    // Try ExifTool
-                                    if let accurateExif = ExifReader.shared.readExifUsingExifTool(
-                                        from: url)
-                                    {
-                                        if accurateExif.colorLabel == dbLabel
-                                            && (accurateExif.rating ?? 0) == dbRating
-                                        {
-                                            confirmedMismatch = false
-                                        }
-                                    }
-                                }
-
-                                if confirmedMismatch {
-                                    stats.metadataMismatches.append(url)
-                                }
-                            }
-                        }
+            var stats = CatalogUpdateStats()
+            var comparable: [URL] = []
+            for (url, info) in known {
+                guard !Task.isCancelled else { return CatalogUpdateStats() }
+                if let attributes = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey]),
+                   attributes.isDirectory == false, let date = attributes.contentModificationDate {
+                    let ext = url.pathExtension.lowercased()
+                    let isImage = FileConstants.allowedImageExtensions.contains(ext)
+                    if info.0.map({ date.timeIntervalSince($0) > 1 }) == true || (isImage && !info.3) {
+                        stats.updated.append(url)
+                        ExifReader.shared.invalidateCache(for: url)
                     }
-                } else {
-                    // File does not exist. Check if volume is mounted.
-                    let components = url.pathComponents
-                    if components.count > 2 && components[1] == "Volumes" {
-                        let volumePath = "/" + components[1] + "/" + components[2]
-                        var isVolDir: ObjCBool = false
-                        if !fileManager.fileExists(atPath: volumePath, isDirectory: &isVolDir)
-                            || !isVolDir.boolValue
-                        {
-                            // Volume unmounted. Ignore.
-                            continue
-                        }
-                    }
+                    if isImage && !FileConstants.rawExtensions.contains(ext) { comparable.append(url) }
+                } else if self.isVolumeMounted(for: url) {
                     stats.removed.append(url)
                 }
             }
 
-            // Check for Added
-            for dir in directoriesToScan {
-                // Non-recursive scan of each directory (since we collect all dirs)
-                // Wait, if we have subfolders in DB, they are in `directoriesToScan`.
-                // But if a NEW subfolder appeared, we won't know about it unless we scan recursively from "roots".
-                // But we don't know roots.
-                // So we only scan for new files in *existing* directories.
-                // This is a reasonable compromise if we don't track roots.
-                // Or we can try to find common roots.
-
-                if let contents = try? fileManager.contentsOfDirectory(
-                    at: dir,
-                    includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
-                    options: [.skipsHiddenFiles])
-                {
-                    for url in contents {
-                        if dbFiles[url] == nil {
-                            // It's new!
-                            // Check if it's an image
-                            let ext = url.pathExtension.lowercased()
-                            if FileConstants.allowedImageExtensions.contains(ext) {
-                                stats.added.append(url)
-                            }
-                        }
-                    }
+            let cached = await ExifReader.shared.readExifBatch(from: comparable)
+            for (url, metadata) in cached {
+                if let item = known[url], metadata.rating ?? 0 != item.1 || metadata.colorLabel != item.2 {
+                    stats.metadataMismatches.append(url)
                 }
             }
 
+            if let root {
+                let discovered = (try? FileSystemService.shared.getFiles(in: root, recursive: true, fetchMetadata: false)) ?? []
+                stats.added = discovered.map(\.url).filter { known[$0] == nil }
+            } else {
+                let folders = Set(known.keys.map { $0.deletingLastPathComponent().standardizedFileURL })
+                for folder in folders {
+                    let discovered = (try? FileSystemService.shared.getFiles(in: folder, fetchMetadata: false)) ?? []
+                    stats.added.append(contentsOf: discovered.map(\.url).filter { known[$0] == nil })
+                }
+            }
             return stats
         }.value
     }
 
     func cleanup() {
-        FileSystemMonitor.shared.stopMonitoring()
-        metadataTask?.cancel()
+        cancelFolderWork()
     }
 
     func refreshFileAttributes(for url: URL? = nil) async {
@@ -4600,7 +3735,7 @@ public class MainViewModel: ObservableObject {
                 let deletedPath = url.standardizedFileURL.path
                 let currentPath = current.url.standardizedFileURL.path
                 if currentPath == deletedPath || currentPath.hasPrefix(deletedPath + "/") {
-                    currentFolder = nil
+                    closeFolder()
                 }
             }
             fileSystemRefreshID = UUID()
@@ -4656,22 +3791,19 @@ public class MainViewModel: ObservableObject {
     }
 
     func optimizeCatalog() {
-        guard let catalog = currentCatalog else { return }
-        let catalogID = catalog.objectID
+        Task { await removeOrphanedCatalogThumbnails() }
+    }
 
-        let controller = self.persistenceController
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self = self else { return }
-            let context = controller.newBackgroundContext()
-            await context.perform {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                request.predicate = NSPredicate(format: "catalog == %@", catalogID)
-                request.propertiesToFetch = ["id"]
-
-                if let items = try? context.fetch(request) {
-                    let validUUIDs = Set(items.compactMap { $0.id })
-                    ThumbnailCacheService.shared.cleanupOrphanedThumbnails(validUUIDs: validUUIDs)
-                }
+    func removeOrphanedCatalogThumbnails() async {
+        guard currentCatalog != nil else { return }
+        let context = persistenceController.newBackgroundContext()
+        await context.perform {
+            let request = NSFetchRequest<NSDictionary>(entityName: "MediaItem")
+            request.resultType = .dictionaryResultType
+            request.propertiesToFetch = ["id"]
+            if let entries = try? context.fetch(request) {
+                let validIDs = Set(entries.compactMap { $0["id"] as? UUID })
+                ThumbnailCacheService.shared.cleanupOrphanedThumbnails(validUUIDs: validIDs)
             }
         }
     }
@@ -4689,234 +3821,85 @@ public class MainViewModel: ObservableObject {
     func performCatalogUpdate(
         catalog: Catalog, stats: CatalogUpdateStats, strategy: MetadataResolutionStrategy? = nil
     ) {
-        guard let context = catalog.managedObjectContext else { return }
+        guard !isSyncingCatalog, !isImporting, catalog.managedObjectContext != nil else { return }
+        let catalogID = catalog.objectID
+        let context = persistenceController.newBackgroundContext()
+        let repository = mediaRepository
         isSyncingCatalog = true
 
         Task {
-            // 1. Remove deleted
-            if !stats.removed.isEmpty {
-                await MainActor.run {
-                    // Filter out files on unmounted volumes
-                    let filesToDelete = stats.removed.filter { url in
-                        // Check if volume is mounted
-                        return self.isVolumeMounted(for: url)
-                    }
+            defer {
+                isSyncingCatalog = false
+                showUpdateConfirmation = false
+            }
+            do {
+                let imported = try await repository.importMediaItems(
+                    from: stats.added, to: catalogID, progress: nil)
+                let metadataURLs = Set(stats.updated + (strategy == .preferFile ? stats.metadataMismatches : []))
+                metadataURLs.forEach { ExifReader.shared.invalidateCache(for: $0) }
+                let metadata = await ExifReader.shared.readExifBatch(from: Array(metadataURLs))
+                let deleted = try await context.perform {
+                    let removed = Set(stats.removed.filter { self.isVolumeMounted(for: $0) }.map(\.path))
+                    let updated = Set(stats.updated.map(\.path))
+                    let mismatches = Set(stats.metadataMismatches.map(\.path))
+                    let paths = Array(removed.union(updated).union(mismatches))
 
-                    if !filesToDelete.isEmpty {
-                        let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+                    var deleted: [(NSManagedObjectID, UUID?)] = []
+                    for chunk in paths.chunked(into: 400) {
+                        let request = MediaItem.fetchRequest()
                         request.predicate = NSPredicate(
-                            format: "catalog == %@ AND originalPath IN %@", catalog,
-                            filesToDelete.map { $0.path })
-                        if let items = try? context.fetch(request) {
-                            for item in items {
-                                context.delete(item)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Add new
-            if !stats.added.isEmpty {
-                await MainActor.run {
-                    for url in stats.added {
-                        let item = MediaItem(context: context)
-                        item.id = UUID()
-                        item.originalPath = url.path
-                        item.fileName = url.lastPathComponent
-                        item.catalog = catalog
-                        item.importDate = Date()
-
-                        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
-                            item.fileSize = (attrs[.size] as? Int64) ?? 0
-                            item.modifiedDate = attrs[.modificationDate] as? Date
-                        }
-
-                        // Populate Metadata
-                        if let exif = ExifReader.shared.readExifSync(from: url) {
-                            item.rating = Int16(exif.rating ?? 0)
-                            item.colorLabel = exif.colorLabel
-                            item.width = Int32(exif.width ?? 0)
-                            item.height = Int32(exif.height ?? 0)
-                            item.orientation = Int16(exif.orientation ?? 1)
-                            item.isFavorite = exif.isFavorite ?? false
-                            item.flagStatus = Int16(exif.flagStatus ?? 0)
-
-                            // Create ExifData entity
-                            let exifData = ExifData(context: context)
-                            exifData.cameraMake = exif.cameraMake
-                            exifData.cameraModel = exif.cameraModel
-                            exifData.lensMake = exif.lensMake
-                            exifData.lensModel = exif.lensModel
-                            exifData.focalLength = exif.focalLength ?? 0
-                            exifData.aperture = exif.aperture ?? 0
-                            exifData.shutterSpeed = exif.shutterSpeed
-                            exifData.iso = Int32(exif.iso ?? 0)
-                            exifData.dateTimeOriginal = exif.dateTimeOriginal
-                            exifData.software = exif.software
-                            exifData.meteringMode = exif.meteringMode
-                            exifData.flash = exif.flash
-                            exifData.whiteBalance = exif.whiteBalance
-                            exifData.exposureProgram = exif.exposureProgram
-                            exifData.exposureCompensation = exif.exposureCompensation ?? 0.0
-
-                            // New Fields
-                            exifData.brightnessValue = exif.brightnessValue ?? 0.0
-                            exifData.exposureBias = exif.exposureBias ?? 0.0
-                            exifData.serialNumber = exif.serialNumber
-                            exifData.title = exif.title
-                            exifData.caption = exif.caption
-                            exifData.latitude = exif.latitude ?? 0.0
-                            exifData.longitude = exif.longitude ?? 0.0
-                            exifData.altitude = exif.altitude ?? 0.0
-                            exifData.imageDirection = exif.imageDirection ?? 0.0
-
-                            item.exifData = exifData
-
-                            // Update Cache
-                            self.metadataCache[url.standardizedFileURL] = exif
-                        }
-                    }
-                }
-            }
-
-            // 3. Update existing (File -> DB)
-            if !stats.updated.isEmpty {
-                await MainActor.run {
-                    let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                    request.predicate = NSPredicate(
-                        format: "catalog == %@ AND originalPath IN %@", catalog,
-                        stats.updated.map { $0.path })
-
-                    if let items = try? context.fetch(request) {
-                        for item in items {
-                            if let path = item.originalPath {
-                                let url = URL(fileURLWithPath: path)
-                                if let attrs = try? FileManager.default.attributesOfItem(
-                                    atPath: url.path)
-                                {
-                                    item.fileSize = (attrs[.size] as? Int64) ?? 0
-                                    item.modifiedDate = attrs[.modificationDate] as? Date
-                                }
-
-                                // Update Metadata
-                                if let exif = ExifReader.shared.readExifSync(from: url) {
-                                    item.rating = Int16(exif.rating ?? 0)
-                                    item.colorLabel = exif.colorLabel
-                                    item.width = Int32(exif.width ?? 0)
-                                    item.height = Int32(exif.height ?? 0)
-                                    item.orientation = Int16(exif.orientation ?? 1)
-                                    item.isFavorite = exif.isFavorite ?? false
-                                    item.flagStatus = Int16(exif.flagStatus ?? 0)
-
-                                    // Update or Create ExifData
-                                    let exifData = item.exifData ?? ExifData(context: context)
-                                    exifData.cameraMake = exif.cameraMake
-                                    exifData.cameraModel = exif.cameraModel
-                                    exifData.lensMake = exif.lensMake
-                                    exifData.lensModel = exif.lensModel
-                                    exifData.focalLength = exif.focalLength ?? 0
-                                    exifData.aperture = exif.aperture ?? 0
-                                    exifData.shutterSpeed = exif.shutterSpeed
-                                    exifData.iso = Int32(exif.iso ?? 0)
-                                    exifData.dateTimeOriginal = exif.dateTimeOriginal
-                                    exifData.software = exif.software
-                                    exifData.meteringMode = exif.meteringMode
-                                    exifData.flash = exif.flash
-                                    exifData.whiteBalance = exif.whiteBalance
-                                    exifData.exposureProgram = exif.exposureProgram
-                                    exifData.exposureCompensation = exif.exposureCompensation ?? 0.0
-
-                                    // New Fields
-                                    exifData.brightnessValue = exif.brightnessValue ?? 0.0
-                                    exifData.exposureBias = exif.exposureBias ?? 0.0
-                                    exifData.serialNumber = exif.serialNumber
-                                    exifData.title = exif.title
-                                    exifData.caption = exif.caption
-                                    exifData.latitude = exif.latitude ?? 0.0
-                                    exifData.longitude = exif.longitude ?? 0.0
-                                    exifData.altitude = exif.altitude ?? 0.0
-                                    exifData.imageDirection = exif.imageDirection ?? 0.0
-
-                                    item.exifData = exifData
-
-                                    // Update Cache
-                                    self.metadataCache[url.standardizedFileURL] = exif
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. Sync Metadata
-            if !stats.metadataMismatches.isEmpty, let strategy = strategy {
-                await MainActor.run {
-                    let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                    request.predicate = NSPredicate(
-                        format: "catalog == %@ AND originalPath IN %@", catalog,
-                        stats.metadataMismatches.map { $0.path })
-
-                    if let items = try? context.fetch(request) {
-                        for item in items {
+                            format: "catalog == %@ AND originalPath IN %@", catalogID, chunk)
+                        for item in try context.fetch(request) {
                             guard let path = item.originalPath else { continue }
                             let url = URL(fileURLWithPath: path)
-
-                            switch strategy {
-                            case .preferFile:
-                                // Read from File -> DB
-                                if let exif = ExifReader.shared.readExifSync(from: url) {
-                                    item.rating = Int16(exif.rating ?? 0)
-                                    item.colorLabel = exif.colorLabel
-                                    // Update DB modified date to match file
-                                    if let attrs = try? FileManager.default.attributesOfItem(
-                                        atPath: path)
-                                    {
-                                        item.modifiedDate = attrs[.modificationDate] as? Date
+                            if removed.contains(path) {
+                                deleted.append((item.objectID, item.id))
+                                context.delete(item)
+                                continue
+                            }
+                            if updated.contains(path), let exif = metadata[url] {
+                                MediaRepository.applyExifMetadata(exif, to: item, in: context)
+                            }
+                            if mismatches.contains(path) {
+                                switch strategy {
+                                case .preferFile:
+                                    if let exif = metadata[url] {
+                                        item.rating = Int16(min(max(exif.rating ?? 0, 0), 5))
+                                        item.colorLabel = exif.colorLabel
                                     }
+                                case .preferCatalog:
+                                    self.writeMetadata(to: url, rating: Int(item.rating), label: item.colorLabel,
+                                                       isFavorite: item.isFavorite, flagStatus: Int(item.flagStatus))
+                                case nil:
+                                    break
                                 }
-
-                            case .preferCatalog:
-                                // Write DB -> File
-                                let rating = Int(item.rating)
-                                let label = item.colorLabel
-                                let isFavorite = item.isFavorite
-                                let flagStatus = Int(item.flagStatus)
-
-                                // Write to file (non-isolated call)
-                                self.writeMetadata(
-                                    to: url, rating: rating, label: label, isFavorite: isFavorite,
-                                    flagStatus: flagStatus)
-
-                                // Invalidate cache so UI updates if it re-reads
-                                ExifReader.shared.invalidateCache(for: url)
-
-                                // Update DB modified date to new file date
-                                if let attrs = try? FileManager.default.attributesOfItem(
-                                    atPath: path)
-                                {
-                                    item.modifiedDate = attrs[.modificationDate] as? Date
-                                }
+                            }
+                            if let attributes = try? FileManager.default.attributesOfItem(atPath: path) {
+                                item.fileSize = (attributes[.size] as? Int64) ?? item.fileSize
+                                item.modifiedDate = attributes[.modificationDate] as? Date
+                                item.fileExists = true
                             }
                         }
                     }
+                    if context.hasChanges { try context.save() }
+                    return deleted
                 }
-            }
-
-            try? context.save()
-
-            await MainActor.run {
-                self.isSyncingCatalog = false
-                self.showUpdateConfirmation = false
-                // Refresh view if current catalog
-                if self.currentCatalog == catalog {
-                    self.loadMediaItems(from: catalog)
+                ThumbnailGenerationService.shared.cancelGeneration(for: deleted.map(\.0))
+                if currentCatalog?.objectID == catalogID {
+                    for (_, uuid) in deleted {
+                        if let uuid { ThumbnailCacheService.shared.deleteThumbnail(for: uuid) }
+                    }
+                    await refreshCatalogAfterImport(catalogID)
+                    ThumbnailGenerationService.shared.enqueue(items: imported)
                 }
+            } catch {
+                errorMessage = error.localizedDescription
+                showError = true
             }
         }
     }
 
-    private func isVolumeMounted(for url: URL) -> Bool {
+    nonisolated private func isVolumeMounted(for url: URL) -> Bool {
         let components = url.pathComponents
         if components.count > 2 && components[1] == "Volumes" {
             let volumePath = "/" + components[1] + "/" + components[2]
@@ -5033,9 +4016,8 @@ public class MainViewModel: ObservableObject {
 
         do {
             try process.run()
-            process.waitUntilExit()
-
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
             if let output = String(data: data, encoding: .utf8), !output.isEmpty {
                 Logger.shared.log("ExifTool Output: \(output)")
             }

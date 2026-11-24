@@ -2,41 +2,36 @@ import XCTest
 @testable import SwiftViewerCore
 
 final class ThumbnailCacheTests: XCTestCase {
-    
-    override func setUp() {
-        super.setUp()
-        ThumbnailCacheService.shared.clearCache()
+    private var directory: URL!
+    private var cache: ThumbnailCacheService!
+
+    override func setUpWithError() throws {
+        directory = try makeTemporaryCatalogTestDirectory()
+        cache = ThumbnailCacheService(directory: directory)
     }
-    
-    override func tearDown() {
-        ThumbnailCacheService.shared.clearCache()
-        super.tearDown()
+
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: directory)
     }
-    
-    func testMemoryCache() {
+
+    func testMemoryCache() throws {
         let id = UUID()
-        let image = NSImage(size: NSSize(width: 100, height: 100))
-        
-        // Save
-        ThumbnailCacheService.shared.saveThumbnail(image: image, for: id)
-        
-        // Load from Memory (should be immediate)
-        let cached = ThumbnailCacheService.shared.loadFromMemory(for: id)
-        XCTAssertNotNil(cached, "Should be in memory cache")
-        
-        // Load from Disk (should also work)
-        let disk = ThumbnailCacheService.shared.loadThumbnail(for: id)
-        XCTAssertNotNil(disk, "Should be on disk")
+        let image = try XCTUnwrap(NSImage(data: makeTestJPEG(cameraMake: "Canon")))
+        XCTAssertTrue(cache.saveThumbnail(image: image, for: id))
+        XCTAssertNotNil(cache.loadFromMemory(for: id), "Should be in memory cache")
+
+        cache.updateCacheDirectory(to: directory)
+        XCTAssertNil(cache.loadFromMemory(for: id))
+        XCTAssertNotNil(cache.loadThumbnail(for: id), "Should be on disk")
     }
-    
-    func testDeletion() {
+
+    func testDeletion() throws {
         let id = UUID()
-        let image = NSImage(size: NSSize(width: 100, height: 100))
-        ThumbnailCacheService.shared.saveThumbnail(image: image, for: id)
-        
-        ThumbnailCacheService.shared.deleteThumbnail(for: id)
-        
-        XCTAssertNil(ThumbnailCacheService.shared.loadFromMemory(for: id))
-        XCTAssertFalse(ThumbnailCacheService.shared.hasThumbnail(for: id))
+        let image = try XCTUnwrap(NSImage(data: makeTestJPEG(cameraMake: "Canon")))
+        XCTAssertTrue(cache.saveThumbnail(image: image, for: id))
+        cache.deleteThumbnail(for: id)
+
+        XCTAssertNil(cache.loadFromMemory(for: id))
+        XCTAssertFalse(cache.hasThumbnail(for: id))
     }
 }

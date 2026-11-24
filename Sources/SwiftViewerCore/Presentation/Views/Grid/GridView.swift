@@ -3,10 +3,11 @@ import AppKit
 
 struct GridView: View {
     @ObservedObject var viewModel: MainViewModel
-    
+    @AppStorage("showMediaAsList") private var showMediaAsList = false
+
     var body: some View {
         GeometryReader { geo in
-            GridViewContent(viewModel: viewModel, size: geo.size)
+            GridViewContent(viewModel: viewModel, size: geo.size, showsList: showMediaAsList)
         }
         .frame(minWidth: 400) // Applied to GeometryReader to ensure minimum size
         // Keyboard handling at root level
@@ -38,14 +39,10 @@ struct GridView: View {
             .keyboardShortcut(.rightArrow, modifiers: [])
             .hidden()
         )
-        .navigationTitle(title)
         .toolbar {
             toolbarContent
         }
         .onChange(of: viewModel.sortOption) { _, _ in
-            viewModel.applyFilter()
-        }
-        .onChange(of: viewModel.filterCriteria.searchText) { _, _ in
             viewModel.applyFilter()
         }
         .onChange(of: viewModel.isSortAscending) { _, _ in
@@ -65,127 +62,150 @@ struct GridView: View {
         }
     }
 
-    private var title: String {
-        return viewModel.headerTitle
-    }
-    
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
-            Menu {
-                Picker("Sort By", selection: $viewModel.sortOption) {
-                    ForEach(MainViewModel.SortOption.allCases, id: \.self) { option in
-                        Text(option.rawValue).tag(option)
+            ToolbarControl { mode in
+                Button {
+                    showMediaAsList.toggle()
+                } label: {
+                    ToolbarActionLabel(showMediaAsList ? "グリッド表示" : "リスト表示",
+                                       systemImage: showMediaAsList ? "square.grid.2x2" : "list.bullet", mode: mode)
+                }
+            }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            ToolbarControl { mode in
+                Menu {
+                    Picker("Sort By", selection: $viewModel.sortOption) {
+                        ForEach(MainViewModel.SortOption.allCases, id: \.self) { option in
+                            Text(option.rawValue).tag(option)
+                        }
                     }
+                    .pickerStyle(.inline)
+
+                    Divider()
+
+                    Button(action: { viewModel.isSortAscending.toggle() }) {
+                        Label(viewModel.isSortAscending ? "Ascending" : "Descending", systemImage: viewModel.isSortAscending ? "arrow.up" : "arrow.down")
+                    }
+                } label: {
+                    ToolbarActionLabel("Sort", systemImage: "arrow.up.arrow.down", mode: mode)
                 }
-                .pickerStyle(.inline)
-                
-                Divider()
-                
-                Button(action: { viewModel.isSortAscending.toggle() }) {
-                    Label(viewModel.isSortAscending ? "Ascending" : "Descending", systemImage: viewModel.isSortAscending ? "arrow.up" : "arrow.down")
-                }
-            } label: {
-                Label("Sort", systemImage: "arrow.up.arrow.down")
             }
         }
         
         ToolbarItem(placement: .automatic) {
-            if let zoomOut = viewModel.imageZoomScale {
-                Text(String(format: "%.0f%%", zoomOut * 100))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-            }
+            PreviewZoomLabel(readout: viewModel.previewZoom)
         }
     }
 
 }
 
+private struct PreviewZoomLabel: View {
+    @ObservedObject var readout: PreviewZoomReadout
+
+    var body: some View {
+        if let percent = readout.percent {
+            Text("\(percent)%")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+        }
+    }
+}
+
 struct GridViewContent: View {
     @ObservedObject var viewModel: MainViewModel
     let size: CGSize
-    
+    let showsList: Bool
+    @State private var folderFilenameWidth: CGFloat = 0
+
+    private let columnSpacing: CGFloat = 10
+    private let horizontalPadding: CGFloat = 16
+    private var listThumbnailSize: CGFloat { viewModel.thumbnailSize / 2 }
+
+    private var columnsCount: Int {
+        // 左右の余白とスクロールバーの幅を確保する。
+        let width = max(0, size.width - 2 * horizontalPadding - 16)
+        let filenameWidth = viewModel.appMode == .catalog && !viewModel.isPhotosMode
+            ? viewModel.catalogListFilenameWidth : folderFilenameWidth
+        let minimum = showsList
+            ? listThumbnailSize + max(48, filenameWidth) + 20
+            : viewModel.thumbnailSize
+        return max(1, Int((width + columnSpacing) / (minimum + columnSpacing)))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             FilterBarView(viewModel: viewModel)
             
-            ScrollViewReader { proxy in
-                ScrollView {
-                    if viewModel.fileItems.isEmpty {
-                        emptyStateView(viewModel: viewModel)
-                    } else {
-                        // Use viewModel.gridColumnsCount for dynamic updates
-                        gridContent(columnsCount: max(1, viewModel.gridColumnsCount), proxy: proxy)
+            GeometryReader { viewport in
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        if viewModel.fileItems.isEmpty {
+                            if viewModel.isLoading {
+                                ProgressView("ファイル一覧を読み込み中")
+                                    .frame(maxWidth: .infinity)
+                                    .padding()
+                            } else {
+                                emptyStateView(viewModel: viewModel)
+                            }
+                        } else {
+                            itemsContent(viewport: viewport.size)
+                                .onChange(of: viewModel.currentFile) { _, file in
+                                    if let file, viewModel.isAutoScrollEnabled {
+                                        scroll(to: file, with: proxy)
+                                    }
+                                }
+                                .onChange(of: showsList) { _, _ in
+                                    if let file = viewModel.currentFile { scroll(to: file, with: proxy) }
+                                }
+                                .onAppear {
+                                    if let file = viewModel.currentFile { scroll(to: file, with: proxy) }
+                                }
+                        }
                     }
+                    .coordinateSpace(name: AsyncThumbnailView.viewportName)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .frame(minWidth: 400, idealWidth: 600) // Enforce minimum width with ideal size
+        .frame(minWidth: 400, idealWidth: 600)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: size.width) { _, width in
-            let spacing: CGFloat = 10
-            let minSize = viewModel.thumbnailSize
-            // Increase padding subtraction to account for scrollbar (approx 16px) + padding (32px) -> ~48px
-            let availableWidth = max(0, width - 48)
-            let cols = max(1, Int((availableWidth + spacing) / (minSize + spacing)))
-            
-            // Only update if column count actually changes (debounce)
-            if viewModel.gridColumnsCount != cols {
-                viewModel.gridColumnsCount = cols
+        .onChange(of: columnsCount, initial: true) { _, count in
+            if viewModel.gridColumnsCount != count { viewModel.gridColumnsCount = count }
+        }
+        .task(id: showsList) {
+            guard showsList else { return }
+            for await files in viewModel.$allFiles.values {
+                folderFilenameWidth = MainViewModel.medianFilenameWidth(in: files)
             }
         }
-        .onChange(of: viewModel.thumbnailSize) { _, _ in
-            let spacing: CGFloat = 10
-            let minSize = viewModel.thumbnailSize
-            let availableWidth = max(0, size.width - 48)
-            let cols = max(1, Int((availableWidth + spacing) / (minSize + spacing)))
-            viewModel.gridColumnsCount = cols
-        }
-        .onAppear {
-            // Initial calculation
-            let spacing: CGFloat = 10
-            let minSize = viewModel.thumbnailSize
-            let availableWidth = max(0, size.width - 48)
-            let cols = max(1, Int((availableWidth + spacing) / (minSize + spacing)))
-            viewModel.gridColumnsCount = cols
-        }
     }
-    
-    @ViewBuilder
-    private func gridContent(columnsCount: Int, proxy: ScrollViewProxy) -> some View {
-        let spacing: CGFloat = 10
-        let minSize = viewModel.thumbnailSize
-        
-        // Use fixed column count with .flexible to prevent layout recalculation jitter
-        let columns = Array(repeating: GridItem(.flexible(minimum: minSize), spacing: spacing), count: columnsCount)
-        
-        LazyVGrid(columns: columns, spacing: 10) {
+
+    private func itemsContent(viewport: CGSize) -> some View {
+        let columns = Array(
+            repeating: GridItem(.flexible(minimum: showsList ? 0 : viewModel.thumbnailSize), spacing: columnSpacing),
+            count: columnsCount)
+        return LazyVGrid(columns: columns, spacing: showsList ? 2 : columnSpacing) {
             ForEach(viewModel.fileItems) { item in
-                GridItemWrapper(item: item, viewModel: viewModel)
+                GridItemWrapper(item: item, viewModel: viewModel, showsList: showsList, viewport: viewport)
                     .id(item.id)
             }
         }
-        .padding()
-        .onChange(of: viewModel.currentFile) { _, newFile in
-            if let file = newFile, viewModel.isAutoScrollEnabled {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    withAnimation {
-                        proxy.scrollTo(file.id, anchor: .center)
-                    }
-                }
-            }
-        }
-        .onAppear {
-            if let file = viewModel.currentFile {
-                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    proxy.scrollTo(file.id, anchor: .center)
-                }
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical)
+    }
+
+    private func scroll(to file: FileItem, with proxy: ScrollViewProxy) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            withAnimation {
+                proxy.scrollTo(file.id, anchor: .center)
             }
         }
     }
-    
+
     @ViewBuilder
     @MainActor
     private func emptyStateView(viewModel: MainViewModel) -> some View {
@@ -219,15 +239,45 @@ struct GridItemWrapper: View {
     let item: FileItem
     @ObservedObject var viewModel: MainViewModel
     
+    let showsList: Bool
+    let viewport: CGSize
+
     var body: some View {
-        VStack {
-            GridItemView(item: item, viewModel: viewModel)
-            
-            Text(item.name)
-                .font(.caption)
-                .lineLimit(1)
+        Group {
+            if showsList {
+                let size = viewModel.thumbnailSize / 2
+                HStack(spacing: 10) {
+                    AsyncThumbnailView(url: item.url, size: CGSize(width: size, height: size),
+                                       id: item.uuid, orientation: item.orientation,
+                                       revision: item.modificationDate, viewport: viewport)
+                        .accessibilityHidden(true)
+                    Text(item.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .help(item.name)
+            } else {
+                VStack {
+                    GridItemView(item: item, viewModel: viewModel, viewport: viewport)
+                    Text(item.name)
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+            }
         }
         .padding(5)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            let modifiers = NSEvent.modifierFlags
+            if modifiers.contains(.command) {
+                viewModel.toggleSelection(item)
+            } else if modifiers.contains(.shift) {
+                viewModel.selectRange(to: item)
+            } else {
+                viewModel.selectFile(item, autoScroll: false)
+            }
+        }
         .background(viewModel.selectedFiles.contains(item) ? Color.accentColor.opacity(0.2) : Color.clear)
         .cornerRadius(8)
         .contextMenu {
@@ -244,20 +294,11 @@ struct GridItemWrapper: View {
                 }
             }
             
-            // Metadata editing removed from context menu by user request
-            // Use Inspector or Keyboard Shortcuts instead
-            
-            Divider()
-            
-            Divider()
-            
             Button("Regenerate Thumbnails") {
                 viewModel.regenerateThumbnails(for: targetItems)
             }
             
-            Button("Reveal in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting(targetItems.map { $0.url })
-            }
+            FilePathMenuItems(url: item.url, revealURLs: targetItems.map(\.url))
             
             Divider()
             
@@ -286,39 +327,36 @@ struct GridItemWrapper: View {
 struct GridItemView: View {
     let item: FileItem
     @ObservedObject var viewModel: MainViewModel
+    let viewport: CGSize
     
     var body: some View {
-        AsyncThumbnailView(url: item.url, size: CGSize(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize), id: item.uuid, orientation: item.orientation)
+        AsyncThumbnailView(url: item.url, size: CGSize(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize), id: item.uuid, orientation: item.orientation, revision: item.modificationDate, viewport: viewport)
             .frame(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize)
             .clipped()
             .overlay {
                 GridItemOverlay(item: item, viewModel: viewModel)
             }
-            .contentShape(Rectangle()) // Ensure tap area covers the whole item
-            .onTapGesture {
-                let modifiers = NSEvent.modifierFlags
-                if modifiers.contains(.command) {
-                    viewModel.toggleSelection(item)
-                } else if modifiers.contains(.shift) {
-                    viewModel.selectRange(to: item)
-                } else {
-                    viewModel.selectFile(item, autoScroll: false)
-                }
-            }
-    }
-    
-    private func colorFromName(_ name: String) -> Color? {
-        switch name.lowercased() {
-        case "red": return .red
-        case "orange": return .orange
-        case "yellow": return .yellow
-        case "green": return .green
-        case "blue": return .blue
-        case "purple": return .purple
-        case "gray": return .gray
-        default: return nil
     }
 }
+
+struct FilePathMenuItems: View {
+    let url: URL
+    var revealURLs: [URL]? = nil
+
+    var body: some View {
+        Button("パスをコピー") {
+            Self.copyPath(url)
+        }
+        Button("Finderで表示") {
+            NSWorkspace.shared.activateFileViewerSelecting(revealURLs ?? [url])
+        }
+    }
+
+    static func copyPath(_ url: URL) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(url.path, forType: .string)
+    }
 }
 
 struct GridItemOverlay: View {

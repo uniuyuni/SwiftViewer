@@ -4,9 +4,8 @@ actor FileSystemService {
     static let shared = FileSystemService()
     
     nonisolated func getColorLabel(from url: URL) -> String? {
-        // Try labelNumber first (standard color tags)
-        if let values = try? url.resourceValues(forKeys: [.labelNumberKey, .tagNamesKey]),
-           let labelNumber = values.labelNumber {
+        let values = try? url.resourceValues(forKeys: [.labelNumberKey, .tagNamesKey])
+        if let labelNumber = values?.labelNumber {
             switch labelNumber {
             case 1: return "Gray"
             case 2: return "Green"
@@ -21,8 +20,7 @@ actor FileSystemService {
         
         // Fallback: Check tagNames (Finder Tags)
         // This handles cases where labelNumber might be missing but tags exist
-        if let values = try? url.resourceValues(forKeys: [.tagNamesKey]),
-           let tags = values.tagNames {
+        if let tags = values?.tagNames {
             // Check for standard color names in tags
             let colors = ["Gray", "Green", "Purple", "Blue", "Yellow", "Red", "Orange"]
             for tag in tags {
@@ -36,45 +34,24 @@ actor FileSystemService {
         return nil
     }
 
-    nonisolated func getContentsOfDirectory(at url: URL, calculateCounts: Bool = false) -> [FileItem] {
+    nonisolated func getSubfolders(at url: URL, calculateCounts: Bool = false) -> [FileItem] {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey]
         do {
-            let resourceKeys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .labelNumberKey, .creationDateKey, .contentModificationDateKey, .fileSizeKey]
-            let options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles]
-            
-            let fileURLs = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: resourceKeys, options: options)
-            
-            return fileURLs.compactMap { url in
-                // Check for cancellation periodically
-                if Task.isCancelled {
-                    // If cancelled, return nil to stop processing this item and filter it out.
-                    // The calling context should handle the cancellation (e.g., by catching a CancellationError if this were a throwing function).
-                    // For a non-throwing function returning an array, we just stop processing further items.
-                    return nil
-                }
-
-                let resourceValues = try? url.resourceValues(forKeys: Set(resourceKeys))
-                let isDirectory = resourceValues?.isDirectory ?? false
-                let isPackage = resourceValues?.isPackage ?? false
-                let label = getColorLabel(from: url)
-                let creationDate = resourceValues?.creationDate
-                let modificationDate = resourceValues?.contentModificationDate
-                let fileSize = Int64(resourceValues?.fileSize ?? 0)
-                
-                // Calculate file count for directories (non-recursive for performance, or recursive if needed)
-                // Only calculate if requested
-                var count: Int? = nil
-                if calculateCounts && isDirectory && !isPackage {
-                    count = getFileCount(at: url)
-                }
-                
-                return FileItem(url: url, isDirectory: isDirectory && !isPackage, isAvailable: true, colorLabel: label, fileCount: count, creationDate: creationDate, modificationDate: modificationDate, fileSize: fileSize)
+            let urls = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
+            return urls.compactMap { entry in
+                guard !Task.isCancelled, let values = try? entry.resourceValues(forKeys: keys),
+                      values.isDirectory == true, values.isPackage != true else { return nil }
+                return FileItem(
+                    url: entry, isDirectory: true, colorLabel: getColorLabel(from: entry),
+                    fileCount: calculateCounts ? getFileCount(at: entry) : nil)
             }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         } catch {
-            print("Error listing directory: \(error)")
+            print("フォルダの一覧を取得できませんでした: \(error)")
             return []
         }
     }
-    
+
     nonisolated func getRootFolders(calculateCounts: Bool = true) -> [FileItem] {
         let fileManager = FileManager.default
         
@@ -133,7 +110,7 @@ actor FileSystemService {
         let options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
         
         // Allowed extensions for filtering
-        let allowedExtensions = FileConstants.allAllowedExtensions
+        let allowedExtensions = Set(FileConstants.allAllowedExtensions)
         
         if recursive {
             guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: resourceKeys, options: options) else {
@@ -166,24 +143,20 @@ actor FileSystemService {
             }
             return files
         } else {
-            // Non-recursive: Use contentsOfDirectory for speed
-            let contents = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: resourceKeys, options: .skipsHiddenFiles)
-            return contents.compactMap { fileURL -> FileItem? in
-                let resourceValues = try? fileURL.resourceValues(forKeys: Set(resourceKeys))
-                let isDirectory = resourceValues?.isDirectory ?? false
-                let isPackage = resourceValues?.isPackage ?? false
-                
-                if !isDirectory || isPackage {
-                    let ext = fileURL.pathExtension.lowercased()
-                    if allowedExtensions.contains(ext) {
-                        let label = fetchMetadata ? getColorLabel(from: fileURL) : nil
-                        let creationDate = resourceValues?.creationDate
-                        let modificationDate = resourceValues?.contentModificationDate
-                        let fileSize = Int64(resourceValues?.fileSize ?? 0)
-                        return FileItem(url: fileURL, isDirectory: false, colorLabel: label, creationDate: creationDate, modificationDate: modificationDate, fileSize: fileSize)
-                    }
-                }
-                return nil
+            let keys: Set<URLResourceKey> = [
+                .isDirectoryKey, .creationDateKey, .contentModificationDateKey, .fileSizeKey
+            ]
+            let contents = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: [], options: .skipsHiddenFiles)
+            return contents.compactMap { entry in
+                guard !Task.isCancelled, allowedExtensions.contains(entry.pathExtension.lowercased()),
+                      let values = try? entry.resourceValues(forKeys: keys),
+                      values.isDirectory != true else { return nil }
+                return FileItem(
+                    url: entry, isDirectory: false,
+                    colorLabel: fetchMetadata ? getColorLabel(from: entry) : nil,
+                    creationDate: values.creationDate, modificationDate: values.contentModificationDate,
+                    fileSize: Int64(values.fileSize ?? 0))
             }
         }
     }

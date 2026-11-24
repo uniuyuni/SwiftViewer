@@ -33,34 +33,19 @@ class CatalogRepository: CatalogRepositoryProtocol {
     }
     
     func deleteCatalog(_ catalog: Catalog) throws {
-        // Delete thumbnails
-        // Use explicit fetch to ensure we get all items
-        let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+        let request = MediaItem.fetchRequest()
         request.predicate = NSPredicate(format: "catalog == %@", catalog)
-        
-        if let items = try? context.fetch(request) {
-            print("CatalogRepository: Deleting thumbnails for \(items.count) items in catalog '\(catalog.name ?? "")'")
-            var deletedCount = 0
-            for item in items {
-                if let uuid = item.id {
-                    let url = ThumbnailCacheService.shared.cachePath(for: uuid)
-                    if FileManager.default.fileExists(atPath: url.path) {
-                        do {
-                            try FileManager.default.removeItem(at: url)
-                            deletedCount += 1
-                        } catch {
-                            print("CatalogRepository: Failed to delete thumbnail at \(url.path): \(error)")
-                        }
-                    }
-                }
-            }
-            print("CatalogRepository: Deleted \(deletedCount) thumbnail files.")
-        }
-        
+        let thumbnailIDs = try context.fetch(request).compactMap(\.id)
         context.delete(catalog)
-        try context.save()
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+        thumbnailIDs.forEach { ThumbnailCacheService.shared.deleteThumbnail(for: $0) }
     }
-    
+
     func renameCatalog(_ catalog: Catalog, newName: String) throws {
         catalog.name = newName
         catalog.modifiedDate = Date()

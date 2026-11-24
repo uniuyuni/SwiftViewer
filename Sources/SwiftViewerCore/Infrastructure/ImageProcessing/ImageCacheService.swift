@@ -16,7 +16,12 @@ class ImageCacheService {
     }
     
     func setImage(_ image: NSImage, forKey key: String) {
-        cache.setObject(image, forKey: key as NSString)
+        let representation = image.representations.first
+        let width = max(representation?.pixelsWide ?? 0, 1)
+        let height = max(representation?.pixelsHigh ?? 0, 1)
+        let (pixelCount, overflow) = width.multipliedReportingOverflow(by: height)
+        guard !overflow, pixelCount <= Int.max / 4 else { return }
+        cache.setObject(image, forKey: key as NSString, cost: pixelCount * 4)
     }
     
     func clearCache() {

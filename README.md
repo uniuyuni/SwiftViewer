@@ -162,3 +162,36 @@ MIT License. Copyright (c) 2025 uniuyuni.
 | `X` | Set Reject Flag |
 | `U` | Unflag |
 | `Esc` | Exit Full Screen |
+
+## Lightroom Classic カタログの取り込み
+
+1. `Lightroom/SwiftViewer.lrplugin` を Lightroom Classic の「ファイル」→「プラグインマネージャー」で追加します。
+2. 移行元のカタログを開き、「ライブラリ」→「プラグインエクストラ」→「SwiftViewer 用カタログを書き出す…」で JSON を保存します。
+3. SwiftViewer で移行先カタログを選び、左ペインの「Lightroom Classic から取り込む…」から JSON を開きます。
+
+対応する画像・動画は元ファイルのパスで登録します。評価、カラーラベル、フラグ、通常コレクションの所属を引き継ぎます。コレクションセットは名前に含めます。元画像がオフラインの場合も登録でき、絶対パスが一致する場所で利用できます。同一パスを再取り込みした場合は、SwiftViewer 側で編集した値を維持し、コレクションの所属を追加します。
+
+この移行方式は macOS 上のファイルパスに対応します。仮想コピー、スマートコレクション、現像履歴は移行対象外です。
+
+### カタログ耐久・速度テスト
+
+```bash
+swift test --filter CatalogMixedDurabilityTests
+SWIFTVIEWER_CATALOG_BENCHMARK_COUNT=100000 swift test --filter CatalogScaleTests.testCatalogImportBenchmark
+```
+
+速度テストは一時領域に小さな JPEG を生成し、取り込み、一覧更新、同一ファイルの再取り込みを計測します。
+
+### RAW カタログとプレビューの負荷テスト
+
+専用の一時フォルダにカメラの RAW サンプルを置いて、以下を順に実行します。試験はハードリンクで指定件数のパスを作り、登録、全件のプレビュー生成、フォルダ切り替えを計測します。同じ内容のサンプルを再利用するため、全画像が異なるストレージ負荷とは条件が異なります。
+
+```bash
+export SWIFTVIEWER_RAW_SCALE_SAMPLES=/path/to/temporary-raw-samples
+export SWIFTVIEWER_RAW_SCALE_COUNT=100000
+swift test --filter RawCatalogScaleTests.testImportOneHundredThousandRawPaths
+swift test --filter RawCatalogScaleTests.testBuildAllRawPreviewsAndPrioritizeVisibleRequests
+swift test --filter RawCatalogScaleTests.testRawFolderSwitchPublishesRowsWhileMetadataIsPending
+```
+
+試験用の SQLite とプレビューはサンプルフォルダ内の `scale-100000` に保存します。初回の計測には新しい一時フォルダを使用してください。

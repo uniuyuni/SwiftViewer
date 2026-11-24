@@ -1,17 +1,19 @@
 import Foundation
 import SwiftUI
+import ImageIO
+import UniformTypeIdentifiers
 
-class ThumbnailCacheService {
+final class ThumbnailCacheService: @unchecked Sendable {
     static let shared = ThumbnailCacheService()
     
     private var cacheDirectory: URL
+    private let directoryLock = NSLock()
     private let memoryCache = NSCache<NSString, NSImage>()
     
-    private init() {
-        // Default location (will be updated by CatalogService)
+    init(directory: URL? = nil) {
         let paths = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
         let appSupport = paths[0].appendingPathComponent("SwiftViewer")
-        cacheDirectory = appSupport.appendingPathComponent("Thumbnails")
+        cacheDirectory = directory ?? appSupport.appendingPathComponent("Thumbnails")
         
         // NOTE: Do NOT create directory here to avoid creating empty folders in Application Support
         // unless actually used (e.g. default catalog).
@@ -22,63 +24,96 @@ class ThumbnailCacheService {
         memoryCache.totalCostLimit = 100 * 1024 * 1024 // 100 MB
     }
     
+    var directory: URL { directoryLock.withLock { cacheDirectory } }
+
     public func updateCacheDirectory(to url: URL) {
-        cacheDirectory = url
-        memoryCache.removeAllObjects()
-        // Create directory only when explicitly updated (i.e. opening a catalog)
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        directoryLock.withLock {
+            cacheDirectory = url
+            memoryCache.removeAllObjects()
+        }
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
-    
+
     public enum ThumbnailType {
         case thumbnail
         case preview
     }
-    
-    func cachePath(for id: UUID, type: ThumbnailType = .thumbnail) -> URL {
-        let suffix = type == .preview ? "_preview" : ""
-        return cacheDirectory.appendingPathComponent(id.uuidString + suffix + ".jpg")
+
+    func cachePath(
+        for id: UUID, type: ThumbnailType = .thumbnail, in directory: URL? = nil, originalURL: URL? = nil
+    ) -> URL {
+        cachePath(for: id, type: type, in: directory ?? self.directory,
+                  isRAF: originalURL?.pathExtension.lowercased() == "raf")
     }
-    
-    func saveThumbnail(image: NSImage, for id: UUID, type: ThumbnailType = .thumbnail) {
-        // Ensure directory exists before saving
-        if !FileManager.default.fileExists(atPath: cacheDirectory.path) {
-            try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+    private func cachePath(for id: UUID, type: ThumbnailType, in directory: URL, isRAF: Bool) -> URL {
+        let version = isRAF ? "_raf_v2" : ""
+        let suffix = type == .preview ? "_preview" : ""
+        return directory.appendingPathComponent(id.uuidString + version + suffix + ".jpg")
+    }
+
+    @discardableResult
+    func saveThumbnail(image: NSImage, for id: UUID, type: ThumbnailType = .thumbnail) -> Bool {
+        let directory = self.directory
+        guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return false }
+        return saveThumbnail(pixels: pixels, for: id, type: type, in: directory)
+    }
+
+    @discardableResult
+    func saveThumbnail(
+        pixels: CGImage, for id: UUID, type: ThumbnailType, in directory: URL, originalURL: URL? = nil
+    ) -> Bool {
+        if Task.isCancelled { return false }
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
 
-        // Save to Memory (only thumbnails, previews are too big)
-        if type == .thumbnail {
-            memoryCache.setObject(image, forKey: id.uuidString as NSString)
+        let data = NSMutableData()
+        guard let encoder = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return false
         }
-        
-        // Save to Disk
-        guard let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.35]) else { return }
-        
-        let url = cachePath(for: id, type: type)
+        CGImageDestinationAddImage(encoder, pixels, [
+            kCGImageDestinationLossyCompressionQuality: 0.35,
+            kCGImagePropertyOrientation: 1
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(encoder), !Task.isCancelled else { return false }
+
+        let path = cachePath(for: id, type: type, in: directory, originalURL: originalURL)
         do {
-            try data.write(to: url)
+            try (data as Data).write(to: path, options: .atomic)
+            if type == .thumbnail {
+                let image = NSImage(cgImage: pixels, size: NSSize(width: pixels.width, height: pixels.height))
+                directoryLock.withLock {
+                    if cacheDirectory == directory {
+                        memoryCache.setObject(image, forKey: path.deletingPathExtension().lastPathComponent as NSString,
+                                              cost: pixels.bytesPerRow * pixels.height)
+                    }
+                }
+            }
+            return true
         } catch {
-            print("Failed to save thumbnail: \(error)")
+            Logger.shared.log("キャッシュ画像を保存できませんでした: \(error)")
+            return false
         }
     }
-    
+
     func loadFromMemory(for id: UUID) -> NSImage? {
         return memoryCache.object(forKey: id.uuidString as NSString)
     }
     
-    func loadThumbnail(for id: UUID, type: ThumbnailType = .thumbnail) -> NSImage? {
+    func loadThumbnail(for id: UUID, type: ThumbnailType = .thumbnail, originalURL: URL? = nil) -> NSImage? {
+        let url = cachePath(for: id, type: type, originalURL: originalURL)
+        let key = url.deletingPathExtension().lastPathComponent as NSString
         // 1. Try Memory (only for thumbnails)
-        if type == .thumbnail, let cached = memoryCache.object(forKey: id.uuidString as NSString) {
+        if type == .thumbnail, let cached = memoryCache.object(forKey: key) {
             return cached
         }
         
         // 2. Try Disk
-        let url = cachePath(for: id, type: type)
         if let image = NSImage(contentsOf: url) {
             // Populate Memory (only thumbnails)
             if type == .thumbnail {
-                memoryCache.setObject(image, forKey: id.uuidString as NSString)
+                memoryCache.setObject(image, forKey: key)
             }
             return image
         }
@@ -92,33 +127,30 @@ class ThumbnailCacheService {
     
     func clearCache() {
         memoryCache.removeAllObjects()
-        try? FileManager.default.removeItem(at: cacheDirectory)
-        try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        let directory = self.directory
+        try? FileManager.default.removeItem(at: directory)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
     
     func deleteThumbnail(for id: UUID) {
         memoryCache.removeObject(forKey: id.uuidString as NSString)
-        let thumbUrl = cachePath(for: id, type: .thumbnail)
-        let previewUrl = cachePath(for: id, type: .preview)
-        
-        do {
-            if FileManager.default.fileExists(atPath: thumbUrl.path) {
-                try FileManager.default.removeItem(at: thumbUrl)
-                print("Deleted thumbnail: \(thumbUrl.lastPathComponent)")
-            } else {
-                // print("Thumbnail not found for deletion: \(thumbUrl.lastPathComponent)")
+        let directory = self.directory
+        for isRAF in [false, true] {
+            let thumbnail = cachePath(for: id, type: .thumbnail, in: directory, isRAF: isRAF)
+            let preview = cachePath(for: id, type: .preview, in: directory, isRAF: isRAF)
+            memoryCache.removeObject(forKey: thumbnail.deletingPathExtension().lastPathComponent as NSString)
+            for url in [thumbnail, preview] where FileManager.default.fileExists(atPath: url.path) {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                } catch {
+                    Logger.shared.log("キャッシュ画像を削除できませんでした: \(error)")
+                }
             }
-            
-            if FileManager.default.fileExists(atPath: previewUrl.path) {
-                try FileManager.default.removeItem(at: previewUrl)
-            }
-        } catch {
-            print("Failed to delete thumbnail for \(id): \(error)")
         }
     }
     
     func cleanupOrphanedThumbnails(validUUIDs: Set<UUID>) {
-        guard let enumerator = FileManager.default.enumerator(at: cacheDirectory, includingPropertiesForKeys: nil) else { return }
+        guard let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil) else { return }
         
         var deletedCount = 0
         let validStrings = Set(validUUIDs.map { $0.uuidString })
@@ -127,15 +159,15 @@ class ThumbnailCacheService {
             guard fileURL.pathExtension == "jpg" else { continue }
             
             let filename = fileURL.deletingPathExtension().lastPathComponent
-            // Filename format: UUID.jpg or UUID_preview.jpg
-            let uuidString = filename.replacingOccurrences(of: "_preview", with: "")
+            // UUID の後ろにキャッシュ世代とプレビュー種別が付く場合がある。
+            let uuidString = String(filename.prefix(while: { $0 != "_" }))
             
             if !validStrings.contains(uuidString) {
                 do {
                     try FileManager.default.removeItem(at: fileURL)
                     deletedCount += 1
                     // Also remove from memory cache if present
-                    memoryCache.removeObject(forKey: uuidString as NSString)
+                    memoryCache.removeObject(forKey: filename as NSString)
                 } catch {
                     print("Failed to delete orphaned thumbnail: \(fileURL.lastPathComponent)")
                 }

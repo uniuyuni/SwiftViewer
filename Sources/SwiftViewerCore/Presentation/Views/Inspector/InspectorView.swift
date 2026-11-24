@@ -254,6 +254,7 @@ struct InspectorView: View {
                     Text("Filename")
                     Spacer()
                     Text(item.name)
+                        .contextMenu { FilePathMenuItems(url: item.url) }
                         .foregroundStyle(.secondary)
                 }
                 HStack {
@@ -537,16 +538,7 @@ struct InspectorView: View {
                     )
                     Text("Disabled: \(isRAW(item) && viewModel.appMode != .catalog ? "Yes" : "No")")
                     Text("ExifTool: \(viewModel.isExifToolAvailable ? "Available" : "Not Found")")
-                    if let p = viewModel.cursorImagePoint {
-                        Text("Cursor: (\(Int(p.x)), \(Int(p.y)))")
-                    } else {
-                        Text("Cursor: -")
-                    }
-                    if let c = viewModel.cursorRGB {
-                        Text("RGB: (\(c.r), \(c.g), \(c.b))")
-                    } else {
-                        Text("RGB: -")
-                    }
+                    PreviewCursorLabels(readout: viewModel.previewCursor)
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -563,6 +555,23 @@ struct InspectorView: View {
         // Fallback to name if URL has no extension (e.g. Photos asset)
         let nameExt = (item.name as NSString).pathExtension.lowercased()
         return FileConstants.rawExtensions.contains(nameExt)
+    }
+}
+
+private struct PreviewCursorLabels: View {
+    @ObservedObject var readout: PreviewCursorReadout
+
+    var body: some View {
+        if let p = readout.sample?.point {
+            Text("Cursor: (\(Int(p.x)), \(Int(p.y)))")
+        } else {
+            Text("Cursor: -")
+        }
+        if let c = readout.sample?.rgb {
+            Text("RGB: (\(c.r), \(c.g), \(c.b))")
+        } else {
+            Text("RGB: -")
+        }
     }
 }
 

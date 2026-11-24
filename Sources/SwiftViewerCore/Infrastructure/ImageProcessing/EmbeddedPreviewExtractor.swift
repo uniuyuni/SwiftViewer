@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import ImageIO
 
 class EmbeddedPreviewExtractor {
     static let shared = EmbeddedPreviewExtractor()
@@ -29,6 +30,53 @@ class EmbeddedPreviewExtractor {
         }
         // 2. Fallback: Binary Scan (largest FFD8…FFD9 JPEG block)
         return extractUsingBinaryScan(url: url, skipRotation: skipRotation) ?? (nil, nil)
+    }
+
+    func fujifilmPreviewSource(from url: URL) -> CGImageSource? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+
+        do {
+            guard let header = try file.read(upToCount: 92), header.count == 92,
+                  header.prefix(16) == Data("FUJIFILMCCD-RAW ".utf8) else { return nil }
+
+            let offset = header[84..<88].reduce(0) { ($0 << 8) | Int($1) }
+            let length = header[88..<92].reduce(0) { ($0 << 8) | Int($1) }
+            guard offset >= 92, (3...32_000_000).contains(length) else { return nil }
+            try file.seek(toOffset: UInt64(offset))
+            guard let jpeg = try file.read(upToCount: length), jpeg.count == length,
+                  jpeg.starts(with: jpegStart),
+                  let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                  CGImageSourceGetCount(source) == 1 else { return nil }
+            return source
+        } catch {
+            return nil
+        }
+    }
+
+    func fujifilmPreviewOrientation(from source: CGImageSource, url: URL, orientation: Int? = nil) -> Int {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        if let embedded = properties?[kCGImagePropertyOrientation] as? Int, (1...8).contains(embedded) {
+            return embedded
+        }
+
+        // 埋め込み画像に向きの指定がなければ RAW 側を参照する。
+        let rawOrientation: Int
+        if let orientation, (2...8).contains(orientation) {
+            rawOrientation = orientation
+        } else if let raw = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(raw, 0, nil) as? [CFString: Any],
+                  let value = properties[kCGImagePropertyOrientation] as? Int, (1...8).contains(value) {
+            rawOrientation = value
+        } else {
+            return 1
+        }
+        if (5...8).contains(rawOrientation),
+           let width = properties?[kCGImagePropertyPixelWidth] as? Int,
+           let height = properties?[kCGImagePropertyPixelHeight] as? Int, height > width {
+            return 1
+        }
+        return rawOrientation
     }
 
     /// Pick the candidate tag holding the largest embedded image, then extract just that one.
@@ -98,33 +146,31 @@ class EmbeddedPreviewExtractor {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
             
-            if !data.isEmpty, let image = NSImage(data: data) {
-                if skipRotation {
-                    let orientation = getOrientation(from: data, url: url)
-                    return (image, orientation)
-                } else {
-                    return (fixOrientation(of: image, from: data, url: url), nil)
-                }
-            }
+            return decodeEmbedded(data, url: url, skipRotation: skipRotation)
         } catch {
             return nil
         }
-        return nil
     }
-    
-    func fixOrientation(of image: NSImage, from data: Data, url: URL) -> NSImage {
-        let orientation = getOrientation(from: data, url: url)
-        return fixOrientation(of: image, orientation: orientation)
+
+    private func decodeEmbedded(_ data: Data, url: URL, skipRotation: Bool) -> (NSImage?, Int?)? {
+        let image: NSImage
+        let orientation: Int
+        if url.pathExtension.lowercased() == "raf" {
+            // Image I/O の未補正ピクセルに対して向き補正を一度だけ行う。
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let pixels = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+            image = NSImage(cgImage: pixels, size: .zero)
+            orientation = fujifilmPreviewOrientation(from: source, url: url)
+        } else {
+            guard let decoded = NSImage(data: data) else { return nil }
+            image = decoded
+            orientation = getOrientation(from: data, url: url)
+        }
+        return skipRotation ? (image, orientation) : (fixOrientation(of: image, orientation: orientation), nil)
     }
     
     private func getOrientation(from data: Data, url: URL) -> Int {
         let ext = url.pathExtension.lowercased()
-        
-        // RAF Fix: Force Orient 1 for Portrait RAWs to match User preference
-        if ext == "raf" {
-            print("DEBUG: RAF detected. Forcing Orient 1 (Portrait).")
-            return 1
-        }
         
         // 1. Try Embedded Data Orientation
         if let source = CGImageSourceCreateWithData(data as CFData, nil),
@@ -209,8 +255,8 @@ class EmbeddedPreviewExtractor {
             // If degrees = -90, radians = -90. rotate(by: -(-90)) = rotate(by: 90) -> 90 CCW. Correct.
         case 2: isMirrored = true
         case 4: degrees = 180; isMirrored = true
-        case 5: degrees = -90; isMirrored = true
-        case 7: degrees = 90; isMirrored = true
+        case 5: degrees = 90; isMirrored = true
+        case 7: degrees = -90; isMirrored = true
         default: return image
         }
         
@@ -222,19 +268,9 @@ class EmbeddedPreviewExtractor {
         let originalHeight = CGFloat(cgImage.height)
         
         let radians = degrees * .pi / 180
-        let absRadians = abs(radians)
-        
-        let cosVal = abs(cos(absRadians))
-        let sinVal = abs(sin(absRadians))
-        
-        print("DEBUG: rotate(orient: \(orientation)) -> degrees: \(degrees), radians: \(radians)")
-        print("DEBUG: Original: \(originalWidth)x\(originalHeight)")
-        print("DEBUG: cos: \(cosVal), sin: \(sinVal)")
-        
-        let newWidth = originalWidth * cosVal + originalHeight * sinVal
-        let newHeight = originalWidth * sinVal + originalHeight * cosVal
-        
-        print("DEBUG: Calculated New Size: \(newWidth)x\(newHeight)")
+        let swapsAxes = abs(degrees) == 90
+        let newWidth = swapsAxes ? originalHeight : originalWidth
+        let newHeight = swapsAxes ? originalWidth : originalHeight
         
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
@@ -315,15 +351,6 @@ class EmbeddedPreviewExtractor {
             }
         }
         
-        if let jpegData = largestData, let image = NSImage(data: jpegData) {
-            if skipRotation {
-                let orientation = getOrientation(from: jpegData, url: url)
-                return (image, orientation)
-            } else {
-                return (fixOrientation(of: image, from: jpegData, url: url), nil)
-            }
-        }
-        
-        return nil
+        return largestData.flatMap { decodeEmbedded($0, url: url, skipRotation: skipRotation) }
     }
 }

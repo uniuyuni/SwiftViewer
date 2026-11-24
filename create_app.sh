@@ -1,4 +1,5 @@
 #!/bin/bash
+set -e
 
 APP_NAME="SwiftViewer"
 APP_BUNDLE="$APP_NAME.app"
@@ -51,4 +52,6 @@ fi
 # Set permissions
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-echo "Created $APP_BUNDLE in project root."
+# Re-sign the executable and resources as a single app bundle.
+codesign --force --sign - "$APP_BUNDLE"
+echo "$APP_BUNDLE を作成しました。"

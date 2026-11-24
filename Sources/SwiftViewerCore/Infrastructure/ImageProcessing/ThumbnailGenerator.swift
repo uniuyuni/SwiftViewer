@@ -1,50 +1,145 @@
 import Foundation
 import AppKit
+import ImageIO
 import QuickLookThumbnailing
 
 class ThumbnailGenerator {
     static let shared = ThumbnailGenerator()
     private init() {}
     
-    // Concurrency Limiter
-    private actor ConcurrencyManager {
-        private var activeTasks = 0
-        private let maxTasks = 4 // Limit to 4 concurrent tasks
-        private var waiting: [CheckedContinuation<Void, Never>] = []
+    private let concurrencyManager = ImageWorkLimiter()
+    private let detailCache: NSCache<NSString, DetailImage> = {
+        let cache = NSCache<NSString, DetailImage>()
+        cache.countLimit = 3
+        cache.totalCostLimit = 160 * 1024 * 1024
+        return cache
+    }()
 
-        func enter() async {
-            if activeTasks < maxTasks {
-                activeTasks += 1
-                return
-            }
-            await withCheckedContinuation { continuation in
-                waiting.append(continuation)
-            }
-        }
+    final class DetailImage: Sendable {
+        let pixels: CGImage
 
-        func exit() {
-            if !waiting.isEmpty {
-                let continuation = waiting.removeFirst()
-                continuation.resume()
-            } else {
-                activeTasks -= 1
-            }
-        }
+        init(pixels: CGImage) { self.pixels = pixels }
+
+        var size: CGSize { CGSize(width: pixels.width, height: pixels.height) }
     }
-    
-    private let concurrencyManager = ConcurrencyManager()
-    
+
     struct SendableImage: @unchecked Sendable {
         let image: NSImage?
     }
 
-    func generateThumbnail(for url: URL, size: CGSize, orientation: Int? = nil) async -> NSImage? {
-        if Task.isCancelled { return nil }
-        
-        await concurrencyManager.enter()
-        defer { Task { await concurrencyManager.exit() } }
-        
-        let key = "\(url.path)_\(Int(size.width))x\(Int(size.height))_v15"
+    func loadVisibleThumbnail(
+        for url: URL, id: UUID?, size: CGSize, orientation: Int?, revision: Date?
+    ) async -> NSImage? {
+        guard !Task.isCancelled else { return nil }
+        let cache = ThumbnailCacheService.shared
+        if let id, let cached = cache.loadThumbnail(for: id, originalURL: url) { return cached }
+        if let image = await generateThumbnail(for: url, size: size, orientation: orientation, revision: revision) {
+            return image
+        }
+        guard !Task.isCancelled, url.pathExtension.lowercased() == "raf", let id else { return nil }
+        return cache.loadThumbnail(for: id)
+    }
+
+    static func visibleThumbnailSize(for side: CGFloat) -> CGSize {
+        let pixels = (side / 64).rounded(.up) * 64
+        return CGSize(width: pixels, height: pixels)
+    }
+
+    private func catalogPreview(for id: UUID, url: URL, offline: Bool) -> NSImage? {
+        let cache = ThumbnailCacheService.shared
+        let image = cache.loadThumbnail(for: id, type: .preview, originalURL: url)
+            ?? cache.loadThumbnail(for: id, originalURL: url)
+        guard image == nil, offline, url.pathExtension.lowercased() == "raf" else { return image }
+        return cache.loadThumbnail(for: id, type: .preview) ?? cache.loadThumbnail(for: id)
+    }
+
+    func resolveDetailImage(for item: FileItem, previewSide: CGFloat) async -> (image: DetailImage?, offline: Bool) {
+        guard !Task.isCancelled else { return (nil, false) }
+        let offline = !FileManager.default.fileExists(atPath: item.url.path)
+        if !offline, let image = await loadDetailImage(for: item, previewSide: previewSide) {
+            return (image, false)
+        }
+        guard !Task.isCancelled, let id = item.uuid else { return (nil, offline) }
+        // カタログの保存画像は、元ファイルから表示できない場合にだけ使う。
+        return (prepare(catalogPreview(for: id, url: item.url, offline: offline)), offline)
+    }
+
+    private func loadDetailImage(for item: FileItem, previewSide: CGFloat) async -> DetailImage? {
+        guard !Task.isCancelled else { return nil }
+        let isRaw = FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
+        let size = CGSize(width: previewSide, height: previewSide)
+        if isRaw, let preview = await generateThumbnail(
+            for: item.url, size: size, orientation: item.orientation,
+            priority: .selected, revision: item.modificationDate
+        ), let prepared = prepare(preview) {
+            return prepared
+        }
+        if let original = await loadDetailOriginal(for: item, isRaw: isRaw) { return original }
+        guard !isRaw, !Task.isCancelled,
+              let fallback = await generateThumbnail(for: item.url, size: size, priority: .selected,
+                                                     revision: item.modificationDate) else { return nil }
+        return prepare(fallback)
+    }
+
+    private func loadDetailOriginal(for item: FileItem, isRaw: Bool) async -> DetailImage? {
+        let key = "\(item.url.path)_\(item.modificationDate?.timeIntervalSinceReferenceDate ?? 0)" as NSString
+        if let image = detailCache.object(forKey: key) { return image }
+        guard await concurrencyManager.acquire(.selected) else { return nil }
+        defer { Task { await concurrencyManager.release(.selected) } }
+        guard !Task.isCancelled else { return nil }
+        if let image = detailCache.object(forKey: key) { return image }
+        let image: DetailImage? = autoreleasepool {
+            if !isRaw, let source = CGImageSourceCreateWithURL(
+                item.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary
+            ), let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let width = properties[kCGImagePropertyPixelWidth] as? Int,
+               let height = properties[kCGImagePropertyPixelHeight] as? Int,
+               let pixels = Self.imageThumbnail(from: source, maxEdge: max(width, height), useEmbedded: false) {
+                return DetailImage(pixels: pixels)
+            }
+            return prepare(NSImage(contentsOf: item.url) ?? RawImageLoader.loadRaw(url: item.url))
+        }
+        guard !Task.isCancelled, let image else { return nil }
+        let cost = image.pixels.bytesPerRow * image.pixels.height
+        if cost <= detailCache.totalCostLimit {
+            detailCache.setObject(image, forKey: key, cost: cost)
+        }
+        return image
+    }
+
+    private func prepare(_ image: NSImage?) -> DetailImage? {
+        guard let pixels = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return DetailImage(pixels: pixels)
+    }
+
+    func generateThumbnail(
+        for url: URL, size: CGSize, orientation: Int? = nil,
+        priority: ImageWorkLimiter.Priority = .visible, revision: Date? = nil
+    ) async -> NSImage? {
+        guard !Task.isCancelled else { return nil }
+        let cacheKey = thumbnailKey(for: url, size: size, revision: revision)
+        if let cached = ImageCacheService.shared.image(forKey: cacheKey) { return cached }
+        guard await concurrencyManager.acquire(priority) else { return nil }
+        defer { Task { await concurrencyManager.release(priority) } }
+        guard !Task.isCancelled else { return nil }
+
+        if let image = autoreleasepool(invoking: {
+            makePreview(for: url, maxEdge: max(Int(max(size.width, size.height)), 1), orientation: orientation)
+        }) {
+            guard !Task.isCancelled else { return nil }
+            let thumbnail = Self.wrap(image)
+            ImageCacheService.shared.setImage(thumbnail, forKey: cacheKey)
+            return thumbnail
+        }
+        return await legacyThumbnail(for: url, size: size, orientation: orientation, revision: revision)
+    }
+
+    private func thumbnailKey(for url: URL, size: CGSize, revision: Date?) -> String {
+        "\(url.path)_\(Int(size.width))x\(Int(size.height))_\(revision?.timeIntervalSinceReferenceDate ?? 0)_v17"
+    }
+
+    private func legacyThumbnail(for url: URL, size: CGSize, orientation: Int?, revision: Date? = nil) async -> NSImage? {
+        let key = thumbnailKey(for: url, size: size, revision: revision)
         
         // Check cache (Fast, no await if ImageCacheService is fast)
         if let cached = ImageCacheService.shared.image(forKey: key) {
@@ -172,7 +267,9 @@ class ThumbnailGenerator {
             
             // Rotate after
             if let orient = orientation {
-                if let rotated = self.rotate(image: finalImage, orientation: orient) {
+                if ext == "raf" {
+                    finalImage = EmbeddedPreviewExtractor.shared.fixOrientation(of: finalImage, orientation: orient)
+                } else if let rotated = self.rotate(image: finalImage, orientation: orient) {
                     finalImage = rotated
                 }
             }
@@ -185,9 +282,10 @@ class ThumbnailGenerator {
     }
     
     func generateThumbnailAndMetadataAsync(for url: URL, size: CGSize) async -> (NSImage?, ExifMetadata?) {
-        await concurrencyManager.enter()
-        defer { Task { await concurrencyManager.exit() } }
-        
+        guard await concurrencyManager.acquire(.background) else { return (nil, nil) }
+        defer { Task { await concurrencyManager.release(.background) } }
+        guard !Task.isCancelled else { return (nil, nil) }
+
         let key = "\(url.path)_\(Int(size.width))x\(Int(size.height))_v5"
         
         // Check cache for image
@@ -291,6 +389,95 @@ class ThumbnailGenerator {
 
     func generateThumbnailAsync(for url: URL, size: CGSize) async -> NSImage? {
         return await generateThumbnailAndMetadataAsync(for: url, size: size).0
+    }
+
+    func generateCatalogImages(
+        for url: URL, orientation: Int?, previewSide: Int, needsPreview: Bool, needsThumbnail: Bool
+    ) async -> (thumbnail: CGImage?, preview: CGImage?) {
+        guard needsPreview || needsThumbnail,
+              await concurrencyManager.acquire(.background) else { return (nil, nil) }
+        defer { Task { await concurrencyManager.release(.background) } }
+        guard !Task.isCancelled else { return (nil, nil) }
+
+        let side = needsPreview ? max(previewSide, needsThumbnail ? 600 : 1) : 600
+        let generated = autoreleasepool {
+            makePreview(for: url, maxEdge: side, orientation: orientation)
+        }
+        let decoded: CGImage?
+        if let generated {
+            decoded = generated
+        } else {
+            let size = CGSize(width: side, height: side)
+            decoded = await legacyThumbnail(for: url, size: size, orientation: orientation)?
+                .cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+
+        guard let decoded, !Task.isCancelled else { return (nil, nil) }
+        return (
+            needsThumbnail ? Self.scaled(decoded, to: 600) : nil,
+            needsPreview ? Self.scaled(decoded, to: previewSide) : nil
+        )
+    }
+
+    private func makePreview(for url: URL, maxEdge: Int, orientation: Int?) -> CGImage? {
+        let ext = url.pathExtension.lowercased()
+        if ext == "raf" {
+            let extractor = EmbeddedPreviewExtractor.shared
+            guard let source = extractor.fujifilmPreviewSource(from: url),
+                  let image = Self.imageThumbnail(from: source, maxEdge: maxEdge,
+                                                  useEmbedded: false, transform: false) else { return nil }
+            let orientation = extractor.fujifilmPreviewOrientation(from: source, url: url, orientation: orientation)
+            guard orientation != 1 else { return image }
+            return extractor.fixOrientation(of: Self.wrap(image), orientation: orientation)
+                .cgImage(forProposedRect: nil, context: nil, hints: nil)
+        }
+
+        if let source = RawEmbeddedJPEG.source(for: url, orientation: orientation),
+           let preview = Self.imageThumbnail(from: source, maxEdge: maxEdge, useEmbedded: false),
+           max(preview.width, preview.height) >= maxEdge {
+            return preview
+        }
+
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        if FileConstants.rawExtensions.contains(ext),
+           let embedded = Self.imageThumbnail(from: source, maxEdge: maxEdge, useEmbedded: true),
+           max(embedded.width, embedded.height) >= maxEdge {
+            return embedded
+        }
+        return Self.imageThumbnail(from: source, maxEdge: maxEdge, useEmbedded: false)
+    }
+
+    private static func imageThumbnail(
+        from source: CGImageSource, maxEdge: Int, useEmbedded: Bool, transform: Bool = true
+    ) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: !useEmbedded,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: transform,
+            kCGImageSourceThumbnailMaxPixelSize: maxEdge
+        ] as CFDictionary)
+    }
+
+    private static func scaled(_ image: CGImage, to maxEdge: Int) -> CGImage? {
+        let largest = max(image.width, image.height)
+        guard largest > maxEdge else { return image }
+        let factor = Double(maxEdge) / Double(largest)
+        let width = max(1, Int((Double(image.width) * factor).rounded()))
+        let height = max(1, Int((Double(image.height) * factor).rounded()))
+        let colorSpace = [image.colorSpace].compactMap { $0 }.first { $0.model == .rgb }
+            ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    private static func wrap(_ image: CGImage) -> NSImage {
+        NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
 
     private func downsample(imageAt imageURL: URL, to pointSize: CGSize, scale: CGFloat = 1.0, applyTransform: Bool = true) -> NSImage? {

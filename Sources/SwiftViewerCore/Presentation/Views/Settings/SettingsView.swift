@@ -1,5 +1,9 @@
 import SwiftUI
 
+enum ToolbarDisplayMode: String {
+    case systemDefault, iconAndText, iconOnly
+}
+
 public struct SettingsView: View {
     public init() {}
     
@@ -22,7 +26,7 @@ public struct SettingsView: View {
                 .tag(Tabs.appearance)
         }
         .padding(20)
-        .frame(width: 375, height: 150)
+        .frame(width: 435, height: 230)
     }
 }
 
@@ -50,9 +54,19 @@ struct GeneralSettingsView: View {
 struct AppearanceSettingsView: View {
     @AppStorage("defaultThumbnailSize") private var defaultThumbnailSize: Double = 100.0
     @AppStorage("previewImageSize") private var previewImageSize: Int = 1024
+    @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
+    @AppStorage("toolbarDisplayMode") private var toolbarDisplayMode = ToolbarDisplayMode.systemDefault
     
     var body: some View {
         Form {
+            Toggle("左ペイン表示中はファイル一覧のみ", isOn: $filesOnlyWithSidebar)
+
+            Picker("ツールバーの表示", selection: $toolbarDisplayMode) {
+                Text("システム既定").tag(ToolbarDisplayMode.systemDefault)
+                Text("アイコンと文字").tag(ToolbarDisplayMode.iconAndText)
+                Text("アイコンのみ").tag(ToolbarDisplayMode.iconOnly)
+            }
+
             Slider(value: $defaultThumbnailSize, in: 50...300) {
                 Text("Default Thumbnail Size")
             } minimumValueLabel: {

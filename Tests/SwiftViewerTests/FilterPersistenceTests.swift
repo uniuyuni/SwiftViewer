@@ -31,6 +31,7 @@ final class FilterPersistenceTests: XCTestCase {
         viewModel.filterCriteria.selectedMakers.insert("Canon")
         // Set a Layout (Visible Columns)
         viewModel.filterCriteria.visibleColumns = [.maker, .lens, .iso]
+        viewModel.filterCriteria.includeRawRGBPairs = true
         
         // 2. Simulate opening a folder
         let folderItem = FileItem(url: tempDir, isDirectory: true)
@@ -42,6 +43,7 @@ final class FilterPersistenceTests: XCTestCase {
         // 3. Verify behavior:
         // Layout (Columns) SHOULD persist
         XCTAssertEqual(viewModel.filterCriteria.visibleColumns, [.maker, .lens, .iso], "Visible Columns (Layout) should persist")
+        XCTAssertTrue(viewModel.filterCriteria.includeRawRGBPairs)
         
         // Values (Selection) SHOULD be reset
         XCTAssertTrue(viewModel.filterCriteria.selectedMakers.isEmpty, "Selected Makers (Values) should be reset")
@@ -69,6 +71,7 @@ final class FilterPersistenceTests: XCTestCase {
         var criteria = FilterCriteria()
         criteria.selectedMakers.insert("Nikon")
         criteria.visibleColumns = [.maker, .lens]
+        criteria.includeRawRGBPairs = true
         
         // 2. Encode
         let encoder = JSONEncoder()
@@ -81,5 +84,7 @@ final class FilterPersistenceTests: XCTestCase {
         // 4. Verify
         XCTAssertTrue(decoded.selectedMakers.contains("Nikon"))
         XCTAssertEqual(decoded.visibleColumns, [.maker, .lens])
+        XCTAssertTrue(decoded.includeRawRGBPairs)
+        XCTAssertFalse(try decoder.decode(FilterCriteria.self, from: Data("{}".utf8)).includeRawRGBPairs)
     }
 }

@@ -155,8 +155,7 @@ struct FolderNodeView: View {
         let url = folder.url
         let currentPath = nodePath
         Task.detached(priority: .userInitiated) {
-            let items = FileSystemService.shared.getContentsOfDirectory(at: url, calculateCounts: true)
-            let folders = items.filter { $0.isDirectory }
+            let folders = FileSystemService.shared.getSubfolders(at: url, calculateCounts: true)
             let nodes = folders.map { UIFolderNode(id: "\(currentPath)/\($0.name)", item: $0) }
             
             await MainActor.run {

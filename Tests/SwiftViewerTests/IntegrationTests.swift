@@ -225,8 +225,10 @@ final class IntegrationTests: XCTestCase {
         
         let fileA = folderA.appendingPathComponent("test.jpg")
         let fileB = folderB.appendingPathComponent("test.jpg")
-        // Create valid minimal JPG
-        let jpgData = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xFF, 0xDB])
+        guard MetadataService.shared.isExifToolAvailable() else {
+            throw XCTSkip("評価のファイル書き込みに ExifTool が必要です。")
+        }
+        let jpgData = try makeTestJPEG(cameraMake: "Canon")
         try jpgData.write(to: fileA)
         try jpgData.write(to: fileB)
         

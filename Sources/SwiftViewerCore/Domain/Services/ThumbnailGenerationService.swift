@@ -8,78 +8,79 @@ public class ThumbnailGenerationService: ObservableObject {
     public static let shared = ThumbnailGenerationService()
 
     @Published public var isGenerating = false
-    @Published public var progress: Double = 0.0
+    @Published public var progress: Double = 0
     @Published public var remainingCount: Int = 0
-    @Published public var statusMessage: String = ""
+    @Published public var statusMessage = ""
+    @Published private(set) var incompleteCount = 0
+    @Published private(set) var unavailablePreviewCount = 0
 
-    private var queue: [NSManagedObjectID] = []
-    private var isProcessing = false
+    private var queue: ArraySlice<NSManagedObjectID> = []
+    private var pending = Set<NSManagedObjectID>()
     private var currentTask: Task<Void, Never>?
-    private var lastUpdateTime: Date?
+    private var generation = UUID()
+    private let persistence: PersistenceController
+    private let cache: ThumbnailCacheService
+    private var total = 0
+    private var failed = 0
+    private var forceRegeneration = Set<NSManagedObjectID>()
+    private var isSuspended = false
+    private var lastUpdate = ContinuousClock.now
 
-    private init() {}
+    init(persistence: PersistenceController = .shared, cache: ThumbnailCacheService = .shared) {
+        self.persistence = persistence
+        self.cache = cache
+    }
 
-    private var totalCount: Int = 0
-
-    public func enqueue(items: [NSManagedObjectID]) {
-        if queue.isEmpty {
-            totalCount = items.count
-            progress = 0.0
-        } else {
-            totalCount += items.count
+    public func enqueue(items: [NSManagedObjectID], regenerate: Bool = false) {
+        if regenerate { forceRegeneration.formUnion(items) }
+        let added = items.filter { pending.insert($0).inserted }
+        guard !added.isEmpty else { return }
+        if !isGenerating {
+            total = 0
+            failed = 0
+            incompleteCount = 0
         }
-        queue.append(contentsOf: items)
-        remainingCount = queue.count
-
-        // Ensure UI updates immediately
-        if !self.isGenerating {
-            self.isGenerating = true
-            self.statusMessage = "Generating thumbnails..."
-        }
-        // Update progress immediately
-        if self.totalCount > 0 {
-            self.progress = Double(self.totalCount - self.remainingCount) / Double(self.totalCount)
-        }
-
+        total += added.count
+        queue.append(contentsOf: added)
+        isGenerating = true
+        statusMessage = "Generating thumbnails..."
+        publishProgress()
         processQueue()
+    }
+
+    func updateUnavailablePreviewCount(_ count: Int) {
+        unavailablePreviewCount = count
     }
 
     public func cancelAll() {
         currentTask?.cancel()
-        queue.removeAll()
-        cancelledItems.removeAll()
+        currentTask = nil
+        generation = UUID()
+        queue = []
+        pending.removeAll()
+        total = 0
+        failed = 0
+        incompleteCount = 0
+        unavailablePreviewCount = 0
+        forceRegeneration.removeAll()
         remainingCount = 0
-        totalCount = 0
-        progress = 0.0
+        progress = 0
         isGenerating = false
-        isProcessing = false
         statusMessage = "Cancelled"
     }
 
-    private var cancelledItems: Set<NSManagedObjectID> = []
-
     public func cancelGeneration(for items: [NSManagedObjectID]) {
-        // Remove from queue
-        let itemSet = Set(items)
-        queue.removeAll { itemSet.contains($0) }
-
-        // Add to cancelled set so currently processing items can skip
-        cancelledItems.formUnion(itemSet)
-
-        // Update counts
-        remainingCount = queue.count
-        if totalCount > 0 {
-            progress = Double(totalCount - remainingCount) / Double(totalCount)
-        }
-
-        if queue.isEmpty && !isProcessing {
-            isGenerating = false
-            statusMessage = "Cancelled"
-            progress = 0.0
+        let removed = Set(items)
+        guard !pending.isDisjoint(with: removed) else { return }
+        pending.subtract(removed)
+        forceRegeneration.subtract(removed)
+        queue.removeAll { removed.contains($0) }
+        if pending.isEmpty {
+            cancelAll()
+        } else {
+            publishProgress()
         }
     }
-
-    private var isSuspended = false
 
     public func suspend() {
         isSuspended = true
@@ -89,217 +90,140 @@ public class ThumbnailGenerationService: ObservableObject {
         isSuspended = false
         processQueue()
     }
-    
-    // Internal thread safe getters/setters for the detached task
-    private func getBatch(size: Int) -> [NSManagedObjectID] {
-        return Array(queue.prefix(size))
-    }
-    
-    private func isItemCancelled(_ id: NSManagedObjectID) -> Bool {
-        return cancelledItems.contains(id)
-    }
-    
-    private func cleanCancelledItems() {
-        if cancelledItems.count > 1000 {
-            cancelledItems.removeAll()
-        }
-    }
-    
-    private func finishBatch(count: Int) {
-        if queue.count >= count {
-            queue.removeFirst(count)
-        } else {
-            queue.removeAll()
-        }
-        remainingCount = queue.count
 
-        // Throttle UI updates
-        let now = Date()
-        if lastUpdateTime == nil || now.timeIntervalSince(lastUpdateTime!) > 0.5 || remainingCount == 0 {
-            if totalCount > 0 {
-                progress = Double(totalCount - remainingCount) / Double(totalCount)
-            }
-            lastUpdateTime = now
+    private func publishProgress() {
+        remainingCount = pending.count
+        incompleteCount = failed
+        progress = total > 0 ? Double(total - pending.count) / Double(total) : 0
+        lastUpdate = .now
+    }
+
+    private func nextBatch(generation token: UUID) -> [NSManagedObjectID] {
+        guard generation == token, !isSuspended else { return [] }
+        let batch = Array(queue.prefix(10))
+        queue.removeFirst(batch.count)
+        if queue.isEmpty { queue = [] }
+        return batch
+    }
+
+    private func isPending(_ id: NSManagedObjectID, generation token: UUID) -> Bool {
+        generation == token && pending.contains(id)
+    }
+
+    private func finish(_ batch: [NSManagedObjectID], failed incompleteIDs: [NSManagedObjectID], generation token: UUID) {
+        guard generation == token else { return }
+        failed += incompleteIDs.filter { pending.contains($0) }.count
+        pending.subtract(batch)
+        forceRegeneration.subtract(batch)
+        if pending.isEmpty || lastUpdate.duration(to: .now) >= .milliseconds(500) {
+            publishProgress()
         }
     }
 
     private func processQueue() {
-        guard !isProcessing, !queue.isEmpty else {
-            if queue.isEmpty {
-                // Don't overwrite "Cancelled" state
-                if statusMessage != "Cancelled" {
-                    isGenerating = false
-                    statusMessage = "Finished"
-                    progress = 1.0
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                        if !self.isGenerating {
-                            self.statusMessage = ""
-                            self.progress = 0.0
-                        }
+        guard currentTask == nil, !isSuspended, !queue.isEmpty else { return }
+        let token = generation
+        let context = persistence.newBackgroundContext()
+        let cache = self.cache
+        let directory = cache.directory
+        let configuredSide = UserDefaults.standard.integer(forKey: "previewImageSize")
+        let side = configuredSide > 0 ? min(configuredSide, 3840) : 1024
+        let workers = side >= 3840 ? 2 : 3
+
+        currentTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                let batch = await self.nextBatch(generation: token)
+                guard !batch.isEmpty else { break }
+                let forced = await self.forceRegeneration.intersection(batch)
+                let items = await context.perform {
+                    batch.compactMap { id -> WorkItem? in
+                        guard let item = try? context.existingObject(with: id) as? MediaItem,
+                              let path = item.originalPath, let uuid = item.id else { return nil }
+                        return WorkItem(objectID: id, url: URL(fileURLWithPath: path), uuid: uuid,
+                                        orientation: Int(item.orientation), hasMetadata: item.exifData != nil)
                     }
                 }
-            }
-            return
-        }
 
-        // Don't start if suspended
-        if isSuspended {
-            return
-        }
+                let incomplete = await withTaskGroup(of: NSManagedObjectID?.self) { group in
+                    var remaining = items.makeIterator()
+                    func submit(_ item: WorkItem) {
+                        group.addTask {
+                            guard await self.isPending(item.objectID, generation: token) else { return nil }
+                            let needsPreview = forced.contains(item.objectID) || !FileManager.default.fileExists(
+                                atPath: cache.cachePath(for: item.uuid, type: .preview, in: directory, originalURL: item.url).path)
+                            let needsThumbnail = forced.contains(item.objectID) || !FileManager.default.fileExists(
+                                atPath: cache.cachePath(for: item.uuid, in: directory, originalURL: item.url).path)
+                            guard needsPreview || needsThumbnail else { return nil }
 
-        isProcessing = true
-        isGenerating = true
-        statusMessage = "Generating thumbnails..."
-
-        currentTask = Task.detached(priority: .background) { [weak self] in
-            guard let self = self else { return }
-
-            let context = PersistenceController.shared.newBackgroundContext()
-
-            while await self.queue.count > 0 {
-                if Task.isCancelled { break }
-
-                // Check suspension
-                if await self.isSuspended {
-                    await MainActor.run {
-                        self.isProcessing = false
-                    }
-                    return
-                }
-
-                // Process in batches
-                let batchSize = 10
-                let batch = await self.getBatch(size: batchSize)
-
-                // 1. Fetch Data (Sync on Context)
-                struct ItemData {
-                    let objectID: NSManagedObjectID
-                    let url: URL
-                    let uuid: UUID
-                }
-
-                let itemsToProcess: [ItemData] = await context.perform {
-                    var result: [ItemData] = []
-                    for objectID in batch {
-                        // Check if cancelled
-                        let isCancelled = DispatchQueue.main.sync {
-                            self.cancelledItems.contains(objectID)
-                        }
-                        if isCancelled { continue }
-                        
-                        if let item = try? context.existingObject(with: objectID) as? MediaItem,
-                           let path = item.originalPath {
-                            let url = URL(fileURLWithPath: path)
-                            let uuid = item.id ?? UUID()
-                            result.append(ItemData(objectID: objectID, url: url, uuid: uuid))
-                        }
-                    }
-                    return result
-                }
-                
-                await self.cleanCancelledItems()
-
-                // 2. Generate Thumbnails (Async, Concurrent, No Context Lock)
-                for itemData in itemsToProcess {
-                    if Task.isCancelled { break }
-                    
-                    if await self.isItemCancelled(itemData.objectID) {
-                        continue
-                    }
-
-                    let url = itemData.url
-                    let uuid = itemData.uuid
-
-                    // Generate Thumbnail and Metadata
-                    let size = CGSize(width: 600, height: 600)
-                    let (thumb, metadata) = await ThumbnailGenerator.shared
-                        .generateThumbnailAndMetadataAsync(for: url, size: size)
-
-                    if await self.isItemCancelled(itemData.objectID) {
-                        continue
-                    }
-
-                    if let thumb = thumb {
-                        ThumbnailCacheService.shared.saveThumbnail(
-                            image: thumb, for: uuid, type: .thumbnail)
-                    }
-
-                    // Generate Preview (Large)
-                    let previewSizeSetting = UserDefaults.standard.integer(
-                        forKey: "previewImageSize")
-                    let targetSize = previewSizeSetting > 0 ? CGFloat(previewSizeSetting) : 1024.0
-                    let previewSize = CGSize(width: targetSize, height: targetSize)
-                    
-                    if await self.isItemCancelled(itemData.objectID) {
-                        continue
-                    }
-
-                    if let preview = await ThumbnailGenerator.shared.generateThumbnailAsync(
-                        for: url, size: previewSize)
-                    {
-                        if await self.isItemCancelled(itemData.objectID) {
-                            continue
-                        }
-                        
-                        ThumbnailCacheService.shared.saveThumbnail(
-                            image: preview, for: uuid, type: .preview)
-                    }
-
-                    // 3. Save Metadata (Sync on Context)
-                    if let meta = metadata {
-                        if await self.isItemCancelled(itemData.objectID) {
-                            continue
-                        }
-                        
-                        await context.perform {
-                            let isCancelled = DispatchQueue.main.sync {
-                                self.cancelledItems.contains(itemData.objectID)
-                            }
-                            if isCancelled { return }
-                            
-                            if let item = try? context.existingObject(with: itemData.objectID)
-                                as? MediaItem
-                            {
-                                // Update MediaItem for sorting
-                                item.captureDate = meta.dateTimeOriginal
-                                item.width = Int32(meta.width ?? 0)
-                                item.height = Int32(meta.height ?? 0)
-                                item.orientation = Int16(meta.orientation ?? 1)
-
-                                // Create/Update ExifData entity if needed
-                                if item.exifData == nil {
-                                    let exif = ExifData(context: context)
-                                    exif.id = UUID()
-                                    item.exifData = exif
+                            let images = await ThumbnailGenerator.shared.generateCatalogImages(
+                                for: item.url, orientation: item.orientation, previewSide: side,
+                                needsPreview: needsPreview, needsThumbnail: needsThumbnail)
+                            guard !Task.isCancelled,
+                                  await self.isPending(item.objectID, generation: token) else { return nil }
+                            let saved = autoreleasepool {
+                                var hasThumbnail = !needsThumbnail
+                                var hasPreview = !needsPreview
+                                if let thumbnail = images.thumbnail {
+                                    hasThumbnail = cache.saveThumbnail(pixels: thumbnail, for: item.uuid,
+                                                                       type: .thumbnail, in: directory, originalURL: item.url)
                                 }
-
-                                if let exif = item.exifData {
-                                    exif.dateTimeOriginal = meta.dateTimeOriginal
-                                    exif.cameraMake = meta.cameraMake
-                                    exif.cameraModel = meta.cameraModel
-                                    exif.lensMake = meta.lensMake
-                                    exif.lensModel = meta.lensModel
-                                    exif.focalLength = meta.focalLength ?? 0
-                                    exif.aperture = meta.aperture ?? 0
-                                    exif.shutterSpeed = meta.shutterSpeed
-                                    exif.iso = Int32(meta.iso ?? 0)
+                                if let preview = images.preview {
+                                    hasPreview = cache.saveThumbnail(pixels: preview, for: item.uuid,
+                                                                     type: .preview, in: directory, originalURL: item.url)
                                 }
-                                try? context.save()
+                                return hasThumbnail && hasPreview
                             }
+
+                            if saved, !item.hasMetadata,
+                               await self.isPending(item.objectID, generation: token),
+                               let metadata = await ExifReader.shared.readExif(from: item.url) {
+                                await context.perform {
+                                    guard let media = try? context.existingObject(with: item.objectID) as? MediaItem,
+                                          media.exifData == nil, !media.isDeleted else { return }
+                                    MediaRepository.applyExifMetadata(metadata, to: media, in: context)
+                                    do {
+                                        try context.save()
+                                    } catch {
+                                        context.rollback()
+                                        Logger.shared.log("サムネイルのメタデータを保存できませんでした: \(error)")
+                                    }
+                                }
+                            }
+                            return saved ? nil : item.objectID
                         }
                     }
+                    for _ in 0..<workers {
+                        if let item = remaining.next() { submit(item) }
+                    }
+                    var incomplete: [NSManagedObjectID] = []
+                    while let result = await group.next() {
+                        if let result { incomplete.append(result) }
+                        if !Task.isCancelled, let item = remaining.next() { submit(item) }
+                    }
+                    return incomplete
                 }
-
-                // Yield to prevent blocking
-                await Task.yield()
-
-                await self.finishBatch(count: batch.count)
+                await self.finish(batch, failed: incomplete, generation: token)
             }
 
             await MainActor.run {
-                self.isProcessing = false
-                self.processQueue()  // Check if more added or finished
+                guard self.generation == token else { return }
+                self.currentTask = nil
+                if self.pending.isEmpty {
+                    self.isGenerating = false
+                    self.statusMessage = self.failed == 0 ? "Finished" : "未作成のプレビュー \(self.failed) 件"
+                } else {
+                    self.processQueue()
+                }
             }
         }
+    }
+
+    private struct WorkItem {
+        let objectID: NSManagedObjectID
+        let url: URL
+        let uuid: UUID
+        let orientation: Int
+        let hasMetadata: Bool
     }
 }

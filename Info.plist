@@ -8,10 +8,12 @@
     <string>com.uniuyuni.SwiftViewer</string>
     <key>CFBundleName</key>
     <string>SwiftViewer</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.72</string>
+    <string>2.81</string>
     <key>CFBundleVersion</key>
-    <string>2.72</string>
+    <string>2.81</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
