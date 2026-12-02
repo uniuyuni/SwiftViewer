@@ -13,6 +13,8 @@ final class FileSystemMonitorTests: XCTestCase {
         tempDir = tempBase.resolvingSymlinksInPath()
         
         monitor = FileSystemMonitor.shared
+        // 他のテストのメタデータ書き込みが 1 秒後に再開する一時停止を残していることがあるので、0 から始める。
+        monitor.resetSuspensionForTesting()
     }
     
     override func tearDownWithError() throws {

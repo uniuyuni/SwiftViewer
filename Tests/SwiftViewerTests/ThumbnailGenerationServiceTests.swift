@@ -118,7 +118,9 @@ final class ThumbnailGenerationServiceTests: XCTestCase {
             let uuid = try XCTUnwrap(imported.id)
             service.enqueue(items: inserted)
 
-            let deadline = ContinuousClock.now + .seconds(15)
+            // 1600px の HEIC は画質の二分探索に 6〜7 秒かかり、全体テスト中は 15 秒を超えることがある
+            // （修正前の 2.95 でも単独で約 13 秒）。正しさのテストなので待ち時間に余裕を持たせる。
+            let deadline = ContinuousClock.now + .seconds(60)
             while service.isGenerating && ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20))
             }
