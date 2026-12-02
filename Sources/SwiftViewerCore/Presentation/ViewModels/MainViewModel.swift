@@ -777,13 +777,23 @@ public class MainViewModel: ObservableObject {
     }
 
     func renameFolder(url: URL, newName: String) {
-        let newURL = url.deletingLastPathComponent().appendingPathComponent(newName)
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("/"),
+            !trimmed.contains(":")
+        else {
+            errorMessage = "「\(newName)」はフォルダ名に使えません。"
+            showError = true
+            return
+        }
+        let newURL = url.deletingLastPathComponent().appendingPathComponent(trimmed)
 
-        // 1. Rename on Disk
+        // 1. Rename on Disk（行き先が既にあれば moveItem が失敗するので上書きは起きない）
         do {
             try FileManager.default.moveItem(at: url, to: newURL)
         } catch {
             Logger.shared.log("Failed to rename folder: \(error)")
+            errorMessage = "フォルダ名を変更できませんでした: \(error.localizedDescription)"
+            showError = true
             return
         }
 
@@ -2292,45 +2302,75 @@ public class MainViewModel: ObservableObject {
     @Published var blockingOperationProgress: Double = 0
     @Published var blockingOperationMessage: String = ""
 
-    // Async helper for Copy
+    // MARK: - Copy / Move
+    //
+    // 実際のコピー・移動は FileTransfer に任せる。行き先に同じ名前があれば上書きせずに失敗し、
+    // 別ボリュームへの移動は移動元をゴミ箱へ入れる。失敗はまとめてユーザーに知らせる。
+
+    /// 1 件コピーする。失敗したらそのエラーを返す。
     private func performCopyFile(
         _ item: FileItem, to folderURL: URL, progressHandler: ((Double) -> Void)? = nil
-    ) async {
-        let srcPath = item.url.standardizedFileURL.path
-        let destPath = folderURL.standardizedFileURL.path
-        if destPath.hasPrefix(srcPath) {
-            Logger.shared.log("Error: Cannot copy folder into itself")
-            return
-        }
-
+    ) async -> Error? {
+        let source = item.url
         do {
-            let destURL = folderURL.appendingPathComponent(item.url.lastPathComponent)
-            // Run I/O on background thread
-            // Run I/O on background thread
-            try await Task.detached(priority: .userInitiated) {
-                if item.isDirectory {
-                    // For directories, use recursive copy with progress
-                    var currentCount = 0
-                    let totalFiles = self.countFiles(at: item.url)
-                    try await self.copyWithProgress(
-                        from: item.url, to: destURL, totalItems: totalFiles,
-                        currentCount: &currentCount)
-                } else {
-                    // Use chunked copy for progress
-                    try await self.copyFileWithProgress(
-                        from: item.url, to: destURL, fileSize: item.fileSize ?? 0,
-                        progressHandler: progressHandler)
-                }
+            let destination = try await Task.detached(priority: .userInitiated) {
+                try FileTransfer.copy(source, into: folderURL, progress: progressHandler)
             }.value
-            Logger.shared.log("Copied \(item.name) to \(destURL.path)")
+            Logger.shared.log("Copied \(item.name) to \(destination.path)")
+            return nil
         } catch {
-            Logger.shared.log("Failed to copy file: \(error)")
+            Logger.shared.log("Failed to copy \(item.name): \(error)")
+            return error
+        }
+    }
+
+    /// 1 件移動する。カタログのパスは移動が成功してから書き換える。失敗したらそのエラーを返す。
+    private func performMoveFile(
+        _ item: FileItem, to folderURL: URL, progressHandler: ((Double) -> Void)? = nil
+    ) async -> Error? {
+        let source = item.url
+        do {
+            let destination = try await Task.detached(priority: .userInitiated) {
+                try FileTransfer.move(source, into: folderURL, progress: progressHandler)
+            }.value
+            Logger.shared.log("Moved \(item.name) to \(destination.path)")
+            await updateCatalogPaths(from: source, to: destination)
+
+            if let current = self.currentFolder,
+                current.url.standardizedFileURL == source.deletingLastPathComponent().standardizedFileURL
+            {
+                self.loadFiles(in: current)
+            }
+            return nil
+        } catch {
+            Logger.shared.log("Failed to move \(item.name): \(error)")
+            return error
+        }
+    }
+
+    /// 失敗した項目をまとめてエラー表示する。
+    private func reportFileOperationFailures(_ failures: [Error], action: String, total: Int) {
+        guard !failures.isEmpty else { return }
+        let lines = failures.prefix(10).map { "・" + $0.localizedDescription }
+        var message = "\(total) 件中 \(failures.count) 件を\(action)できませんでした。\n" + lines.joined(separator: "\n")
+        if failures.count > 10 { message += "\n…ほか \(failures.count - 10) 件" }
+        errorMessage = message
+        showError = true
+    }
+
+    /// ブロッキング表示の進捗を、任意のスレッドから更新する。
+    private nonisolated func blockingProgressHandler(index: Int, total: Int) -> (Double) -> Void {
+        { [weak self] fileProgress in
+            let value = (Double(index) + fileProgress) / Double(max(total, 1))
+            Task { @MainActor in self?.blockingOperationProgress = value }
         }
     }
 
     func copyFile(_ item: FileItem, to folderURL: URL) {
         Task {
-            await performCopyFile(item, to: folderURL)
+            if let error = await performCopyFile(item, to: folderURL) {
+                reportFileOperationFailures([error], action: "コピー", total: 1)
+            }
         }
     }
 
@@ -2348,51 +2388,21 @@ public class MainViewModel: ObservableObject {
     func confirmCopyFolder() {
         guard let source = copySourceURL, let dest = copyDestinationURL else { return }
         let item = FileItem(url: source, isDirectory: true)
-
-        // Check for recursive copy
-        let srcPath = source.standardizedFileURL.path
-        let destPath = dest.standardizedFileURL.path
-        if destPath.hasPrefix(srcPath) {
-            Logger.shared.log("Error: Cannot copy folder into itself")
-            return
-        }
+        copySourceURL = nil
+        copyDestinationURL = nil
+        showCopyConfirmation = false
 
         isBlockingOperation = true
-        blockingOperationMessage = "Preparing to copy \(item.name)..."
-        blockingOperationProgress = -1
+        blockingOperationMessage = "Copying \(item.name)..."
+        blockingOperationProgress = 0
 
         Task {
-            let totalFiles = await Task.detached { self.countFiles(at: source) }.value
-            blockingOperationMessage = "Copying \(item.name) (\(totalFiles) items)..."
-            blockingOperationProgress = 0
-
-            let destURL = dest.appendingPathComponent(source.lastPathComponent)
-
-            do {
-                var currentCount = 0
-                try await Task.detached(priority: .userInitiated) {
-                    try await self.copyWithProgress(
-                        from: source, to: destURL, totalItems: totalFiles,
-                        currentCount: &currentCount)
-                }.value
-
-                Logger.shared.log("Copied \(item.name) to \(destURL.path)")
-
-            } catch {
-                await MainActor.run {
-                    self.errorMessage = "Failed to copy folder: \(error.localizedDescription)"
-                    self.showError = true
-                }
-            }
-
-            await MainActor.run {
-                self.isBlockingOperation = false
-                self.copySourceURL = nil
-                self.copyDestinationURL = nil
-                self.showCopyConfirmation = false
-                self.fileSystemRefreshID = UUID()  // Force refresh
-                NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
-            }
+            let error = await performCopyFile(
+                item, to: dest, progressHandler: blockingProgressHandler(index: 0, total: 1))
+            self.isBlockingOperation = false
+            self.fileSystemRefreshID = UUID()
+            NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
+            if let error { reportFileOperationFailures([error], action: "コピー", total: 1) }
         }
     }
 
@@ -2412,105 +2422,38 @@ public class MainViewModel: ObservableObject {
     func confirmCopyFiles() {
         guard let dest = fileOpDestination, !filesToCopy.isEmpty else { return }
         let items = filesToCopy
+        filesToCopy = []
+        fileOpDestination = nil
+        showCopyFilesConfirmation = false
 
         isBlockingOperation = true
         blockingOperationMessage = "Copying \(items.count) items..."
         blockingOperationProgress = 0
 
         Task { @MainActor in
-            var count = 0
-            let total = Double(items.count)
-
+            var failures: [Error] = []
             for (index, item) in items.enumerated() {
                 self.blockingOperationMessage = "Copying \(item.name)..."
-
-                await performCopyFile(item, to: dest) { fileProgress in
-                    let totalProgress = (Double(index) + fileProgress) / total
-                    Task { @MainActor in
-                        self.blockingOperationProgress = totalProgress
-                    }
+                if let error = await performCopyFile(
+                    item, to: dest,
+                    progressHandler: blockingProgressHandler(index: index, total: items.count))
+                {
+                    failures.append(error)
                 }
-
-                count += 1
-                self.blockingOperationProgress = Double(count) / total
+                self.blockingOperationProgress = Double(index + 1) / Double(items.count)
             }
 
             self.isBlockingOperation = false
-            self.filesToCopy = []
-            self.fileOpDestination = nil
-            self.showCopyFilesConfirmation = false
             NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
-        }
-    }
-
-    // Async helper for Move
-    private func performMoveFile(
-        _ item: FileItem, to folderURL: URL, progressHandler: ((Double) -> Void)? = nil
-    ) async {
-        let srcPath = item.url.standardizedFileURL.path
-        let destPath = folderURL.standardizedFileURL.path
-        if destPath.hasPrefix(srcPath) {
-            Logger.shared.log("Error: Cannot move folder into itself")
-            return
-        }
-
-        let destURL = folderURL.appendingPathComponent(item.url.lastPathComponent)
-
-        // 1. Update Catalog paths BEFORE move
-        await updateCatalogPaths(from: item.url, to: destURL)
-
-        do {
-            // Check volumes
-            let srcValues = try? item.url.resourceValues(forKeys: [.volumeIdentifierKey])
-            let destValues = try? folderURL.resourceValues(forKeys: [.volumeIdentifierKey])
-
-            let sameVolume =
-                (srcValues?.volumeIdentifier as? NSObject) != nil
-                && (destValues?.volumeIdentifier as? NSObject) != nil
-                && (srcValues?.volumeIdentifier as? NSObject)
-                    == (destValues?.volumeIdentifier as? NSObject)
-
-            if sameVolume {
-                // Fast Move (Rename)
-                try await Task.detached(priority: .userInitiated) {
-                    try FileManager.default.moveItem(at: item.url, to: destURL)
-                }.value
-                progressHandler?(1.0)
-            } else {
-                // Cross-Volume Move (Copy + Delete) with Progress
-                // Cross-Volume Move (Copy + Delete) with Progress
-                try await Task.detached(priority: .userInitiated) {
-                    if item.isDirectory {
-                        var currentCount = 0
-                        let totalFiles = self.countFiles(at: item.url)
-                        try await self.copyWithProgress(
-                            from: item.url, to: destURL, totalItems: totalFiles,
-                            currentCount: &currentCount)
-                    } else {
-                        try await self.copyFileWithProgress(
-                            from: item.url, to: destURL, fileSize: item.fileSize ?? 0,
-                            progressHandler: progressHandler)
-                    }
-                    try FileManager.default.removeItem(at: item.url)
-                }.value
-            }
-
-            Logger.shared.log("Moved \(item.name) to \(destURL.path)")
-
-            // 3. Refresh list if we moved out of current folder
-            if let current = self.currentFolder,
-                current.url == item.url.deletingLastPathComponent()
-            {
-                self.loadFiles(in: current)
-            }
-        } catch {
-            Logger.shared.log("Failed to move file: \(error)")
+            reportFileOperationFailures(failures, action: "コピー", total: items.count)
         }
     }
 
     func moveFile(_ item: FileItem, to folderURL: URL) {
         Task {
-            await performMoveFile(item, to: folderURL)
+            if let error = await performMoveFile(item, to: folderURL) {
+                reportFileOperationFailures([error], action: "移動", total: 1)
+            }
         }
     }
 
@@ -2525,35 +2468,31 @@ public class MainViewModel: ObservableObject {
     func confirmMoveFiles() {
         guard let dest = fileOpDestination, !filesToMove.isEmpty else { return }
         let items = filesToMove
+        filesToMove = []
+        fileOpDestination = nil
+        showMoveFilesConfirmation = false
 
         isBlockingOperation = true
         blockingOperationMessage = "Moving \(items.count) items..."
         blockingOperationProgress = 0
 
         Task { @MainActor in
-            var count = 0
-            let total = Double(items.count)
-
+            var failures: [Error] = []
             for (index, item) in items.enumerated() {
                 self.blockingOperationMessage = "Moving \(item.name)..."
-
-                await performMoveFile(item, to: dest) { fileProgress in
-                    let totalProgress = (Double(index) + fileProgress) / total
-                    Task { @MainActor in
-                        self.blockingOperationProgress = totalProgress
-                    }
+                if let error = await performMoveFile(
+                    item, to: dest,
+                    progressHandler: blockingProgressHandler(index: index, total: items.count))
+                {
+                    failures.append(error)
                 }
-
-                count += 1
-                self.blockingOperationProgress = Double(count) / total
+                self.blockingOperationProgress = Double(index + 1) / Double(items.count)
             }
 
             self.isBlockingOperation = false
-            self.filesToMove = []
-            self.fileOpDestination = nil
-            self.showMoveFilesConfirmation = false
-            self.fileSystemRefreshID = UUID()  // Force refresh
+            self.fileSystemRefreshID = UUID()
             NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
+            reportFileOperationFailures(failures, action: "移動", total: items.count)
         }
     }
 
@@ -2566,77 +2505,21 @@ public class MainViewModel: ObservableObject {
     func confirmMoveFolder() {
         guard let source = moveSourceURL, let dest = moveDestinationURL else { return }
         let item = FileItem(url: source, isDirectory: true)
+        moveSourceURL = nil
+        moveDestinationURL = nil
+        showMoveConfirmation = false
 
         isBlockingOperation = true
-        blockingOperationMessage = "Preparing to move \(item.name)..."
-        blockingOperationProgress = -1
+        blockingOperationMessage = "Moving \(item.name)..."
+        blockingOperationProgress = 0
 
         Task {
-            // Check volumes
-            let srcValues = try? source.resourceValues(forKeys: [.volumeIdentifierKey])
-            let destValues = try? dest.resourceValues(forKeys: [.volumeIdentifierKey])
-
-            let sameVolume =
-                (srcValues?.volumeIdentifier as? NSObject) != nil
-                && (destValues?.volumeIdentifier as? NSObject) != nil
-                && (srcValues?.volumeIdentifier as? NSObject)
-                    == (destValues?.volumeIdentifier as? NSObject)
-
-            if sameVolume {
-                // Fast Move (Rename)
-                blockingOperationMessage = "Moving \(item.name)..."
-                await performMoveFile(item, to: dest)
-            } else {
-                // Cross-Volume Move (Copy + Delete) with Progress
-                let totalFiles = await Task.detached { self.countFiles(at: source) }.value
-                blockingOperationMessage = "Moving \(item.name) (\(totalFiles) items)..."
-                blockingOperationProgress = 0
-
-                let destURL = dest.appendingPathComponent(source.lastPathComponent)
-
-                do {
-                    var currentCount = 0
-                    try await Task.detached(priority: .userInitiated) {
-                        try await self.copyWithProgress(
-                            from: source, to: destURL, totalItems: totalFiles,
-                            currentCount: &currentCount)
-                    }.value
-
-                    // Delete source after successful copy
-                    try FileManager.default.removeItem(at: source)
-
-                    Logger.shared.log("Moved (Copy+Delete) \(item.name) to \(destURL.path)")
-
-                    // Update Catalog if needed (performMoveFile logic handles this, but we did manual copy)
-                    // We should replicate the catalog update logic here or extract it.
-                    // For now, let's just call the catalog update part?
-                    // Or better, let's assume FileSystemMonitor handles the "Delete" and "Create".
-                    // But we want to preserve metadata/catalog links.
-                    // The `performMoveFile` logic for catalog update is complex.
-                    // We should probably extract it.
-                    // However, for now, let's just rely on the fact that cross-volume move is rare and maybe losing catalog link is acceptable?
-                    // NO, user complained about catalog data loss.
-                    // So we MUST update catalog.
-
-                    // Let's call the catalog update logic manually.
-                    await self.updateCatalogPaths(from: source, to: destURL)
-
-                } catch {
-                    await MainActor.run {
-                        self.errorMessage = "Failed to move folder: \(error.localizedDescription)"
-                        self.showError = true
-                    }
-                }
-            }
-
-            await MainActor.run {
-                self.isBlockingOperation = false
-                self.moveSourceURL = nil
-                self.moveDestinationURL = nil
-                self.showMoveConfirmation = false
-                self.fileSystemRefreshID = UUID()  // Force refresh
-                NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
-            }
+            let error = await performMoveFile(
+                item, to: dest, progressHandler: blockingProgressHandler(index: 0, total: 1))
+            self.isBlockingOperation = false
+            self.fileSystemRefreshID = UUID()
+            NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
+            if let error { reportFileOperationFailures([error], action: "移動", total: 1) }
         }
     }
 
@@ -4285,111 +4168,6 @@ public class MainViewModel: ObservableObject {
 
         } catch {
             Logger.shared.log("ExifTool Batch failed to run: \(error)")
-        }
-    }
-
-    // MARK: - File Operations Helpers
-
-    nonisolated private func countFiles(at url: URL) -> Int {
-        var count = 0
-        // Count both files and directories to ensure progress bar moves for folder structures
-        if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil)
-        {
-            for _ in enumerator {
-                count += 1
-            }
-        }
-        return count
-    }
-
-    nonisolated private func copyWithProgress(
-        from source: URL, to destination: URL, totalItems: Int, currentCount: inout Int
-    ) async throws {
-        let fileManager = FileManager.default
-        var isDir: ObjCBool = false
-        if fileManager.fileExists(atPath: source.path, isDirectory: &isDir), isDir.boolValue {
-            try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
-            currentCount += 1
-
-            let options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles]
-            let contents = try fileManager.contentsOfDirectory(
-                at: source, includingPropertiesForKeys: nil, options: options)
-
-            for item in contents {
-                let destItem = destination.appendingPathComponent(item.lastPathComponent)
-                try await copyWithProgress(
-                    from: item, to: destItem, totalItems: totalItems, currentCount: &currentCount)
-            }
-        } else {
-            // Use chunked copy
-            let count = currentCount  // Capture value to avoid inout capture in escaping closure
-            try await copyFileWithProgress(from: source, to: destination, fileSize: 0) {
-                fileProgress in
-                if totalItems > 0 {
-                    let globalProgress = (Double(count) + fileProgress) / Double(totalItems)
-                    Task { @MainActor in
-                        self.blockingOperationProgress = globalProgress
-                        self.blockingOperationMessage =
-                            "Processing \(count) of \(totalItems) items..."
-                    }
-                }
-            }
-            currentCount += 1
-        }
-    }
-
-    nonisolated private func copyFileWithProgress(
-        from source: URL, to destination: URL, fileSize: Int64,
-        progressHandler: ((Double) -> Void)? = nil
-    ) async throws {
-        let bufferSize = 1024 * 1024  // 1MB
-        let fileManager = FileManager.default
-
-        // Create destination directory if needed (shouldn't be needed for file copy, but safety)
-        let destDir = destination.deletingLastPathComponent()
-        if !fileManager.fileExists(atPath: destDir.path) {
-            try fileManager.createDirectory(at: destDir, withIntermediateDirectories: true)
-        }
-
-        // Use FileHandle for reading and writing
-        let readHandle = try FileHandle(forReadingFrom: source)
-        defer { try? readHandle.close() }
-
-        // Create empty file
-        fileManager.createFile(atPath: destination.path, contents: nil)
-        let writeHandle = try FileHandle(forWritingTo: destination)
-        defer { try? writeHandle.close() }
-
-        var bytesWritten: Int64 = 0
-        let totalBytes =
-            fileSize > 0
-            ? fileSize
-            : (try? fileManager.attributesOfItem(atPath: source.path)[.size] as? Int64) ?? 0
-
-        // Loop
-        while true {
-            if Task.isCancelled { throw CancellationError() }
-
-            let data = try readHandle.read(upToCount: bufferSize)
-            guard let data = data, !data.isEmpty else { break }
-
-            try writeHandle.write(contentsOf: data)
-            bytesWritten += Int64(data.count)
-
-            // Update Progress
-            if totalBytes > 0 {
-                let progress = Double(bytesWritten) / Double(totalBytes)
-                progressHandler?(progress)
-            }
-        }
-
-        // Copy attributes (creation date, modification date, permissions)
-        do {
-            let attributes = try fileManager.attributesOfItem(atPath: source.path)
-            try fileManager.setAttributes(attributes, ofItemAtPath: destination.path)
-        } catch {
-            Logger.shared.log(
-                "Warning: Failed to copy attributes for \(source.lastPathComponent): \(error)")
         }
     }
 
