@@ -162,6 +162,8 @@ struct ZoomableImageView: View {
     var isSecondary = false
 
     @State private var image: ThumbnailGenerator.DetailImage?
+    /// 表示中の画像がどの要求のものか（縮小版から全画素版への差し替えを見分ける）。
+    @State private var shownRequest: ImageRequest?
     @StateObject private var zoom = PreviewZoomInteraction()
     @GestureState private var isDragging = false
     @State private var viewport: CGSize = .zero
@@ -300,21 +302,40 @@ struct ZoomableImageView: View {
         }
         if !isSecondary { viewModel.previewCursor.update(nil) }
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080)
-        let result = await ThumbnailGenerator.shared.resolveDetailImage(
+        let backingScale = NSScreen.main?.backingScaleFactor ?? 2
+        let generator = ThumbnailGenerator.shared
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+
+        // 全画素の展開を待たずに、画面の大きさの縮小版を先に出す。
+        if let quick = await generator.loadQuickDetailImage(
+            for: item, maxPixelEdge: Int(max(screen.width, screen.height) * backingScale)) {
+            guard !Task.isCancelled else { return }
+            withTransaction(transaction) {
+                offline = false
+                finishedLoading = true
+                isLoading = false
+                show(quick)
+                updateZoomReadout()
+            }
+        }
+
+        let result = await generator.resolveDetailImage(
             for: item, previewSide: max(screen.width, screen.height))
         guard !Task.isCancelled else { return }
 
         // 選択が変わっても、次の画像が用意できるまで現在の描画を保持する。
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
         withTransaction(transaction) {
             offline = result.offline
             finishedLoading = true
             isLoading = false
             if let resolved = result.image {
                 show(resolved)
+            } else if image?.isComplete == false {
+                // 全画素を読めなかったときは、先に出した縮小版を残す。
             } else {
                 image = nil
+                shownRequest = nil
                 pointer.bitmap = nil
             }
             updateZoomReadout()
@@ -322,8 +343,13 @@ struct ZoomableImageView: View {
     }
 
     private func show(_ image: ThumbnailGenerator.DetailImage) {
+        let replacesPreview = self.image?.isComplete == false && self.image?.size == image.size
+            && shownRequest == request
         self.image = image
+        shownRequest = request
         pointer.bitmap = nil
+        // 先に出した縮小版を同じ画像の全画素版に差し替えるときは、倍率・位置をそのまま保つ。
+        guard !replacesPreview else { return }
         if let scale = viewModel.persistedZoomScale {
             let center = viewModel.persistedZoomCenterNormalized ?? CGPoint(x: 0.5, y: 0.5)
             let offset = CGSize(width: (0.5 - center.x) * image.size.width * scale,
@@ -378,7 +404,8 @@ struct ZoomableImageView: View {
         let top = (viewport.height - image.size.height * scale) / 2 + transform.offset.height
         let x = Int(floor((location.x - left) / scale))
         let y = Int(floor((location.y - top) / scale))
-        guard (0..<image.pixels.width).contains(x), (0..<image.pixels.height).contains(y) else {
+        // 色の値は全画素版で読む（縮小版の画素は元画像の座標と一致しない）。
+        guard image.isComplete, (0..<image.pixels.width).contains(x), (0..<image.pixels.height).contains(y) else {
             viewModel.previewCursor.update(nil)
             return
         }

@@ -68,8 +68,43 @@ final class CachingStrategyTests: XCTestCase {
         XCTAssertEqual(fallback.image?.size, CGSize(width: 80, height: 120))
     }
 
+    /// 全画素の前に出す縮小版は、画面の大きさで展開しつつ元画像（向き適用後）の大きさを持つ。
+    /// 十分小さい画像・RAW・展開済みの画像では作らない。
+    func testQuickDetailPreviewKeepsOriginalGeometry() async throws {
+        let directory = try XCTUnwrap(temporaryCache)
+        let url = directory.appendingPathComponent("large.jpg")
+        let pixels = try XCTUnwrap(try bitmap(width: 3000, height: 2000)
+            .cgImage(forProposedRect: nil, context: nil, hints: nil))
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, pixels, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+        let item = FileItem(url: url, isDirectory: false, modificationDate: Date())
+        let generator = ThumbnailGenerator.shared
+
+        let quickImage = await generator.loadQuickDetailImage(for: item, maxPixelEdge: 1000)
+        let quick = try XCTUnwrap(quickImage)
+        XCTAssertFalse(quick.isComplete)
+        XCTAssertEqual(quick.size, CGSize(width: 2000, height: 3000))
+        XCTAssertEqual(max(quick.pixels.width, quick.pixels.height), 1000)
+        XCTAssertGreaterThan(quick.pixels.height, quick.pixels.width, "向きを適用した縦長で展開する")
+
+        let small = await generator.loadQuickDetailImage(for: item, maxPixelEdge: 2400)
+        XCTAssertNil(small, "縮小しても大差ないなら全画素を待つ")
+
+        let full = await generator.resolveDetailImage(for: item, previewSide: 1000)
+        XCTAssertEqual(full.image?.isComplete, true)
+        XCTAssertEqual(full.image?.size, quick.size, "差し替えても表示上の大きさが変わらない")
+        let cached = await generator.loadQuickDetailImage(for: item, maxPixelEdge: 1000)
+        XCTAssertNil(cached, "展開済みなら縮小版は作らない")
+
+        let raw = FileItem(url: directory.appendingPathComponent("photo.raf"), isDirectory: false)
+        let rawQuick = await generator.loadQuickDetailImage(for: raw, maxPixelEdge: 1000)
+        XCTAssertNil(rawQuick)
+    }
+
     // MARK: - メモリキャッシュ（ImageCacheService）
-    
+
     func testMemoryCache_SaveAndRetrieve() {
         let key = "test_image_key"
         let testImage = NSImage(size: NSSize(width: 100, height: 100))

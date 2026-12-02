@@ -17,10 +17,17 @@ class ThumbnailGenerator {
 
     final class DetailImage: Sendable {
         let pixels: CGImage
+        /// 表示上の大きさ（元画像の画素数）。先に出す縮小版でも元の大きさを持ち、
+        /// 全画素版に差し替えても倍率や表示位置が変わらないようにする。
+        let size: CGSize
+        /// 元画像の全画素か（false なら先に出す縮小版）。
+        let isComplete: Bool
 
-        init(pixels: CGImage) { self.pixels = pixels }
-
-        var size: CGSize { CGSize(width: pixels.width, height: pixels.height) }
+        init(pixels: CGImage, size: CGSize? = nil, isComplete: Bool = true) {
+            self.pixels = pixels
+            self.size = size ?? CGSize(width: pixels.width, height: pixels.height)
+            self.isComplete = isComplete
+        }
     }
 
     struct SendableImage: @unchecked Sendable {
@@ -59,6 +66,37 @@ class ThumbnailGenerator {
         return (prepare(ThumbnailCacheService.shared.offlinePreviews()?.image(for: id)), offline)
     }
 
+    /// 全画素の展開には時間がかかる（4,000 万画素の JPEG で 0.3〜0.5 秒）ため、先に画面の大きさで
+    /// 展開した縮小版を返す。RAW（埋め込みプレビューで十分速い）、展開済み、元画像が十分小さい場合は nil。
+    func loadQuickDetailImage(for item: FileItem, maxPixelEdge: Int) async -> DetailImage? {
+        guard !Task.isCancelled, maxPixelEdge > 0,
+              !FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased()),
+              detailCache.object(forKey: detailKey(for: item)) == nil,
+              let source = CGImageSourceCreateWithURL(
+                item.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              // 縮小しても大差ない大きさなら、最初から全画素を読む。
+              Double(max(width, height)) > Double(maxPixelEdge) * 1.5 else { return nil }
+        guard await concurrencyManager.acquire(.selected) else { return nil }
+        defer { Task { await concurrencyManager.release(.selected) } }
+        guard !Task.isCancelled else { return nil }
+        let pixels = autoreleasepool {
+            Self.imageThumbnail(from: source, maxEdge: maxPixelEdge, useEmbedded: false, hdr: true)
+        }
+        guard let pixels, !Task.isCancelled else { return nil }
+        // 全画素版と同じく向きを適用した後の大きさ（5〜8 は縦横が入れ替わる）。
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let size = (5...8).contains(orientation)
+            ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+        return DetailImage(pixels: pixels, size: size, isComplete: false)
+    }
+
+    private func detailKey(for item: FileItem) -> NSString {
+        "\(item.url.path)_\(item.modificationDate?.timeIntervalSinceReferenceDate ?? 0)" as NSString
+    }
+
     private func loadDetailImage(for item: FileItem, previewSide: CGFloat) async -> DetailImage? {
         guard !Task.isCancelled else { return nil }
         let isRaw = FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
@@ -77,7 +115,7 @@ class ThumbnailGenerator {
     }
 
     private func loadDetailOriginal(for item: FileItem, isRaw: Bool) async -> DetailImage? {
-        let key = "\(item.url.path)_\(item.modificationDate?.timeIntervalSinceReferenceDate ?? 0)" as NSString
+        let key = detailKey(for: item)
         if let image = detailCache.object(forKey: key) { return image }
         guard await concurrencyManager.acquire(.selected) else { return nil }
         defer { Task { await concurrencyManager.release(.selected) } }
