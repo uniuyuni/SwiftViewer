@@ -292,10 +292,12 @@ public class MediaRepository: MediaRepositoryProtocol {
     }
 
     static func applyExifMetadata(_ metadata: ExifMetadata, to item: MediaItem, in context: NSManagedObjectContext) {
-        item.rating = Int16(min(max(metadata.rating ?? 0, 0), 5))
+        // ファイルに値が書かれているものだけを反映する。書かれていない項目（RAW や、Lightroom から
+        // 移行した評価・フラグなどカタログにしかない値）は、カタログの値を残す。
+        if let rating = metadata.rating { item.rating = Int16(min(max(rating, 0), 5)) }
         item.colorLabel = metadata.colorLabel ?? item.colorLabel
-        item.isFavorite = metadata.isFavorite ?? false
-        item.flagStatus = Int16(metadata.flagStatus ?? 0)
+        if let favorite = metadata.isFavorite { item.isFavorite = favorite }
+        if let flag = metadata.flagStatus { item.flagStatus = Int16(min(max(flag, -1), 1)) }
 
         let exif = item.exifData ?? ExifData(context: context)
         if exif.id == nil { exif.id = UUID() }

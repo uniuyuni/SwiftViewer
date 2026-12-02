@@ -6,6 +6,8 @@ public class CatalogService {
     
     private let lastOpenedCatalogKey = "LastOpenedCatalogPath"
     public private(set) var currentPackage: CatalogPackage?
+    /// 最後にカタログを開けなかったときの説明（画面ができる前の起動時の失敗も後から表示できるように残す）。
+    public private(set) var lastOpenFailureMessage: String?
     
     private init() {}
     
@@ -55,26 +57,43 @@ public class CatalogService {
             try package.ensureDirectoryStructure()
             openCatalog(at: url)
         } catch {
-            print("Failed to create catalog at \(url): \(error)")
+            Logger.shared.log("Failed to create catalog at \(url.path): \(error)")
+            Self.reportOpenFailure(url: url, error: error)
         }
     }
-    
+
+    /// カタログを開く（新規作成直後を含む）。ストアを読み込めたときだけ、現在のカタログ・
+    /// サムネイルの保存先・次回起動時のカタログを切り替える。失敗したら `.catalogOpenFailed` で知らせ、
+    /// 前のカタログ（起動時ならメモリ上の仮のストア）のまま変えない。
     public func openCatalog(at url: URL) {
         let package = CatalogPackage(url: url)
-        currentPackage = package
-        
-        // Update Persistence
-        PersistenceController.shared.switchToCatalog(at: package.databaseURL)
-        
-        // Update Cache
-        ThumbnailCacheService.shared.updateCacheDirectory(to: package.thumbnailsURL)
-        
-        // Save preference
-        UserDefaults.standard.set(url.absoluteString, forKey: lastOpenedCatalogKey)
-        
-        print("Opened catalog at: \(url.path)")
+        Task { @MainActor in
+            do {
+                try await PersistenceController.shared.switchToCatalogAsync(at: package.databaseURL)
+                self.activate(package)
+            } catch {
+                Logger.shared.log("Failed to open catalog at \(url.path): \(error)")
+                Self.reportOpenFailure(url: url, error: error)
+            }
+        }
     }
-    
+
+    private func activate(_ package: CatalogPackage) {
+        lastOpenFailureMessage = nil
+        currentPackage = package
+        ThumbnailCacheService.shared.updateCacheDirectory(to: package.thumbnailsURL)
+        UserDefaults.standard.set(package.url.absoluteString, forKey: lastOpenedCatalogKey)
+        Logger.shared.log("Opened catalog at: \(package.url.path)")
+    }
+
+    private static func reportOpenFailure(url: URL, error: Error) {
+        let message = "カタログ「\(url.lastPathComponent)」を開けませんでした。変更は保存されません。\n\(error.localizedDescription)"
+        DispatchQueue.main.async {
+            CatalogService.shared.lastOpenFailureMessage = message
+            NotificationCenter.default.post(name: .catalogOpenFailed, object: nil, userInfo: ["message": message])
+        }
+    }
+
     /// カタログを安全に開く。DBが壊れている/互換性が無い等でCoreDataストアが読み込めない場合はthrowし、
     /// currentPackage や lastOpenedCatalogKey などの状態を更新しない。
     @MainActor
@@ -88,10 +107,11 @@ public class CatalogService {
         // 先にストアが読めるかを確認（成功した場合のみ状態を更新）
         try await PersistenceController.shared.switchToCatalogAsync(at: package.databaseURL)
         
-        currentPackage = package
-        ThumbnailCacheService.shared.updateCacheDirectory(to: package.thumbnailsURL)
-        UserDefaults.standard.set(url.absoluteString, forKey: lastOpenedCatalogKey)
-        
-        print("Opened catalog at: \(url.path)")
+        activate(package)
     }
+}
+
+public extension Notification.Name {
+    /// カタログを開けなかった（userInfo["message"] に利用者向けの説明）。
+    static let catalogOpenFailed = Notification.Name("catalogOpenFailed")
 }

@@ -124,17 +124,18 @@ public class PersistenceController {
             do {
                 try await self.switchToCatalogAsync(at: url)
             } catch {
-                // 失敗時は現状維持（呼び出し元でのユーザー通知が望ましい）
-                print("Failed to switch catalog (async) at \(url): \(error)")
+                // 失敗時は現状維持。
+                Logger.shared.log("Failed to switch catalog at \(url.path): \(error)")
             }
         }
     }
     
     /// カタログDBへ切り替え（失敗時はthrow。成功時のみ container を差し替え、通知を発火する）
     public func switchToCatalogAsync(at url: URL) async throws {
-        // Save current context if needed
-        if container.viewContext.hasChanges {
-            try? container.viewContext.save()
+        // 切り替える前に今のカタログの変更を保存する。保存できなければ切り替えない（変更を捨てない）。
+        let current = container
+        try await MainActor.run {
+            if current.viewContext.hasChanges { try current.viewContext.save() }
         }
         
         // Create new container with same model

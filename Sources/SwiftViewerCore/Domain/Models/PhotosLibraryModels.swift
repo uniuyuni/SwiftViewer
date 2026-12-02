@@ -48,6 +48,7 @@ public struct PhotosDateGroup: Identifiable, Hashable {
     
     public init(date: Date, assets: [PhotosAsset]) {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
         self.id = formatter.string(from: date)
         self.date = date

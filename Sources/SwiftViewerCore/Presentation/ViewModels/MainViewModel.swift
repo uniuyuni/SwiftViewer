@@ -354,6 +354,19 @@ public class MainViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        NotificationCenter.default.publisher(for: .catalogOpenFailed)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] note in
+                self?.errorMessage = note.userInfo?["message"] as? String ?? "カタログを開けませんでした。"
+                self?.showError = true
+            }
+            .store(in: &cancellables)
+
+        if let message = CatalogService.shared.lastOpenFailureMessage {
+            errorMessage = message
+            showError = true
+        }
+
         NotificationCenter.default.publisher(for: .requestNewCatalog)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.createNewCatalog() }
@@ -843,7 +856,7 @@ public class MainViewModel: ObservableObject {
         guard let context = catalog.managedObjectContext else { return }
         context.perform {
             catalog.name = newName
-            try? context.save()
+            self.saveCatalogChanges(context)
             Task { @MainActor in
                 self.objectWillChange.send()
             }
@@ -941,7 +954,12 @@ public class MainViewModel: ObservableObject {
         }
         let paths = items.map { $0.url.path }
         let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-        request.predicate = NSPredicate(format: "originalPath IN %@", paths)
+        // コレクションと同じカタログの記録だけを対象にする（別カタログの記録を混ぜない）。
+        if let catalog = collection.catalog {
+            request.predicate = NSPredicate(format: "catalog == %@ AND originalPath IN %@", catalog, paths)
+        } else {
+            request.predicate = NSPredicate(format: "originalPath IN %@", paths)
+        }
 
         do {
             let mediaItems = try persistenceController.container.viewContext.fetch(request)
@@ -968,7 +986,12 @@ public class MainViewModel: ObservableObject {
     func removeFromCollection(_ items: [FileItem], collection: Collection) {
         let paths = items.map { $0.url.path }
         let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-        request.predicate = NSPredicate(format: "originalPath IN %@", paths)
+        // コレクションと同じカタログの記録だけを対象にする（別カタログの記録を混ぜない）。
+        if let catalog = collection.catalog {
+            request.predicate = NSPredicate(format: "catalog == %@ AND originalPath IN %@", catalog, paths)
+        } else {
+            request.predicate = NSPredicate(format: "originalPath IN %@", paths)
+        }
 
         do {
             let mediaItems = try persistenceController.container.viewContext.fetch(request)
@@ -1036,16 +1059,8 @@ public class MainViewModel: ObservableObject {
                 if let index = fileItems.firstIndex(where: { $0.id == item.id }) {
                     fileItems.remove(at: index)
                 }
-
-                // Also remove from Core Data if it's a MediaItem (optional, but good for consistency)
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                if let mediaItem = try? persistenceController.container.viewContext.fetch(request)
-                    .first
-                {
-                    persistenceController.container.viewContext.delete(mediaItem)
-                }
-                try? persistenceController.container.viewContext.save()
+                // カタログの記録はここでは消さない。ゴミ箱から戻せば評価などもそのまま使え、
+                // 戻さなければ次のカタログ同期で（確認のうえ）削除される。
             }
 
         } catch {
@@ -2740,7 +2755,7 @@ public class MainViewModel: ObservableObject {
                     for mediaItem in mediaItems {
                         mediaItem.rating = Int16(rating)
                     }
-                    try? context.save()
+                    self.saveCatalogChanges(context)
                     Logger.shared.log(
                         "MainViewModel: Saved rating \(rating) for item \(item.url.lastPathComponent)"
                     )
@@ -2809,13 +2824,12 @@ public class MainViewModel: ObservableObject {
                         request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
                     }
 
-                    if let mediaItems = try? context.fetch(request),
-                        let mediaItem = mediaItems.first
-                    {
+                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
+                    for mediaItem in (try? context.fetch(request)) ?? [] {
                         mediaItem.rating = Int16(rating)
                     }
                 }
-                try? context.save()
+                self.saveCatalogChanges(context)
             }
 
             // Write to File (Batch) - Filter RAW files in Folders mode
@@ -2941,13 +2955,12 @@ public class MainViewModel: ObservableObject {
                         request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
                     }
 
-                    if let mediaItems = try? context.fetch(request),
-                        let mediaItem = mediaItems.first
-                    {
+                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
+                    for mediaItem in (try? context.fetch(request)) ?? [] {
                         mediaItem.colorLabel = label
                     }
                 }
-                try? context.save()
+                self.saveCatalogChanges(context)
             }
 
             // Write to File (Batch)
@@ -3046,7 +3059,7 @@ public class MainViewModel: ObservableObject {
                         exif.lensModel = v.isEmpty ? nil : v
                     }
                 }
-                try? context.save()
+                self.saveCatalogChanges(context)
             }
 
             let urlsForExif = items.compactMap { item -> URL? in
@@ -3236,9 +3249,8 @@ public class MainViewModel: ObservableObject {
                         request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
                     }
 
-                    if let mediaItems = try? context.fetch(request),
-                        let mediaItem = mediaItems.first
-                    {
+                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
+                    for mediaItem in (try? context.fetch(request)) ?? [] {
                         // Toggle logic inside loop to match memory update
                         // But we need to know the NEW status.
                         // Since we iterate, we can't easily batch this if status differs per item.
@@ -3253,7 +3265,7 @@ public class MainViewModel: ObservableObject {
                         mediaItem.isFavorite = newStatus
                     }
                 }
-                try? context.save()
+                self.saveCatalogChanges(context)
             }
 
             await MainActor.run {
@@ -3347,14 +3359,13 @@ public class MainViewModel: ObservableObject {
                         request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
                     }
 
-                    if let mediaItems = try? context.fetch(request),
-                        let mediaItem = mediaItems.first
-                    {
+                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
+                    for mediaItem in (try? context.fetch(request)) ?? [] {
                         mediaItem.flagStatus = status
                         mediaItem.isFlagged = (status != 0)  // Update legacy field
                     }
                 }
-                try? context.save()
+                self.saveCatalogChanges(context)
             }
 
             await MainActor.run {
@@ -3503,7 +3514,7 @@ public class MainViewModel: ObservableObject {
                         ExifReader.shared.invalidateCache(for: url)
                     }
                     if isImage && !FileConstants.rawExtensions.contains(ext) { comparable.append(url) }
-                } else if self.isVolumeMounted(for: url) {
+                } else if self.isFileGone(url) {
                     stats.removed.append(url)
                 }
             }
@@ -3633,7 +3644,7 @@ public class MainViewModel: ObservableObject {
                             // mediaItem.creationDate = update.2 // If we want to sync date
                         }
                     }
-                    try? context.save()
+                    self.saveCatalogChanges(context)
                 }
             }
         }
@@ -3792,7 +3803,7 @@ public class MainViewModel: ObservableObject {
                 metadataURLs.forEach { ExifReader.shared.invalidateCache(for: $0) }
                 let metadata = await ExifReader.shared.readExifBatch(from: Array(metadataURLs))
                 let deleted = try await context.perform {
-                    let removed = Set(stats.removed.filter { self.isVolumeMounted(for: $0) }.map(\.path))
+                    let removed = Set(stats.removed.filter { self.isFileGone($0) }.map(\.path))
                     let updated = Set(stats.updated.map(\.path))
                     let mismatches = Set(stats.metadataMismatches.map(\.path))
                     let paths = Array(removed.union(updated).union(mismatches))
@@ -3850,6 +3861,36 @@ public class MainViewModel: ObservableObject {
                 showError = true
             }
         }
+    }
+
+    /// カタログの変更を保存する。失敗したら変更を取り消し、利用者に知らせる（以前は黙って捨てていたため、
+    /// 画面上は評価などが変わったように見えて、再起動すると戻っていた）。
+    nonisolated func saveCatalogChanges(_ context: NSManagedObjectContext) {
+        guard context.hasChanges else { return }
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            Logger.shared.log("Catalog save failed: \(error)")
+            let message = "変更をカタログに保存できませんでした。表示を更新してください。\n\(error.localizedDescription)"
+            Task { @MainActor [weak self] in
+                self?.errorMessage = message
+                self?.showError = true
+            }
+        }
+    }
+
+    /// 同期で「削除された」とみなしてよいか。入っていたフォルダが読める状態で、ファイルだけが無いときに限る。
+    /// フォルダごと見つからない（外付け・NAS が外れている、別のマシンのパスから移行した）場合や、
+    /// 権限などで確かめられない場合は、オフラインとして残す（評価やオフライン画像を消さない）。
+    nonisolated func isFileGone(_ url: URL) -> Bool {
+        guard isVolumeMounted(for: url) else { return false }
+        let parent = url.deletingLastPathComponent().path
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: parent, isDirectory: &isDirectory), isDirectory.boolValue,
+            access(parent, R_OK | X_OK) == 0
+        else { return false }
+        return !FileManager.default.fileExists(atPath: url.path)
     }
 
     nonisolated private func isVolumeMounted(for url: URL) -> Bool {
