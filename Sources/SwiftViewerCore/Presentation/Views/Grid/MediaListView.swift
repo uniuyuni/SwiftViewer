@@ -129,6 +129,11 @@ struct MediaListHeader: View {
     }
 }
 
+/// リストの1行の高さ（サムネイル 28pt と上下 3pt の余白）。
+enum MediaListMetrics {
+    static let rowHeight: CGFloat = 34
+}
+
 struct MediaListRow: View {
     let item: FileItem
     let metadata: ExifMetadata?
@@ -139,7 +144,7 @@ struct MediaListRow: View {
             case .thumbnail:
                 AsyncThumbnailView(url: item.url, size: CGSize(width: 28, height: 28),
                                    id: item.uuid, orientation: item.orientation,
-                                   revision: item.modificationDate, limitsToViewport: true)
+                                   revision: item.modificationDate)
                     .accessibilityHidden(true)
             case .name:
                 Text(item.name).truncationMode(.middle).help(item.name)

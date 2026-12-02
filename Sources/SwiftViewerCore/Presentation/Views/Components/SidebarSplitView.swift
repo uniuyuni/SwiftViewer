@@ -43,6 +43,8 @@ struct SidebarSplitView<Sidebar: View, Detail: View>: NSViewControllerRepresenta
 
 final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitViewController {
     static var sidebarMinimumWidth: CGFloat { 150 }
+    /// 開閉アニメーションの長さ。詳細ペインの表示切り替えも同じ長さで動かす。
+    static var toggleDuration: TimeInterval { PaneAnimation.duration }
     static var sidebarMaximumWidth: CGFloat { 400 }
 
     private let sidebarHost: NSHostingController<Sidebar>
@@ -97,9 +99,24 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
     func setSidebarVisible(_ visible: Bool, animated: Bool) {
         guard sidebarItem.isCollapsed == visible else { return }
         if animated {
-            sidebarItem.animator().isCollapsed = !visible
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Self.toggleDuration
+                context.allowsImplicitAnimation = true
+                sidebarItem.animator().isCollapsed = !visible
+            }
         } else {
             sidebarItem.isCollapsed = !visible
         }
     }
+
+    /// メニューの「サイドバーを切り替え」も同じ長さのアニメーションで開閉する。
+    override func toggleSidebar(_ sender: Any?) {
+        setSidebarVisible(sidebarItem.isCollapsed, animated: UserDefaults.standard.object(forKey: "animatesSidebarToggle")
+            .map { ($0 as? Bool) ?? true } ?? true)
+    }
+}
+
+/// サイドバーと詳細ペインの開閉アニメーションの共通設定。
+enum PaneAnimation {
+    static let duration: TimeInterval = 0.15
 }

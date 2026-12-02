@@ -4,9 +4,6 @@ public struct MainWindow: View {
     @StateObject private var viewModel = MainViewModel()
     @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
 
-    private var showsOnlyFiles: Bool {
-        filesOnlyWithSidebar && !viewModel.isFullScreen && viewModel.columnVisibility != .detailOnly
-    }
 
     
     public init() {}
@@ -130,7 +127,7 @@ public struct MainWindow: View {
                         Button(action: { viewModel.toggleInspector() }) {
                             ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
                         }
-                        .disabled(showsOnlyFiles)
+                        .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }
                 }
                 ToolbarItem(placement: .navigation) {
@@ -138,7 +135,7 @@ public struct MainWindow: View {
                         Button(action: { viewModel.isPreviewVisible.toggle() }) {
                             ToolbarActionLabel("Preview", systemImage: "eye", mode: mode)
                         }
-                        .disabled(showsOnlyFiles)
+                        .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }
                 }
             }
@@ -167,7 +164,7 @@ public struct MainWindow: View {
     
 
     private var splitView: some View {
-        MainSplitContent(viewModel: viewModel, showsOnlyFiles: showsOnlyFiles)
+        MainSplitContent(viewModel: viewModel, pane: viewModel.paneState)
     }
 
     @ViewBuilder
@@ -408,7 +405,17 @@ struct MainWindowAlerts: ViewModifier {
 /// サイドバーとファイル一覧・詳細・インスペクターの配置。
 struct MainSplitContent: View {
     @ObservedObject var viewModel: MainViewModel
-    let showsOnlyFiles: Bool
+    @ObservedObject var pane: PaneLayoutState
+    @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
+
+    private var showsOnlyFiles: Bool {
+        Self.showsOnlyFiles(filesOnlyWithSidebar: filesOnlyWithSidebar, viewModel: viewModel)
+    }
+
+    /// 「左ペイン表示中はファイル一覧のみ」で、詳細やインスペクターを隠すかどうか。
+    static func showsOnlyFiles(filesOnlyWithSidebar: Bool, viewModel: MainViewModel) -> Bool {
+        filesOnlyWithSidebar && !viewModel.isFullScreen && viewModel.columnVisibility != .detailOnly
+    }
     @AppStorage("animatesSidebarToggle") private var animatesSidebarToggle = true
 
     var body: some View {
@@ -468,4 +475,16 @@ struct MainSplitContent: View {
         }
     }
     
+}
+
+/// 「ファイル一覧のみ」の間は無効にするツールバー項目用。分割の表示状態の変化だけを観測する。
+struct DisabledWhileFilesOnly: ViewModifier {
+    @ObservedObject var viewModel: MainViewModel
+    @ObservedObject var pane: PaneLayoutState
+    @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
+
+    func body(content: Content) -> some View {
+        content.disabled(MainSplitContent.showsOnlyFiles(filesOnlyWithSidebar: filesOnlyWithSidebar,
+                                                         viewModel: viewModel))
+    }
 }

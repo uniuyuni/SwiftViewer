@@ -22,9 +22,11 @@ final class SidebarToggleAppBenchmarkTests: XCTestCase {
 
     private func measure(folder: URL, filesOnly: Bool) async throws {
         let defaults = UserDefaults.standard
-        let keys = ["showMediaAsList", "MainSplitView", "lastOpenedFolder", "lastSelectedFile", "filterCriteria"]
+        let keys = ["showMediaAsList", "MainSplitView", "lastOpenedFolder", "lastSelectedFile", "filterCriteria",
+                    "filesOnlyWithSidebar"]
         let original = keys.compactMap { key in defaults.object(forKey: key).map { (key, $0) } }
         defaults.set(false, forKey: "showMediaAsList")
+        defaults.set(filesOnly, forKey: "filesOnlyWithSidebar")
         defaults.set(437.0, forKey: "MainSplitView")
         defer {
             keys.forEach { defaults.removeObject(forKey: $0) }
@@ -90,9 +92,7 @@ final class SidebarToggleAppBenchmarkTests: XCTestCase {
         let filesOnlyWithSidebar: Bool
 
         var body: some View {
-            MainSplitContent(
-                viewModel: viewModel,
-                showsOnlyFiles: filesOnlyWithSidebar && viewModel.columnVisibility != .detailOnly)
+            MainSplitContent(viewModel: viewModel, pane: viewModel.paneState)
         }
     }
 

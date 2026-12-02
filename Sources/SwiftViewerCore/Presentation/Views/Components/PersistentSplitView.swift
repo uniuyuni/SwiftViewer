@@ -39,8 +39,11 @@ struct PersistentSplitView<Content1: View, Content2: View>: NSViewRepresentable 
         (splitView.arrangedSubviews[0] as? NSHostingView<Content1>)?.rootView = content1
         (splitView.arrangedSubviews[1] as? NSHostingView<Content2>)?.rootView = content2
         if context.coordinator.isPreviewHidden != hideSecondPane {
+            let from = context.coordinator.currentPreviewFraction
             context.coordinator.isPreviewHidden = hideSecondPane
-            context.coordinator.layout(splitView)
+            // 一括で切り替えず、サイドバーの開閉と同じ長さで詳細ペインの幅を連続的に変える。
+            let animated = !context.transaction.disablesAnimations && splitView.window != nil
+            context.coordinator.animatePreview(in: splitView, from: from, animated: animated)
         }
     }
 
@@ -52,12 +55,22 @@ struct PersistentSplitView<Content1: View, Content2: View>: NSViewRepresentable 
         private let autosaveName: String
         private let defaults: UserDefaults
         private var preferredWidth: CGFloat?
-        var isPreviewHidden: Bool
+        /// 直接変更したとき（アニメーションなし）は、見え具合もすぐに合わせる。
+        var isPreviewHidden: Bool {
+            didSet { if animation == nil { previewFraction = isPreviewHidden ? 0 : 1 } }
+        }
+        var currentPreviewFraction: CGFloat { previewFraction }
+        /// 詳細ペインの見え具合（0＝非表示、1＝表示）。アニメーション中は途中の値をとる。
+        private var previewFraction: CGFloat
+        private var animation: (from: CGFloat, to: CGFloat, start: CFTimeInterval)?
+        private var displayLink: CADisplayLink?
+        private weak var animatingSplitView: NSSplitView?
 
         init(autosaveName: String, isPreviewHidden: Bool, defaults: UserDefaults = .standard) {
             self.autosaveName = autosaveName
             self.defaults = defaults
             self.isPreviewHidden = isPreviewHidden
+            self.previewFraction = isPreviewHidden ? 0 : 1
             let savedWidth = defaults.double(forKey: autosaveName)
             preferredWidth = savedWidth.isFinite && savedWidth > 0 ? CGFloat(savedWidth) : nil
         }
@@ -67,19 +80,57 @@ struct PersistentSplitView<Content1: View, Content2: View>: NSViewRepresentable 
             return min(400, maximum)...maximum
         }
 
+        func animatePreview(in splitView: NSSplitView, from: CGFloat, animated: Bool) {
+            let target: CGFloat = isPreviewHidden ? 0 : 1
+            previewFraction = from
+            guard animated, PaneAnimation.duration > 0 else {
+                stopAnimation()
+                previewFraction = target
+                layout(splitView)
+                return
+            }
+            animation = (previewFraction, target, CACurrentMediaTime())
+            animatingSplitView = splitView
+            if displayLink == nil {
+                let link = splitView.displayLink(target: self, selector: #selector(step(_:)))
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+            }
+            layout(splitView)
+        }
+
+        @objc private func step(_ link: CADisplayLink) {
+            guard let animation, let splitView = animatingSplitView else { stopAnimation(); return }
+            let progress = min(1, (CACurrentMediaTime() - animation.start) / PaneAnimation.duration)
+            // ease-in-out
+            let eased = progress < 0.5 ? 2 * progress * progress : 1 - pow(-2 * progress + 2, 2) / 2
+            previewFraction = animation.from + (animation.to - animation.from) * CGFloat(eased)
+            layout(splitView)
+            if progress >= 1 { stopAnimation() }
+        }
+
+        private func stopAnimation() {
+            displayLink?.invalidate()
+            displayLink = nil
+            animation = nil
+            if let animatingSplitView { previewFraction = isPreviewHidden ? 0 : 1; layout(animatingSplitView) }
+            animatingSplitView = nil
+        }
+
         func layout(_ splitView: NSSplitView) {
             guard splitView.arrangedSubviews.count == 2 else { return }
             let bounds = splitView.bounds
-            let divider = isPreviewHidden ? 0 : min(splitView.dividerThickness, bounds.width)
+            let fraction = max(0, min(1, previewFraction))
+            let divider = fraction == 0 ? 0 : min(splitView.dividerThickness, bounds.width)
             let availableWidth = bounds.width - divider
-            let width: CGFloat
-            if isPreviewHidden {
-                width = availableWidth
-            } else if let preferredWidth {
-                width = clamped(preferredWidth, in: splitView)
+            let shownWidth: CGFloat
+            if let preferredWidth {
+                shownWidth = clamped(preferredWidth, in: splitView)
             } else {
-                width = availableWidth / 2
+                shownWidth = availableWidth / 2
             }
+            // 表示時の幅と全幅の間を、見え具合に応じて補間する。
+            let width = (shownWidth + (availableWidth - shownWidth) * (1 - fraction)).rounded()
 
             let first = NSRect(x: bounds.minX, y: bounds.minY, width: width, height: bounds.height)
             let second = NSRect(x: first.maxX + divider, y: bounds.minY,
@@ -94,7 +145,7 @@ struct PersistentSplitView<Content1: View, Content2: View>: NSViewRepresentable 
         }
 
         func splitView(_ splitView: NSSplitView, shouldHideDividerAt dividerIndex: Int) -> Bool {
-            isPreviewHidden
+            previewFraction == 0
         }
 
         func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposed: CGFloat,

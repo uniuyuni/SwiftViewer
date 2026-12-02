@@ -1,16 +1,11 @@
 import SwiftUI
 
 struct AsyncThumbnailView: View {
-    static let viewportName = "CatalogThumbnailViewport"
-
     let url: URL
     let size: CGSize
     var id: UUID? = nil
     var orientation: Int? = nil
     var revision: Date? = nil
-    /// true なら `viewportName` の座標空間（スクロール領域）に見えている間だけ読み込む。
-    /// 領域の大きさは各セルに渡さず、レイアウト時に求める（幅の変化でセルを再評価しないため）。
-    var limitsToViewport = false
 
     /// 描画のたびに NSImage から CGImage を取り出さないよう、読み込み時に一度だけ変換して持つ。
     @State private var image: CGImage?
@@ -34,11 +29,9 @@ struct AsyncThumbnailView: View {
             }
         }
         .frame(width: size.width, height: size.height)
-        .onAppear { if !limitsToViewport { isVisible = true } }
+        // 一覧は表示中のセルだけを作るので、現れている間を「見えている」とみなす。
+        .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
-        .modifier(ViewportVisibility(enabled: limitsToViewport) { visible in
-            isVisible = visible
-        })
         .task(id: request) {
             guard isVisible else { return }
             isLoading = true
@@ -70,22 +63,5 @@ struct AsyncThumbnailView: View {
         let revision: Date?
         let size: CGSize
         let isVisible: Bool
-    }
-}
-
-/// `AsyncThumbnailView.viewportName` の座標空間（スクロール領域）と重なっているかを通知する。
-/// 領域の大きさを引数で受け取らないので、一覧の幅が変わってもセルの body は再評価されない。
-struct ViewportVisibility: ViewModifier {
-    let enabled: Bool
-    let action: (Bool) -> Void
-
-    func body(content: Content) -> some View {
-        content.onGeometryChange(for: Bool.self) { proxy in
-            guard enabled,
-                  let viewport = proxy.bounds(of: .named(AsyncThumbnailView.viewportName)) else { return true }
-            return CGRect(origin: .zero, size: proxy.size).intersects(viewport)
-        } action: { visible in
-            action(visible)
-        }
     }
 }

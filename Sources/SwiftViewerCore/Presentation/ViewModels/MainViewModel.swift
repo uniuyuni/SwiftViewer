@@ -33,12 +33,12 @@ public class MainViewModel: ObservableObject {
         }
     }
     // thumbnailSize is declared later with default value logic
-    @Published var columnVisibility: NavigationSplitViewVisibility = .all {
-        didSet {
-            if let data = try? JSONEncoder().encode(columnVisibility) {
-                UserDefaults.standard.set(data, forKey: "columnVisibility")
-            }
-        }
+    /// サイドバーの表示状態。開閉のたびに ViewModel 全体の変更通知を出すと、サイドバーのツリーや
+    /// 一覧など ViewModel を観測する全ビューが再評価されるため、別の小さなオブジェクトで通知する。
+    let paneState = PaneLayoutState()
+    var columnVisibility: NavigationSplitViewVisibility {
+        get { paneState.columnVisibility }
+        set { paneState.columnVisibility = newValue }
     }
     private let fileSystemService = FileSystemService.shared
     private var cancellables = Set<AnyCancellable>()
@@ -4391,4 +4391,16 @@ public class MainViewModel: ObservableObject {
         }
     }
 
+}
+
+/// 分割の表示状態（サイドバーの開閉）。観測するのは分割の配置とツールバーだけ。
+@MainActor
+final class PaneLayoutState: ObservableObject {
+    @Published var columnVisibility: NavigationSplitViewVisibility = .all {
+        didSet {
+            if let data = try? JSONEncoder().encode(columnVisibility) {
+                UserDefaults.standard.set(data, forKey: "columnVisibility")
+            }
+        }
+    }
 }

@@ -9,12 +9,18 @@ final class SidebarSplitViewTests: XCTestCase {
     private struct Host: View {
         @ObservedObject var viewModel: MainViewModel
         var body: some View {
-            MainSplitContent(viewModel: viewModel,
-                             showsOnlyFiles: viewModel.columnVisibility != .detailOnly)
+            MainSplitContent(viewModel: viewModel, pane: viewModel.paneState)
         }
     }
 
     private func makeHost() -> (MainViewModel, NSWindow, NSView) {
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: "filesOnlyWithSidebar")
+        defaults.set(true, forKey: "filesOnlyWithSidebar")
+        addTeardownBlock {
+            if let original { defaults.set(original, forKey: "filesOnlyWithSidebar") }
+            else { defaults.removeObject(forKey: "filesOnlyWithSidebar") }
+        }
         let model = MainViewModel(persistenceController: PersistenceController(inMemory: true), inMemory: true)
         model.columnVisibility = .all
         let host = NSHostingView(rootView: Host(viewModel: model))
