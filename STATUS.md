@@ -1,7 +1,12 @@
 # SwiftViewer ステータス
 
-- バージョン **2.95**（ブランチ `appkit-sidebar-split`。main は 2.89）。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.95**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## `appkit-sidebar-split` の統合（2026-12-02、main、2.95）
+
+- ユーザーが試用版 2.95 を確認したので、`appkit-sidebar-split`（2.90〜2.95：サイドバー分割と一覧の AppKit 化、開閉 0.075 秒、サムネイルの先行作成とディスク保存、選択まわりの修正、範囲選択の新仕様とカレントの枠線）を main にマージした。main 側に新しいコミットがなかったため、競合はなかった。
+- デバッグビルドと全体テストを実行し、リリース構成（`SWIFTVIEWER_BUILD_CONFIGURATION=release`）で 2.95 のアプリと ZIP を作り直した。
 
 ## 範囲選択の仕様変更とカレントの枠線（2026-12-02、ブランチ `appkit-sidebar-split`、2.95）
 
