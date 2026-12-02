@@ -154,52 +154,9 @@ public struct MainWindow: View {
     
 
     private var splitView: some View {
-        Group {
-            if viewModel.isFullScreen {
-                detailContent
-            } else {
-                NavigationSplitView(columnVisibility: $viewModel.columnVisibility) {
-                    SidebarView(viewModel: viewModel)
-                        .navigationSplitViewColumnWidth(min: 150, ideal: 200, max: 400)
-                } detail: {
-                    detailContent
-                }
-            }
-        }
+        MainSplitContent(viewModel: viewModel, showsOnlyFiles: showsOnlyFiles)
     }
-    
-    @ViewBuilder
-    private var detailContent: some View {
-        HStack(spacing: 0) {
-            if viewModel.isFullScreen {
-                // Full Screen Mode: Only Detail View (and Inspector if toggled)
-                DetailView(viewModel: viewModel)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if showsOnlyFiles {
-                GridView(viewModel: viewModel)
-            } else {
-                PersistentSplitView(
-                    autosaveName: "MainSplitView",
-                    hideSecondPane: !viewModel.isPreviewVisible
-                ) {
-                    GridView(viewModel: viewModel)
-                } content2: {
-                    DetailView(viewModel: viewModel)
-                }
-            }
-            
-            if viewModel.isInspectorVisible && !showsOnlyFiles {
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(width: 1)
-                
-                InspectorView(viewModel: viewModel)
-                    .frame(width: 280)
-                    .transition(.move(edge: .trailing))
-            }
-        }
-    }
-    
+
     @ViewBuilder
     private var blockingOverlay: some View {
         if viewModel.isBlockingOperation {
@@ -433,4 +390,58 @@ struct MainWindowAlerts: ViewModifier {
                 }
             }
     }
+}
+
+/// サイドバーとファイル一覧・詳細・インスペクターの配置。
+struct MainSplitContent: View {
+    @ObservedObject var viewModel: MainViewModel
+    let showsOnlyFiles: Bool
+
+    var body: some View {
+        Group {
+            if viewModel.isFullScreen {
+                detailContent
+            } else {
+                NavigationSplitView(columnVisibility: $viewModel.columnVisibility) {
+                    SidebarView(viewModel: viewModel)
+                        .navigationSplitViewColumnWidth(min: 150, ideal: 200, max: 400)
+                } detail: {
+                    detailContent
+                }
+            }
+        }
+    }
+    
+    @ViewBuilder
+    private var detailContent: some View {
+        HStack(spacing: 0) {
+            if viewModel.isFullScreen {
+                // Full Screen Mode: Only Detail View (and Inspector if toggled)
+                DetailView(viewModel: viewModel)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // 「左ペイン表示中はファイル一覧のみ」でも構成は変えず、詳細ペインを隠すだけにする。
+                // 構成を切り替えると、サイドバーの開閉のたびに一覧と詳細を作り直して数百 ms 止まるため。
+                PersistentSplitView(
+                    autosaveName: "MainSplitView",
+                    hideSecondPane: showsOnlyFiles || !viewModel.isPreviewVisible
+                ) {
+                    GridView(viewModel: viewModel)
+                } content2: {
+                    DetailView(viewModel: viewModel)
+                }
+            }
+            
+            if viewModel.isInspectorVisible && !showsOnlyFiles {
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(width: 1)
+                
+                InspectorView(viewModel: viewModel)
+                    .frame(width: 280)
+                    .transition(.move(edge: .trailing))
+            }
+        }
+    }
+    
 }

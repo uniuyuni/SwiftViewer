@@ -12,14 +12,15 @@ struct AsyncThumbnailView: View {
     /// 領域の大きさは各セルに渡さず、レイアウト時に求める（幅の変化でセルを再評価しないため）。
     var limitsToViewport = false
 
-    @State private var image: NSImage?
+    /// 描画のたびに NSImage から CGImage を取り出さないよう、読み込み時に一度だけ変換して持つ。
+    @State private var image: CGImage?
     @State private var isLoading = false
     @State private var isVisible = false
 
     var body: some View {
         ZStack {
             if let image {
-                Image(nsImage: image)
+                Image(decorative: image, scale: 1)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
             } else {
@@ -45,7 +46,7 @@ struct AsyncThumbnailView: View {
                 for: url, id: id, size: request.size,
                 orientation: orientation, revision: revision)
             guard !Task.isCancelled, isVisible else { return }
-            image = result
+            image = result?.cgImage(forProposedRect: nil, context: nil, hints: nil)
             isLoading = false
         }
     }

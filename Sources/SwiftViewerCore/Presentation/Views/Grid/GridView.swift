@@ -119,9 +119,17 @@ struct GridViewContent: View {
     @ObservedObject var viewModel: MainViewModel
     let showsList: Bool
 
-    /// 一覧の幅。サイドバーの開閉中は毎フレーム変わるため、変更を通知しない参照に保持する。
-    private final class WidthBox { var value: CGFloat = 0 }
+    /// 一覧の実際の幅。サイドバーの開閉中は毎フレーム変わるため、変更を通知しない参照に保持する。
+    private final class WidthBox {
+        var value: CGFloat = 0
+        var pending: Task<Void, Never>?
+    }
     @State private var width = WidthBox()
+
+    /// グリッドの配置に使う幅。幅が連続して変わる間は更新せず、止まってから一度だけ反映する。
+    /// その間は列の幅を固定して、全セルの再レイアウトを毎フレーム起こさない。
+    @State private var layoutWidth: CGFloat = 0
+    static let layoutInterval: Duration = .milliseconds(150)
 
     private static let columnSpacing: CGFloat = 10
     private static let horizontalPadding: CGFloat = 16
@@ -134,8 +142,15 @@ struct GridViewContent: View {
         return max(1, Int((available + columnSpacing) / (thumbnailSize + columnSpacing)))
     }
 
-    /// 列数は幅そのものではなく、列数が変わったときだけ更新して再描画する。
-    @State private var gridColumns = 1
+    /// 列の幅。従来の `.flexible` 列と同じく、余白を除いた幅を列で等分する。
+    static func columnWidth(width: CGFloat, thumbnailSize: CGFloat, count: Int) -> CGFloat {
+        let available = width - 2 * horizontalPadding - columnSpacing * CGFloat(count - 1)
+        return max(thumbnailSize, available / CGFloat(count))
+    }
+
+    private var gridColumns: Int {
+        Self.columnsCount(width: layoutWidth, thumbnailSize: viewModel.thumbnailSize)
+    }
 
     private var columnsCount: Int { showsList ? 1 : gridColumns }
 
@@ -178,24 +193,33 @@ struct GridViewContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .frame(minWidth: 400, idealWidth: 600)
         .background(Color(nsColor: .windowBackgroundColor))
-        // 幅の変化そのものでは body を再評価せず、列数が変わったときだけ反映する。
+        // 幅の変化そのものでは body を再評価せず、配置用の幅を間引いて更新する。
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
-            width.value = newWidth
-            updateGridColumns()
-        }
-        .onChange(of: viewModel.thumbnailSize, initial: true) { _, _ in
-            updateGridColumns()
+            scheduleLayoutWidth(newWidth)
         }
         .onChange(of: columnsCount, initial: true) { _, count in
             if viewModel.gridColumnsCount != count { viewModel.gridColumnsCount = count }
         }
     }
 
-    private func updateGridColumns() {
-        let count = Self.columnsCount(width: width.value, thumbnailSize: viewModel.thumbnailSize)
-        if gridColumns != count { gridColumns = count }
+    /// 最初の幅はすぐに反映する。その後は幅の変化が `layoutInterval` 止まってから反映し、
+    /// サイドバーの開閉やウインドウのリサイズ中に行の組み直しを繰り返さない。
+    private func scheduleLayoutWidth(_ newWidth: CGFloat) {
+        width.value = newWidth
+        guard layoutWidth > 0 else {
+            layoutWidth = newWidth
+            return
+        }
+        width.pending?.cancel()
+        let box = width
+        width.pending = Task { @MainActor in
+            try? await Task.sleep(for: Self.layoutInterval)
+            guard !Task.isCancelled else { return }
+            box.pending = nil
+            if layoutWidth != box.value { layoutWidth = box.value }
+        }
     }
 
     @ViewBuilder
@@ -211,32 +235,59 @@ struct GridViewContent: View {
                 }
             }
         } else {
-            let columns = Array(
-                repeating: GridItem(.flexible(minimum: viewModel.thumbnailSize), spacing: columnSpacing),
-                count: columnsCount)
-            LazyVGrid(columns: columns, spacing: columnSpacing) {
-                ForEach(viewModel.fileItems) { item in
-                    GridItemWrapper(item: item, viewModel: viewModel) {
-                        VStack {
-                            GridItemView(item: item, viewModel: viewModel)
-                            Text(item.name)
-                                .font(.caption)
-                                .lineLimit(1)
+            let columnWidth = Self.columnWidth(
+                width: layoutWidth, thumbnailSize: viewModel.thumbnailSize, count: columnsCount)
+            let cellHeight = viewModel.thumbnailSize + 10 + GridCellMetrics.labelHeight
+            let items = viewModel.fileItems
+            let count = columnsCount
+            let rowWidth = columnWidth * CGFloat(count) + columnSpacing * CGFloat(count - 1)
+            // LazyVGrid は列数が変わると全項目の大きさを見積もり直し、数百 ms 止まる。
+            // 高さ固定の行を LazyVStack に並べ、見積もりを行数ぶんの固定値で済ませる。
+            LazyVStack(alignment: .leading, spacing: columnSpacing) {
+                ForEach(Array(stride(from: 0, to: items.count, by: count)), id: \.self) { start in
+                    HStack(spacing: columnSpacing) {
+                        ForEach(items[start..<min(start + count, items.count)]) { item in
+                            gridCell(item, width: columnWidth, height: cellHeight)
                         }
-                        .padding(5)
                     }
-                    .id(item.id)
+                    .frame(width: rowWidth, height: cellHeight, alignment: .topLeading)
+                    .id(GridRowID(start: start))
                 }
             }
+            // 幅を固定し、外側の幅が変わっても行の見積もりをやり直させない。
+            .frame(width: rowWidth)
             .padding(.horizontal, horizontalPadding)
             .padding(.vertical)
+            // 幅の更新を待つ間は左寄せのまま保ち、セルの位置を動かさない。
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private func gridCell(_ item: FileItem, width: CGFloat, height: CGFloat) -> some View {
+        GridItemWrapper(item: item, viewModel: viewModel) {
+            VStack {
+                GridItemView(item: item, viewModel: viewModel)
+                Text(item.name)
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            .padding(5)
+            // 大きさを固定し、列の幅が変わらない限り中身を測り直さないようにする。
+            .frame(width: width, height: height)
+        }
+        .frame(width: width, height: height)
     }
 
     private func scroll(to file: FileItem, with proxy: ScrollViewProxy) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
             withAnimation {
-                proxy.scrollTo(file.id, anchor: .center)
+                if showsList {
+                    proxy.scrollTo(file.id, anchor: .center)
+                } else if let index = viewModel.fileItems.firstIndex(of: file) {
+                    // グリッドは行単位で並べているので、項目を含む行へ移動する。
+                    let count = max(1, columnsCount)
+                    proxy.scrollTo(GridRowID(start: index / count * count), anchor: .center)
+                }
             }
         }
     }
@@ -268,6 +319,25 @@ struct GridViewContent: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
+}
+
+/// グリッドの行の識別子（`ScrollViewReader` で行へ移動するため）。
+struct GridRowID: Hashable {
+    let start: Int
+}
+
+/// グリッドのセルの寸法。
+@MainActor
+enum GridCellMetrics {
+    /// サムネイルの下に付くファイル名（caption 1行）と、その上の間隔を合わせた高さ。
+    /// 文字の大きさはシステム設定で変わるため、起動後に一度だけ実測する。
+    static let labelHeight: CGFloat = {
+        let probe = VStack {
+            Color.clear.frame(width: 1, height: 1)
+            Text("Ag").font(.caption).lineLimit(1)
+        }
+        return max(0, NSHostingView(rootView: probe).fittingSize.height - 1)
+    }()
 }
 
 struct GridItemWrapper<Content: View>: View {
