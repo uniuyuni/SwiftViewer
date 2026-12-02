@@ -7,6 +7,7 @@ import XCTest
 @MainActor
 final class RangeSelectionTests: XCTestCase {
     private func makeModel(count: Int = 40) -> MainViewModel {
+        preserveUserDefaults(selectionDefaultsKeys, in: self)
         let model = MainViewModel(persistenceController: PersistenceController(inMemory: true), inMemory: true)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Range-\(UUID())")
         model.fileItems = (0..<count).map {
@@ -124,6 +125,7 @@ final class RangeSelectionTests: XCTestCase {
 @MainActor
 final class RangeSelectionInputTests: XCTestCase {
     private func makeHost() throws -> (MainViewModel, NSWindow, NSView, MediaCollectionNSView) {
+        preserveUserDefaults(selectionDefaultsKeys, in: self)
         let defaults = UserDefaults.standard
         let original = defaults.object(forKey: "showMediaAsList")
         defaults.set(false, forKey: "showMediaAsList")
@@ -150,7 +152,7 @@ final class RangeSelectionInputTests: XCTestCase {
     }
 
     private func settle(_ host: NSView) {
-        for _ in 0..<8 { host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        waitForLayoutToSettle(host)
     }
 
     private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {

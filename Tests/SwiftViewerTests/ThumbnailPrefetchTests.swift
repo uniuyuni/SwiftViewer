@@ -193,4 +193,33 @@ final class ThumbnailPrefetchTests: XCTestCase {
         XCTAssertFalse(cache.contains("sdr"))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
     }
+
+    func testRestartWhileWorkIsInFlightProcessesOnlyNewItems() async throws {
+        var processed: [String] = []
+        var gate: CheckedContinuation<Void, Never>?
+        var finishedCount = 0
+        let prefetcher = ThumbnailPrefetcher(workerCount: 1) { item, _ in
+            let name = item.url.lastPathComponent
+            await MainActor.run { processed.append(name) }
+            if name.hasPrefix("prefetch-") {
+                await withCheckedContinuation { continuation in Task { @MainActor in gate = continuation } }
+            }
+            return true
+        }
+        prefetcher.onFinished = { finishedCount += 1 }
+        prefetcher.start(items: items(20), size: CGSize(width: 64, height: 64), visible: 0..<1)
+        while gate == nil { try await Task.sleep(for: .milliseconds(5)) }
+
+        // 1 件目の作成中に別のフォルダへ切り替える。
+        let newItems = (0..<5).map { FileItem(url: URL(fileURLWithPath: "/tmp/new-\($0).jpg"), isDirectory: false) }
+        prefetcher.start(items: newItems, size: CGSize(width: 64, height: 64), visible: 0..<1)
+        gate?.resume()
+        let deadline = Date().addingTimeInterval(2)
+        while finishedCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+
+        XCTAssertEqual(processed.filter { $0.hasPrefix("prefetch-") }, ["prefetch-0.jpg"], "前のフォルダは作りかけの 1 件だけ")
+        XCTAssertEqual(processed.filter { $0.hasPrefix("new-") }.sorted(), newItems.map(\.name).sorted(), "新しい項目は各 1 回")
+        XCTAssertEqual(prefetcher.completedCount, newItems.count, "前のフォルダの作業は数えない")
+        XCTAssertEqual(finishedCount, 1)
+    }
 }

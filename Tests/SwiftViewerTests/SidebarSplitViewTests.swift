@@ -14,6 +14,7 @@ final class SidebarSplitViewTests: XCTestCase {
     }
 
     private func makeHost() -> (MainViewModel, NSWindow, NSView) {
+        preserveUserDefaults(selectionDefaultsKeys, in: self)
         let defaults = UserDefaults.standard
         let original = defaults.object(forKey: "filesOnlyWithSidebar")
         defaults.set(true, forKey: "filesOnlyWithSidebar")
@@ -35,11 +36,8 @@ final class SidebarSplitViewTests: XCTestCase {
     }
 
     private func settle(_ host: NSView, seconds: TimeInterval = 0.6) {
-        let end = Date().addingTimeInterval(seconds)
-        while Date() < end {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        }
+        // 開閉のアニメーションは最低 `seconds` 待ち、その後は配置が落ち着くまで待つ。
+        waitForLayoutToSettle(host, minimum: seconds)
     }
 
     private func sidebarSplitView(in view: NSView) -> NSSplitView? {

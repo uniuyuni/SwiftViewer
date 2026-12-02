@@ -22,6 +22,12 @@ final class ThumbnailDiskCache: @unchecked Sendable {
             self.directory = directory
         } else if let override = ProcessInfo.processInfo.environment["SWIFTVIEWER_THUMBNAIL_DISK_CACHE"] {
             self.directory = URL(fileURLWithPath: override, isDirectory: true)
+        } else if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+                    || NSClassFromString("XCTestCase") != nil {
+            // テスト中は利用者のキャッシュに書き込まず、前回の結果にも左右されないよう、実行ごとの一時フォルダを使う。
+            self.directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("SwiftViewerTests-Thumbnails-\(ProcessInfo.processInfo.processIdentifier)",
+                                        isDirectory: true)
         } else {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             self.directory = caches.appendingPathComponent("SwiftViewer/Thumbnails", isDirectory: true)

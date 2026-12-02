@@ -8,6 +8,7 @@ import XCTest
 final class MediaCollectionViewTests: XCTestCase {
     private func makeHost(list: Bool = false, width: CGFloat = 900)
         -> (MainViewModel, NSWindow, NSView, MediaCollectionNSView) {
+        preserveUserDefaults(selectionDefaultsKeys, in: self)
         let defaults = UserDefaults.standard
         let original = defaults.object(forKey: "showMediaAsList")
         defaults.set(list, forKey: "showMediaAsList")
@@ -36,10 +37,7 @@ final class MediaCollectionViewTests: XCTestCase {
     }
 
     private func settle(_ host: NSView) {
-        for _ in 0..<10 {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        }
+        waitForLayoutToSettle(host)
     }
 
     private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
@@ -215,7 +213,7 @@ final class MediaCollectionMouseTests: XCTestCase {
     }
 
     private func settle(_ host: NSView) {
-        for _ in 0..<10 { host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        waitForLayoutToSettle(host)
     }
 
     private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
