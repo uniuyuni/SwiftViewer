@@ -1,7 +1,17 @@
 # SwiftViewer ステータス
 
-- バージョン **2.85**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.86**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## カラーマネジメント改善 ステップ1：ICC・階調の保持と画面移動時の再描画（2026-12-02、ブランチ `color-management-icc`）
+
+- 回転・縮小の再描画4か所（`ThumbnailGenerator` の `scaled`／`resize`／`rotate`、`EmbeddedPreviewExtractor` の向き補正）から機器依存 RGB の8ビット描画を外し、新設の `ColorPreservingContext` に統一した。RGB の色空間は元画像のまま引き継ぎ、色空間がない・RGB 以外は sRGB とみなす。ビット深度は浮動小数点・拡張レンジは浮動小数点、8ビット超の整数は16ビット、それ以外は8ビット。RAF の向き補正、RAW 埋め込みプレビューの縮小・回転、カタログ用プレビューの縮小が対象。
+- メインウィンドウとサブプレビューのウィンドウで `displaysWhenScreenProfileChanges = true` を設定した。
+- テストで見つかった既存の不具合として、`ThumbnailGenerator.rotate` の180°回転で出力が1px広がり端に余白が出ていたのを直した。
+- 追加テスト4件（`ColorPreservingTransformTests`）：ICC を埋め込んだ Adobe RGB／Display P3／ProPhoto の8・16ビット TIFF で、3種の回転と2経路の縮小の後も ICC がバイト単位で一致し、ビット深度と画素値が保たれた（回転は誤差なし、縮小は sRGB 域外の緑を含む一様色で許容差内）。拡張レンジ Display P3 の 1.0 超の値と PQ 16ビットも保持。グレーは sRGB に変換。
+- デバッグビルド成功。通常環境の全体テスト362件で失敗0件、20件スキップ。2.86 のアプリと ZIP を再生成し、署名とZIPの整合性を確認した。
+- 未確認：異なる表示プロファイルの2画面間でのウィンドウ移動時の実機の見え方、実 RAW／実 HDR 画像での表示、16ビット化による大きなプレビューのメモリ増加。
+- 次の作業（ステップ3）の手がかり：ユーザーによると、操作の引っかかりはファイルツリーの表示・非表示でファイル一覧の大きさが変わったときに起きる。
 
 ## カラーマネジメントの現状確認（2026-11-29）
 

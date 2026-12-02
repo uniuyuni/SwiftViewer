@@ -288,16 +288,8 @@ class EmbeddedPreviewExtractor {
         let newWidth = swapsAxes ? originalHeight : originalWidth
         let newHeight = swapsAxes ? originalWidth : originalHeight
         
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        
-        guard let context = CGContext(data: nil,
-                                      width: Int(newWidth),
-                                      height: Int(newHeight),
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: colorSpace,
-                                      bitmapInfo: bitmapInfo) else {
+        guard let context = ColorPreservingContext.make(
+            like: cgImage, width: Int(newWidth), height: Int(newHeight)) else {
             print("DEBUG: rotate failed to create CGContext")
             return image
         }

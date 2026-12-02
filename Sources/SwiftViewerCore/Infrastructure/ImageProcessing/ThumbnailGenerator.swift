@@ -467,17 +467,15 @@ class ThumbnailGenerator {
         ] as CFDictionary)
     }
 
-    private static func scaled(_ image: CGImage, to maxEdge: Int) -> CGImage? {
+    static func scaled(_ image: CGImage, to maxEdge: Int) -> CGImage? {
         let largest = max(image.width, image.height)
         guard largest > maxEdge else { return image }
         let factor = Double(maxEdge) / Double(largest)
         let width = max(1, Int((Double(image.width) * factor).rounded()))
         let height = max(1, Int((Double(image.height) * factor).rounded()))
-        let colorSpace = [image.colorSpace].compactMap { $0 }.first { $0.model == .rgb }
-            ?? CGColorSpaceCreateDeviceRGB()
-        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: colorSpace,
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        guard let context = ColorPreservingContext.make(like: image, width: width, height: height) else {
+            return nil
+        }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return context.makeImage()
@@ -507,7 +505,7 @@ class ThumbnailGenerator {
         return nil
     }
     
-    private func resize(image: NSImage, to targetSize: CGSize) -> NSImage? {
+    func resize(image: NSImage, to targetSize: CGSize) -> NSImage? {
         guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             print("DEBUG: Resize failed - could not get CGImage from NSImage")
             return nil
@@ -520,16 +518,7 @@ class ThumbnailGenerator {
         let newWidth = Int(CGFloat(cgImage.width) * scale)
         let newHeight = Int(CGFloat(cgImage.height) * scale)
         
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        
-        guard let context = CGContext(data: nil,
-                                      width: newWidth,
-                                      height: newHeight,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: colorSpace,
-                                      bitmapInfo: bitmapInfo) else {
+        guard let context = ColorPreservingContext.make(like: cgImage, width: newWidth, height: newHeight) else {
             print("DEBUG: Resize failed - could not create CGContext")
             return nil
         }
@@ -545,7 +534,7 @@ class ThumbnailGenerator {
         return NSImage(cgImage: newCGImage, size: NSSize(width: newWidth, height: newHeight))
     }
     
-    private func rotate(image: NSImage, orientation: Int) -> NSImage? {
+    func rotate(image: NSImage, orientation: Int) -> NSImage? {
         var degrees: CGFloat = 0
         switch orientation {
         case 3, 4: degrees = 180
@@ -567,22 +556,13 @@ class ThumbnailGenerator {
         
         let radians = degrees * .pi / 180
         
-        var newSize = CGRect(origin: .zero, size: image.size).applying(CGAffineTransform(rotationAngle: radians)).integral.size
-        // Swap for 90/270
-        if abs(degrees) == 90 {
-            newSize = CGSize(width: image.size.height, height: image.size.width)
-        }
+        // 回転後の外接矩形を浮動小数点で求めると180°で1px広がるため、縦横は入れ替えだけで決める。
+        let newSize = abs(degrees) == 90
+            ? CGSize(width: image.size.height, height: image.size.width)
+            : image.size
         
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-        
-        guard let context = CGContext(data: nil,
-                                      width: Int(newSize.width),
-                                      height: Int(newSize.height),
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: 0,
-                                      space: colorSpace,
-                                      bitmapInfo: bitmapInfo) else { return nil }
+        guard let context = ColorPreservingContext.make(
+            like: cgImage, width: Int(newSize.width), height: Int(newSize.height)) else { return nil }
         
         context.translateBy(x: newSize.width / 2, y: newSize.height / 2)
         context.rotate(by: radians)
