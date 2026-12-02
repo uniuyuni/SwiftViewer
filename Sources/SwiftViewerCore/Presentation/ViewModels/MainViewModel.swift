@@ -174,6 +174,11 @@ public class MainViewModel: ObservableObject {
         self.subWindow = newWindow
     }
 
+    /// サイドバーの表示・非表示を切り替える（アニメーションは分割ビュー側が行う）。
+    func toggleSidebar() {
+        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+    }
+
     func toggleInspector() {
         isInspectorVisible.toggle()
     }

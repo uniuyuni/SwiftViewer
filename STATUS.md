@@ -1,7 +1,25 @@
 # SwiftViewer ステータス
 
-- バージョン **2.89**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.90**（ブランチ `appkit-sidebar-split`。main は 2.89）。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## サイドバー分割の AppKit 化（2026-12-02、ブランチ `appkit-sidebar-split`、2.90）
+
+- `NavigationSplitView` をやめ、`SidebarSplitView`（`NSSplitViewController`、サイドバーは `NSSplitViewItem(sidebarWithViewController:)`、幅150〜400pt、分割位置は `SidebarSplitView` の名前で自動保存）に置き換えた。開閉のアニメーションは AppKit が分割の枠だけを動かす。SwiftUI のアニメーションで一覧・詳細を毎フレーム補間しない。ホスティング側の大きさは制約にしない（`sizingOptions = []`）。
+- 開閉状態は従来どおり `MainViewModel.columnVisibility`（`.detailOnly`＝非表示）。メニューの「サイドバーを切り替え」（`toggleSidebar:`）や分割線のドラッグで閉じた場合も、監視して書き戻す。NavigationSplitView が自動で置いていた切り替えボタンの代わりに、ツールバーへ「Sidebar」ボタンを追加した。設定に「左ペインの開閉をアニメーションする」を追加（既定オン）。
+- 計測は前回と同じ条件で行った（362項目、58フォルダ展開、一覧のみオン、76pt、グリッド、リリース、各5往復、全フレーム記録）。1回の開閉あたり：
+
+| | 遅れたフレーム | 遅れ合計 | 最長フレーム | 落ち着くまで |
+|---|---:|---:|---:|---:|
+| 2.89（SwiftUI、アニメあり） | 3〜9 | 175〜386ms | 99〜235ms | 0.41〜1.49s |
+| 2.89 アニメなし | 2〜4 | 127〜275ms | 104〜245ms | 0.31〜0.45s |
+| 2.90 AppKit 分割・アニメあり | 2〜4 | 78〜199ms | 62〜132ms | 0.25〜0.53s |
+| 2.90 AppKit 分割・アニメなし | 3〜4 | 80〜209ms | 57〜176ms | 0.26〜0.39s |
+
+- 外れ値の1回目を除くと、AppKit 分割では最長フレームが 62〜72ms、遅れ合計が 80〜125ms。開くときの 50〜85ms の遅れが1秒以上続く症状はなくなった。
+- 残る原因は2つ。①開閉の瞬間に「一覧のみ」の切り替え（詳細ペインの表示・非表示と一覧の幅の変化）を同期で処理するフレーム（60〜70ms）。②開いた後、幅が落ち着いてから一覧を組み直すフレーム（約65ms、開くときのみ）。
+- 追加テスト2件（`SidebarSplitViewTests`）：ViewModel の表示状態と分割の開閉が一致すること。レスポンダチェーン経由の `toggleSidebar:` で ViewModel が更新されること。デバッグビルド成功。全体テスト369件で失敗0件、21件スキップ。
+- 未確認：実機での見た目（サイドバーがタイトルバーの下まで伸びるか、ツールバーの並び）、フルスクリーン切り替え、サブプレビューとの併用。試用版は `~/Prototype/sidebar-bench-20261202/trial-2.90/SwiftViewer.app`。
 
 ## サイドバー開閉の再計測：全フレーム（2026-12-02、2.89 と 2.85、コード変更なし）
 

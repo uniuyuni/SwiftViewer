@@ -118,6 +118,15 @@ public struct MainWindow: View {
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
+                        // 以前は NavigationSplitView が自動で置いていたサイドバーの切り替えボタン。
+                        Button(action: { viewModel.toggleSidebar() }) {
+                            ToolbarActionLabel("Sidebar", systemImage: "sidebar.left", mode: mode)
+                        }
+                        .disabled(viewModel.isFullScreen)
+                    }
+                }
+                ToolbarItem(placement: .navigation) {
+                    ToolbarControl { mode in
                         Button(action: { viewModel.toggleInspector() }) {
                             ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
                         }
@@ -400,19 +409,30 @@ struct MainWindowAlerts: ViewModifier {
 struct MainSplitContent: View {
     @ObservedObject var viewModel: MainViewModel
     let showsOnlyFiles: Bool
+    @AppStorage("animatesSidebarToggle") private var animatesSidebarToggle = true
 
     var body: some View {
         Group {
             if viewModel.isFullScreen {
                 detailContent
             } else {
-                NavigationSplitView(columnVisibility: $viewModel.columnVisibility) {
+                // サイドバーの開閉は AppKit の分割ビューで行い、SwiftUI のアニメーションで
+                // 一覧や詳細を毎フレーム組み直さない。
+                SidebarSplitView(isSidebarVisible: sidebarVisibility, animatesToggle: animatesSidebarToggle) {
                     SidebarView(viewModel: viewModel)
-                        .navigationSplitViewColumnWidth(min: 150, ideal: 200, max: 400)
                 } detail: {
                     detailContent
                 }
             }
+        }
+    }
+
+    private var sidebarVisibility: Binding<Bool> {
+        Binding {
+            viewModel.columnVisibility != .detailOnly
+        } set: { visible in
+            let target: NavigationSplitViewVisibility = visible ? .all : .detailOnly
+            if (viewModel.columnVisibility != .detailOnly) != visible { viewModel.columnVisibility = target }
         }
     }
     

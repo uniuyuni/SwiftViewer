@@ -55,11 +55,13 @@ struct AppearanceSettingsView: View {
     @AppStorage("defaultThumbnailSize") private var defaultThumbnailSize: Double = 100.0
     @AppStorage("previewImageSize") private var previewImageSize: Int = 1024
     @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
+    @AppStorage("animatesSidebarToggle") private var animatesSidebarToggle = true
     @AppStorage("toolbarDisplayMode") private var toolbarDisplayMode = ToolbarDisplayMode.systemDefault
     
     var body: some View {
         Form {
             Toggle("左ペイン表示中はファイル一覧のみ", isOn: $filesOnlyWithSidebar)
+            Toggle("左ペインの開閉をアニメーションする", isOn: $animatesSidebarToggle)
 
             Picker("ツールバーの表示", selection: $toolbarDisplayMode) {
                 Text("システム既定").tag(ToolbarDisplayMode.systemDefault)
