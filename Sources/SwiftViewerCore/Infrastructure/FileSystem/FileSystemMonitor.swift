@@ -25,6 +25,13 @@ class FileSystemMonitor {
         suspendCount = max(0, suspendCount - 1)
         lock.unlock()
     }
+
+    /// テスト用：前のテストの書き込みが残した一時停止を取り除く（共有のインスタンスのため）。
+    func resetSuspensionForTesting() {
+        lock.lock()
+        suspendCount = 0
+        lock.unlock()
+    }
     
     func startMonitoring(url: URL, onChange: @escaping () -> Void) {
         stopMonitoring()
