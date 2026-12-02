@@ -77,7 +77,7 @@ final class ThumbnailGenerationServiceTests: XCTestCase {
     }
     
     @MainActor
-    func testCreatesDiskPreviewAtConfiguredSizeAndLoadsItWithoutOriginalOrThumbnail() async throws {
+    func testNormalImportStoresOneHEICAtConfiguredSizeForOfflineDetailAndList() async throws {
         let directory = try makeTemporaryCatalogTestDirectory()
         let package = CatalogPackage(url: directory.appendingPathComponent("Preview.svdata"))
         try package.ensureDirectoryStructure()
@@ -85,7 +85,7 @@ final class ThumbnailGenerationServiceTests: XCTestCase {
         let repository = MediaRepository(context: context)
         let catalog = try CatalogRepository(context: context).createCatalog(name: "Preview test")
         let cache = ThumbnailCacheService.shared
-        let cacheDirectory = cache.cachePath(for: UUID()).deletingLastPathComponent()
+        let cacheDirectory = cache.directory
         let defaults = UserDefaults.standard
         let previousSize = defaults.object(forKey: "previewImageSize")
         let service = ThumbnailGenerationService.shared
@@ -116,9 +116,6 @@ final class ThumbnailGenerationServiceTests: XCTestCase {
             let objectID = try XCTUnwrap(inserted.first)
             let imported = try XCTUnwrap(context.existingObject(with: objectID) as? MediaItem)
             let uuid = try XCTUnwrap(imported.id)
-            let previewURL = cache.cachePath(for: uuid, type: .preview)
-            let thumbnailURL = cache.cachePath(for: uuid)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: previewURL.path))
             service.enqueue(items: inserted)
 
             let deadline = ContinuousClock.now + .seconds(15)
@@ -127,27 +124,29 @@ final class ThumbnailGenerationServiceTests: XCTestCase {
             }
             XCTAssertFalse(service.isGenerating)
             XCTAssertEqual(service.remainingCount, 0)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: thumbnailURL.path))
-
-            let preview = try XCTUnwrap(CGImageSourceCreateWithURL(previewURL as CFURL, nil))
-            let pixels = try XCTUnwrap(CGImageSourceCreateImageAtIndex(preview, 0, nil))
-            XCTAssertEqual(pixels.width, size)
-            XCTAssertEqual(Double(pixels.height), Double(size) * 2 / 3, accuracy: 1)
+            XCTAssertEqual(service.incompleteCount, 0)
+            let files = try FileManager.default.contentsOfDirectory(atPath: cache.directory.path)
+            XCTAssertTrue(files.allSatisfy { !$0.hasSuffix(".jpg") })
 
             try FileManager.default.moveItem(
                 at: original, to: directory.appendingPathComponent("unmounted-\(size).jpg"))
-            try FileManager.default.removeItem(at: thumbnailURL)
             cache.updateCacheDirectory(to: package.thumbnailsURL)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
-            XCTAssertNil(cache.loadThumbnail(for: uuid, type: .thumbnail))
-            let offlinePreview = try XCTUnwrap(cache.loadThumbnail(for: uuid, type: .preview))
-            XCTAssertEqual(offlinePreview.representations.first?.pixelsWide, size)
+            let row = FileItem(url: original, isDirectory: false, uuid: uuid)
+            let generator = ThumbnailGenerator.shared
+            let detail = await generator.resolveDetailImage(for: row, previewSide: 1024)
+            XCTAssertTrue(detail.offline)
+            let pixels = try XCTUnwrap(detail.image?.pixels)
+            XCTAssertEqual(pixels.width, size)
+            XCTAssertEqual(Double(pixels.height), Double(size) * 2 / 3, accuracy: 1)
+            let thumbnail = await generator.loadVisibleThumbnail(
+                for: original, id: uuid, size: CGSize(width: 96, height: 96), orientation: nil, revision: nil)
+            XCTAssertEqual(thumbnail?.size, CGSize(width: 96, height: 64))
             print("オフラインプレビューの作成・再読込を確認しました（\(size) px）。")
         }
     }
 
     @MainActor
-    func testCatalogOpenResumesMissingPreviewWhileKeepingThumbnail() async throws {
+    func testCatalogOpenCreatesMissingHEIC() async throws {
         let directory = try makeTemporaryCatalogTestDirectory()
         let persistence = PersistenceController.shared
         let context = persistence.currentContext
@@ -172,19 +171,14 @@ final class ThumbnailGenerationServiceTests: XCTestCase {
         let id = try XCTUnwrap(ids.first)
         let item = try XCTUnwrap(context.existingObject(with: id) as? MediaItem)
         let uuid = try XCTUnwrap(item.id)
-        let thumbnail = cache.cachePath(for: uuid)
-        let preview = cache.cachePath(for: uuid, type: .preview)
-        let thumbnailData = try makeTestJPEG(cameraMake: "Different")
-        try thumbnailData.write(to: thumbnail)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: preview.path))
+        XCTAssertNil(cache.offlinePreviews())
 
         model.openCatalog(catalog)
         let deadline = ContinuousClock.now + .seconds(10)
-        while !FileManager.default.fileExists(atPath: preview.path), ContinuousClock.now < deadline {
+        while cache.offlinePreviews()?.contains(uuid) != true, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertNotNil(cache.loadThumbnail(for: uuid, type: .preview))
-        XCTAssertEqual(try Data(contentsOf: thumbnail), thumbnailData)
+        XCTAssertNotNil(cache.offlinePreviews()?.image(for: uuid))
     }
 
     // Helper

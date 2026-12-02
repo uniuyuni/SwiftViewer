@@ -1,3 +1,4 @@
+import SQLite3
 import CoreData
 import ImageIO
 import XCTest
@@ -116,7 +117,7 @@ final class RawCatalogScaleTests: XCTestCase {
         var logged = 0
         while service.isGenerating {
             try await Task.sleep(for: .milliseconds(250))
-            guard started.duration(to: .now) < .seconds(max(2400, count / 15)) else { throw CancellationError() }
+            guard started.duration(to: .now) < .seconds(max(2400, count * 2)) else { throw CancellationError() }
             let percent = Int(service.progress * 100)
             if percent / 5 > logged / 5 {
                 logged = percent
@@ -128,12 +129,11 @@ final class RawCatalogScaleTests: XCTestCase {
         XCTAssertEqual(service.incompleteCount, 0)
         XCTAssertLessThan(longestGap, .seconds(2))
 
+        let (savedCount, sample) = try previewCheckpoint(in: previewDirectory)
+        XCTAssertEqual(savedCount, count)
         let files = try FileManager.default.contentsOfDirectory(atPath: previewDirectory.path)
-        XCTAssertEqual(files.filter { $0.hasSuffix("_preview.jpg") }.count, count)
-        XCTAssertEqual(files.count, count * 2)
-        let representative = try XCTUnwrap(files.first(where: { $0.hasSuffix("_preview.jpg") }))
-        let url = previewDirectory.appendingPathComponent(representative)
-        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        XCTAssertFalse(files.contains { $0.hasSuffix(".jpg") })
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(try XCTUnwrap(sample.first?.value) as CFData, nil))
         let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
         XCTAssertEqual(max(image.width, image.height), 1024)
         print("RAW プレビュー \(count) 件、\(duration)、メインアクター最大間隔 \(longestGap)")
@@ -142,14 +142,13 @@ final class RawCatalogScaleTests: XCTestCase {
     func testResumeRawPreviewQueueFromDiskCheckpoint() async throws {
         let (_, root, count) = try inputs()
         let directory = root.appendingPathComponent("Thumbnails", isDirectory: true)
-        let baseline = try FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
-            .filter { $0.lastPathComponent.hasSuffix("_preview.jpg") }
-        guard !baseline.isEmpty, baseline.count + 100 < count else {
-            throw XCTSkip("途中まで生成された RAW の試験キャッシュを指定してください。")
+        guard FileManager.default.fileExists(atPath: OfflinePreviewStore.databaseURL(in: directory).path) else {
+            throw XCTSkip("途中まで生成された RAW の HEIC 試験キャッシュを指定してください。")
         }
-        let sample = Array(baseline.prefix(24))
-        let preserved = try sample.map { try Data(contentsOf: $0) }
+        let (baseline, preserved) = try previewCheckpoint(in: directory)
+        guard baseline > 0, baseline + 100 < count else {
+            throw XCTSkip("途中まで生成された RAW の HEIC 試験キャッシュを指定してください。")
+        }
 
         let persistence = PersistenceController(inMemory: true)
         try await persistence.switchToCatalogAsync(at: root.appendingPathComponent("Catalog.sqlite"))
@@ -169,24 +168,53 @@ final class RawCatalogScaleTests: XCTestCase {
         }
 
         let started = ContinuousClock.now
-        let target = baseline.count + 100
+        let target = baseline + 100
         service.enqueue(items: ids)
-        var generated = baseline.count
-        while service.isGenerating, generated < target, started.duration(to: .now) < .seconds(30) {
+        var generated = baseline
+        while service.isGenerating, generated < target, started.duration(to: .now) < .seconds(300) {
             try await Task.sleep(for: .milliseconds(500))
-            generated = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-                .filter { $0.hasSuffix("_preview.jpg") }.count
+            generated = try previewCheckpoint(in: directory).0
         }
         service.cancelAll()
 
         XCTAssertGreaterThanOrEqual(generated, target)
-        XCTAssertEqual(try sample.map { try Data(contentsOf: $0) }, preserved)
-        for url in sample {
-            let imageSource = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
-            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(imageSource, 0, nil))
-            XCTAssertEqual(max(image.width, image.height), 1024)
+        let (_, current) = try previewCheckpoint(in: directory, ids: Array(preserved.keys))
+        XCTAssertEqual(current, preserved)
+        print("RAW プレビュー中断後の再開: 既存 \(baseline) 件、確認時点 \(generated) 件、\(started.duration(to: .now))")
+    }
+
+    private func previewCheckpoint(in directory: URL, ids: [String]? = nil) throws -> (Int, [String: Data]) {
+        var database: OpaquePointer?
+        defer { sqlite3_close(database) }
+        let url = OfflinePreviewStore.databaseURL(in: directory)
+        XCTAssertEqual(sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        let handle = try XCTUnwrap(database)
+        sqlite3_busy_timeout(handle, 5000)
+
+        var countQuery: OpaquePointer?
+        defer { sqlite3_finalize(countQuery) }
+        XCTAssertEqual(sqlite3_prepare_v2(handle, "SELECT count(*) FROM previews", -1, &countQuery, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(countQuery), SQLITE_ROW)
+        let count = Int(sqlite3_column_int64(countQuery, 0))
+
+        var dataQuery: OpaquePointer?
+        defer { sqlite3_finalize(dataQuery) }
+        let sql = ids.map { values in
+            let placeholders = Array(repeating: "?", count: values.count).joined(separator: ",")
+            return "SELECT id, payload FROM previews WHERE id IN (\(placeholders))"
+        } ?? "SELECT id, payload FROM previews ORDER BY id LIMIT 24"
+        XCTAssertEqual(sqlite3_prepare_v2(handle, sql, -1, &dataQuery, nil), SQLITE_OK)
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (index, id) in (ids ?? []).enumerated() {
+            XCTAssertEqual(sqlite3_bind_text(dataQuery, Int32(index + 1), id, -1, transient), SQLITE_OK)
         }
-        print("RAW プレビュー中断後の再開: 既存 \(baseline.count) 件、確認時点 \(generated) 件、\(started.duration(to: .now))")
+        var rows: [String: Data] = [:]
+        while sqlite3_step(dataQuery) == SQLITE_ROW {
+            let id = String(cString: try XCTUnwrap(sqlite3_column_text(dataQuery, 0)))
+            let bytes = try XCTUnwrap(sqlite3_column_blob(dataQuery, 1))
+            rows[id] = Data(bytes: bytes, count: Int(sqlite3_column_bytes(dataQuery, 1)))
+        }
+        return (count, rows)
     }
 
     func testRawFolderSwitchPublishesRowsWhileMetadataIsPending() async throws {

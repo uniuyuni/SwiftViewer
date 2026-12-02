@@ -258,7 +258,7 @@ struct CatalogSection: View {
                         Text(viewModel.importStatusMessage)
                     }
                     Button("取り込みを中止") { viewModel.cancelCatalogImport() }
-                        .disabled(viewModel.importProgress >= 0.95)
+                        .disabled(!viewModel.canCancelCatalogImport)
                 }
                 .padding(.horizontal, 8)
             } else if !viewModel.importStatusMessage.isEmpty {

@@ -24,7 +24,6 @@ public class MainViewModel: ObservableObject {
 
     @Published var fileItems: [FileItem] = []
     @Published var allFiles: [FileItem] = []  // Store all files in current folder/catalog before filtering
-    @Published private(set) var catalogListFilenameWidth: CGFloat = 0
     @Published var selectedFiles: Set<FileItem> = []
     @Published var currentFile: FileItem? {  // The most recently selected item (for DetailView)
         didSet {
@@ -358,9 +357,7 @@ public class MainViewModel: ObservableObject {
     func openCatalog() {
         let panel = NSOpenPanel()
         panel.title = "Open Catalog"
-        if let type = UTType(filenameExtension: "svdata") {
-            panel.allowedContentTypes = [type]
-        }
+        panel.allowedContentTypes = [.folder, UTType(filenameExtension: "svdata")].compactMap { $0 }
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
 
@@ -521,6 +518,11 @@ public class MainViewModel: ObservableObject {
         case name = "Name"
         case date = "Date"
         case size = "Size"
+        case exifDate = "EXIF Date"
+        case rating = "Rating"
+        case favorite = "Favorite"
+        case flag = "Flag"
+        case colorLabel = "Color Label"
 
         public var id: String { rawValue }
     }
@@ -620,6 +622,7 @@ public class MainViewModel: ObservableObject {
         let repository = mediaRepository
         let requestID = UUID()
         importRequestID = requestID
+        importsLightroomPreviews = fromLightroom
         pendingImports = urls
         importProgress = 0
         importStatusMessage = "取り込み中"
@@ -634,6 +637,7 @@ public class MainViewModel: ObservableObject {
                 isImporting = false
                 importTask = nil
                 importRequestID = nil
+                importsLightroomPreviews = false
             }
             let updateProgress: @Sendable (Double) -> Void = { [weak self] progress in
                 Task { @MainActor in
@@ -642,7 +646,7 @@ public class MainViewModel: ObservableObject {
                     if progress >= 1 {
                         self.importStatusMessage = "一覧を更新中"
                     } else if progress >= 0.8 {
-                        self.importStatusMessage = "カタログを保存中"
+                        self.importStatusMessage = fromLightroom ? "オフラインプレビューを作成中" : "カタログを保存中"
                     } else if progress >= 0.1 {
                         self.importStatusMessage = "メタデータを読み込み中"
                     }
@@ -651,27 +655,43 @@ public class MainViewModel: ObservableObject {
 
             do {
                 let ids: [NSManagedObjectID]
+                let previews: LightroomOfflinePreviewImport.Report?
                 if fromLightroom {
                     guard let migrationRepository = repository as? MediaRepository else {
                         throw LightroomCatalogExport.ImportError.invalid("このカタログでは Lightroom からの取り込みを利用できません。")
                     }
-                    ids = try await migrationRepository.importLightroomCatalog(
+                    let result = try await migrationRepository.importLightroomCatalog(
                         at: urls[0], to: catalogID, progress: updateProgress)
+                    ids = result.itemIDs
+                    previews = result.previews
                 } else {
                     ids = try await repository.importMediaItems(from: urls, to: catalogID, progress: updateProgress)
+                    previews = nil
                 }
 
                 if appMode == .catalog, currentCatalog?.objectID == catalogID {
-                    await refreshCatalogAfterImport(catalogID)
+                    if Task.isCancelled {
+                        await Task { await self.refreshCatalogAfterImport(catalogID) }.value
+                    } else {
+                        await refreshCatalogAfterImport(catalogID)
+                    }
                     if let active = currentCatalog, active.objectID == catalogID {
                         if fromLightroom { loadCollections(for: active) }
-                        ThumbnailGenerationService.shared.enqueue(items: ids)
+                        if previews == nil { ThumbnailGenerationService.shared.enqueue(items: ids) }
                     }
                 } else if let folder = currentFolder, urls.contains(folder.url) {
                     loadFiles(in: folder)
                 }
-                importProgress = 1
-                importStatusMessage = "取り込みが完了しました"
+                if Task.isCancelled, previews != nil {
+                    importStatusMessage = "プレビュー作成を中止しました。同じ JSON を取り込むと再開できます。"
+                } else {
+                    importProgress = 1
+                    importStatusMessage = "取り込みが完了しました"
+                    if let previews, previews.missing > 0 || previews.failed > 0 {
+                        importStatusMessage = "取り込み完了（プレビューなし \(previews.missing) 件、保存失敗 \(previews.failed) 件）"
+                        if let error = previews.firstError { Logger.shared.log("オフラインプレビューの保存に失敗: \(error)") }
+                    }
+                }
             } catch is CancellationError {
                 importStatusMessage = "取り込みを中止しました"
             } catch {
@@ -683,9 +703,14 @@ public class MainViewModel: ObservableObject {
     }
 
     private var importRequestID: UUID?
+    private var importsLightroomPreviews = false
+
+    var canCancelCatalogImport: Bool {
+        importProgress < (importsLightroomPreviews ? 1 : 0.95)
+    }
 
     func cancelCatalogImport() {
-        guard importProgress < 0.95 else { return }
+        guard canCancelCatalogImport else { return }
         importTask?.cancel()
     }
 
@@ -1020,33 +1045,7 @@ public class MainViewModel: ObservableObject {
     private func applyCatalogFilter(to items: [MediaItem]) {
         let (files, cache) = Self.catalogFilesAndMetadata(from: items)
         metadataCache = cache
-        updateCatalogListFilenameWidth(Self.medianFilenameWidth(in: files))
         fileItems = sortItems(isFilterDisabled ? files : filterFileItems(files))
-    }
-
-    nonisolated static func medianFilenameWidth(in files: [FileItem]) -> CGFloat {
-        guard !files.isEmpty else { return 0 }
-        // ファイル名をソートせず、文字数ごとの件数から中央値を求める。
-        var lengths: [Int: (count: Int, name: String)] = [:]
-        for file in files {
-            let length = file.name.count
-            lengths[length, default: (0, file.name)].count += 1
-        }
-        var middle = (files.count - 1) / 2
-        for length in lengths.keys.sorted() {
-            guard let entry = lengths[length] else { continue }
-            if middle < entry.count {
-                return ceil((entry.name as NSString).size(withAttributes: [
-                    .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)
-                ]).width)
-            }
-            middle -= entry.count
-        }
-        return 0
-    }
-
-    private func updateCatalogListFilenameWidth(_ width: CGFloat) {
-        if catalogListFilenameWidth != width { catalogListFilenameWidth = width }
     }
 
     nonisolated private static func catalogFilesAndMetadata(
@@ -1742,7 +1741,7 @@ public class MainViewModel: ObservableObject {
                     let (files, cache) = Self.catalogFilesAndMetadata(from: scoped)
                     let filtered = disabled ? files : Self.filterFileItems(files, criteria: criteria, metadataCache: cache)
                     let sorted = FileSortService.sortFiles(filtered, by: order, ascending: ascending, metadataCache: cache)
-                    return (all.map(\.objectID), tree, sorted, cache, Self.medianFilenameWidth(in: files))
+                    return (all.map(\.objectID), tree, sorted, cache)
                 }
                 guard !Task.isCancelled, appMode == .catalog, currentCatalog?.objectID == catalogID,
                       viewContext === persistenceController.container.viewContext else { return }
@@ -1753,7 +1752,6 @@ public class MainViewModel: ObservableObject {
                 catalogRootNodes = result.1
                 fileItems = result.2
                 metadataCache = result.3
-                updateCatalogListFilenameWidth(result.4)
                 reconcileCatalogSelection()
                 return
             } catch {
@@ -2215,6 +2213,7 @@ public class MainViewModel: ObservableObject {
         let context = persistenceController.newBackgroundContext()
         let cache = ThumbnailCacheService.shared
         let directory = cache.directory
+        let offlinePreviews = cache.offlinePreviews(in: directory)
         Task {
             let (missingIDs, unavailable) = await context.perform {
                 let request = MediaItem.fetchRequest()
@@ -2228,16 +2227,10 @@ public class MainViewModel: ObservableObject {
                     guard let uuid = item.id, let path = item.originalPath,
                           FileConstants.allowedImageExtensions.contains((path as NSString).pathExtension.lowercased())
                     else { continue }
-                    let original = URL(fileURLWithPath: path)
-                    if fs.fileExists(atPath: cache.cachePath(for: uuid, in: directory, originalURL: original).path),
-                       fs.fileExists(atPath: cache.cachePath(for: uuid, type: .preview, in: directory, originalURL: original).path) {
-                        continue
-                    }
-                    if fs.fileExists(atPath: path) {
+                    if offlinePreviews?.contains(uuid) == true { continue }
+                    if fs.isReadableFile(atPath: path) {
                         missing.append(item.objectID)
-                    } else if original.pathExtension.lowercased() != "raf"
-                                || !fs.fileExists(atPath: cache.cachePath(for: uuid, in: directory).path)
-                                || !fs.fileExists(atPath: cache.cachePath(for: uuid, type: .preview, in: directory).path) {
+                    } else {
                         unavailable += 1
                     }
                 }
@@ -3795,15 +3788,19 @@ public class MainViewModel: ObservableObject {
     }
 
     func removeOrphanedCatalogThumbnails() async {
-        guard currentCatalog != nil else { return }
+        guard currentCatalog != nil, let store = ThumbnailCacheService.shared.offlinePreviews() else { return }
         let context = persistenceController.newBackgroundContext()
         await context.perform {
             let request = NSFetchRequest<NSDictionary>(entityName: "MediaItem")
             request.resultType = .dictionaryResultType
             request.propertiesToFetch = ["id"]
-            if let entries = try? context.fetch(request) {
-                let validIDs = Set(entries.compactMap { $0["id"] as? UUID })
-                ThumbnailCacheService.shared.cleanupOrphanedThumbnails(validUUIDs: validIDs)
+            do {
+                try store.removeOrphans {
+                    let entries = try context.fetch(request)
+                    return Set(entries.compactMap { $0["id"] as? UUID })
+                }
+            } catch {
+                Logger.shared.log("未参照のプレビューを整理できませんでした: \(error)")
             }
         }
     }

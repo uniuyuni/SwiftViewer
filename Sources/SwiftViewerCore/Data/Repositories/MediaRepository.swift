@@ -103,9 +103,14 @@ public class MediaRepository: MediaRepositoryProtocol {
         try await importMediaItems(from: urls, migration: nil, to: catalogID, progress: progress)
     }
 
+    struct LightroomImportResult {
+        let itemIDs: [NSManagedObjectID]
+        let previews: LightroomOfflinePreviewImport.Report?
+    }
+
     func importLightroomCatalog(
         at url: URL, to catalogID: NSManagedObjectID, progress: (@Sendable (Double) -> Void)? = nil
-    ) async throws -> [NSManagedObjectID] {
+    ) async throws -> LightroomImportResult {
         let export: LightroomCatalogExport
         do {
             export = try JSONDecoder().decode(LightroomCatalogExport.self, from: Data(contentsOf: url, options: .mappedIfSafe))
@@ -113,7 +118,50 @@ public class MediaRepository: MediaRepositoryProtocol {
             throw LightroomCatalogExport.ImportError.invalid("Lightroom Classic プラグインが書き出した JSON を指定してください。")
         }
         try export.validate()
-        return try await importMediaItems(from: [], migration: export, to: catalogID, progress: progress)
+        guard let source = export.catalogPath else {
+            let ids = try await importMediaItems(from: [], migration: export, to: catalogID, progress: progress)
+            return LightroomImportResult(itemIDs: ids, previews: nil)
+        }
+
+        let ids = try await importMediaItems(from: [], migration: export, to: catalogID) { progress?($0 * 0.8) }
+        let destination = catalogID.persistentStore?.url?.deletingLastPathComponent()
+        let report: LightroomOfflinePreviewImport.Report
+        do {
+            let items = try await lightroomPreviewItems(export, in: catalogID)
+            report = await LightroomOfflinePreviewImport.run(
+                items: items, catalogURL: URL(fileURLWithPath: source),
+                destination: destination.map { CatalogPackage(url: $0).thumbnailsURL }
+            ) { progress?(0.8 + 0.19 * $0) }
+        } catch {
+            // メタデータは保存済み。同じ移行データを再指定すればプレビュー作成を再開できる。
+            return LightroomImportResult(itemIDs: ids, previews: .init(failed: 1, firstError: error.localizedDescription))
+        }
+        if !Task.isCancelled { progress?(1) }
+        return LightroomImportResult(itemIDs: ids, previews: report)
+    }
+
+    private func lightroomPreviewItems(
+        _ export: LightroomCatalogExport, in catalogID: NSManagedObjectID
+    ) async throws -> [LightroomOfflinePreviewImport.Item] {
+        let lookup = Dictionary(export.photos.filter {
+            FileConstants.allowedImageExtensions.contains(($0.path as NSString).pathExtension.lowercased())
+        }.map { (URL(fileURLWithPath: $0.path).standardizedFileURL.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let background = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+        let sourceContext = context
+        background.persistentStoreCoordinator = sourceContext.performAndWait { sourceContext.persistentStoreCoordinator }
+        return try await background.perform {
+            let request = NSFetchRequest<NSDictionary>(entityName: "MediaItem")
+            request.predicate = NSPredicate(format: "catalog == %@ AND mediaType == %@", catalogID, "image")
+            request.resultType = .dictionaryResultType
+            request.propertiesToFetch = ["originalPath", "id", "orientation"]
+            return try background.fetch(request).compactMap { row in
+                guard let path = row["originalPath"] as? String, let photo = lookup[path],
+                      let uuid = row["id"] as? UUID else { return nil }
+                return LightroomOfflinePreviewImport.Item(
+                    uuid: uuid, url: URL(fileURLWithPath: path),
+                    imageID: photo.imageID, orientation: row["orientation"] as? Int)
+            }
+        }
     }
 
     private func importMediaItems(

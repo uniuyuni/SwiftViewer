@@ -33,8 +33,25 @@ public struct CatalogPackage: Codable, Equatable {
         }
     }
     
+    static func legacyLocation(for defaultURL: URL) -> URL {
+        defaultURL.appendingPathExtension("svdata")
+    }
+
+    /// DB、WAL、オフラインプレビューを含むフォルダを一度に移動する。
+    @discardableResult
+    static func migrateDefaultDirectory(to defaultURL: URL) throws -> Bool {
+        let legacyURL = legacyLocation(for: defaultURL)
+        let manager = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard manager.fileExists(atPath: legacyURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue, !manager.fileExists(atPath: defaultURL.path) else { return false }
+
+        try manager.moveItem(at: legacyURL, to: defaultURL)
+        return true
+    }
+
     public static var defaultLocation: URL {
         let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first!
-        return pictures.appendingPathComponent("SwiftViewer Catalog.svdata")
+        return pictures.appendingPathComponent("SwiftViewer Catalog", isDirectory: true)
     }
 }

@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 @testable import SwiftViewerCore
 
@@ -14,24 +15,35 @@ final class ThumbnailCacheTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    func testMemoryCache() throws {
+    func testClearingMemoryKeepsTheOfflinePreview() throws {
         let id = UUID()
-        let image = try XCTUnwrap(NSImage(data: makeTestJPEG(cameraMake: "Canon")))
-        XCTAssertTrue(cache.saveThumbnail(image: image, for: id))
-        XCTAssertNotNil(cache.loadFromMemory(for: id), "Should be in memory cache")
+        let store = try XCTUnwrap(cache.offlinePreviews(createIfNeeded: true))
+        try store.save(makeTestOfflinePreview(), for: id)
+        let first = try XCTUnwrap(store.thumbnail(for: id, maxEdge: 24))
+        XCTAssertTrue(first === store.thumbnail(for: id, maxEdge: 24))
 
-        cache.updateCacheDirectory(to: directory)
-        XCTAssertNil(cache.loadFromMemory(for: id))
-        XCTAssertNotNil(cache.loadThumbnail(for: id), "Should be on disk")
+        cache.clearCache()
+        let reloaded = try XCTUnwrap(store.thumbnail(for: id, maxEdge: 24))
+        XCTAssertFalse(first === reloaded)
+        XCTAssertEqual(reloaded.size, first.size)
     }
 
-    func testDeletion() throws {
+    func testDeletionRemovesBothCachedThumbnailAndSavedPreview() throws {
         let id = UUID()
-        let image = try XCTUnwrap(NSImage(data: makeTestJPEG(cameraMake: "Canon")))
-        XCTAssertTrue(cache.saveThumbnail(image: image, for: id))
+        let store = try XCTUnwrap(cache.offlinePreviews(createIfNeeded: true))
+        try store.save(makeTestOfflinePreview(), for: id)
+        XCTAssertNotNil(store.thumbnail(for: id, maxEdge: 24))
+
         cache.deleteThumbnail(for: id)
-
-        XCTAssertNil(cache.loadFromMemory(for: id))
-        XCTAssertFalse(cache.hasThumbnail(for: id))
+        XCTAssertNil(store.thumbnail(for: id, maxEdge: 24))
+        XCTAssertFalse(store.contains(id))
     }
+}
+
+func makeTestOfflinePreview() throws -> CGImage {
+    let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+    let context = try XCTUnwrap(CGContext(data: nil, width: 48, height: 32, bitsPerComponent: 8,
+                                         bytesPerRow: 0, space: space,
+                                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+    return try XCTUnwrap(context.makeImage())
 }

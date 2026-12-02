@@ -21,8 +21,9 @@ local function exportCatalog(file, catalog, progress)
     local colors = { red = "Red", yellow = "Yellow", green = "Green", blue = "Blue", purple = "Purple" }
     local paths = {}
     local photoCount = 0
-    local name = LrPathUtils.removeExtension(LrPathUtils.leafName(catalog:getPath()))
-    write('{"version":1,"name":', jsonString(name), ',"photos":[')
+    local catalogPath = catalog:getPath()
+    local name = LrPathUtils.removeExtension(LrPathUtils.leafName(catalogPath))
+    write('{"version":1,"name":', jsonString(name), ',"catalogPath":', jsonString(catalogPath), ',"photos":[')
 
     for start = 1, #photos, 500 do
         if progress:isCanceled() then return false end
@@ -43,7 +44,8 @@ local function exportCatalog(file, catalog, progress)
                 paths[photo] = row.path
                 if photoCount > 0 then write(',') end
                 write('{"path":', jsonString(row.path), ',"rating":', tostring(row.rating or 0),
-                    ',"label":', jsonString(label), ',"flag":', tostring(row.pickStatus or 0), '}')
+                    ',"label":', jsonString(label), ',"flag":', tostring(row.pickStatus or 0),
+                    ',"imageID":', tostring(photo.localIdentifier or "null"), '}')
                 photoCount = photoCount + 1
             end
         end

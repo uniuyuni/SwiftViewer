@@ -22,7 +22,10 @@ final class EmbeddedOrientationTests: XCTestCase {
             let listed = try XCTUnwrap(thumbnail.cgImage(forProposedRect: nil, context: nil, hints: nil))
             let preview = try XCTUnwrap(catalog.preview)
 
-            for image in [listed, preview, try XCTUnwrap(catalog.thumbnail)] {
+            let offline = await ThumbnailGenerator.shared.generateOfflinePreview(
+                for: url, orientation: 1, maxEdge: 160)
+
+            for image in [listed, preview, try XCTUnwrap(catalog.thumbnail), try XCTUnwrap(offline)] {
                 XCTAssertEqual(image.height > image.width, orientation != 1)
                 let bitmap = NSBitmapImageRep(cgImage: image)
                 let color = try XCTUnwrap(bitmap.colorAt(x: image.width / 4, y: image.height / 4)?

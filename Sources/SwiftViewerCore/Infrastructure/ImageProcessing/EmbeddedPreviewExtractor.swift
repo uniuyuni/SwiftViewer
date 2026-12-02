@@ -133,20 +133,36 @@ class EmbeddedPreviewExtractor {
         return Int(digits)
     }
 
+    func offlinePreviewSource(from url: URL, orientation: Int?) -> (CGImageSource, Int)? {
+        if url.pathExtension.lowercased() == "raf", let source = fujifilmPreviewSource(from: url) {
+            return (source, fujifilmPreviewOrientation(from: source, url: url, orientation: orientation))
+        }
+        if let source = RawEmbeddedJPEG.source(for: url, orientation: orientation) {
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            return (source, props?[kCGImagePropertyOrientation] as? Int ?? 1)
+        }
+        guard FileManager.default.isExecutableFile(atPath: exifToolPath),
+              let tag = largestPreviewTag(url: url), let data = exifToolData(url: url, tag: "-" + tag),
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return (source, getOrientation(from: data, url: url))
+    }
+
     private func extractUsingExifToolTag(url: URL, tag: String, skipRotation: Bool) -> (NSImage?, Int?)? {
+        guard let data = exifToolData(url: url, tag: tag) else { return nil }
+        return decodeEmbedded(data, url: url, skipRotation: skipRotation)
+    }
+
+    private func exifToolData(url: URL, tag: String) -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: exifToolPath)
         process.arguments = ["-b", tag, url.path]
-        
         let pipe = Pipe()
         process.standardOutput = pipe
-        
         do {
             try process.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            
-            return decodeEmbedded(data, url: url, skipRotation: skipRotation)
+            return data.isEmpty ? nil : data
         } catch {
             return nil
         }

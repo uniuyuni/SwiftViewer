@@ -5,6 +5,11 @@ struct GridView: View {
     @ObservedObject var viewModel: MainViewModel
     @AppStorage("showMediaAsList") private var showMediaAsList = false
 
+    private struct SortState: Equatable {
+        let option: MainViewModel.SortOption
+        let ascending: Bool
+    }
+
     var body: some View {
         GeometryReader { geo in
             GridViewContent(viewModel: viewModel, size: geo.size, showsList: showMediaAsList)
@@ -42,10 +47,7 @@ struct GridView: View {
         .toolbar {
             toolbarContent
         }
-        .onChange(of: viewModel.sortOption) { _, _ in
-            viewModel.applyFilter()
-        }
-        .onChange(of: viewModel.isSortAscending) { _, _ in
+        .onChange(of: SortState(option: viewModel.sortOption, ascending: viewModel.isSortAscending)) { _, _ in
             viewModel.applyFilter()
         }
         .alert("Delete Items", isPresented: $viewModel.showDeleteConfirmation) {
@@ -119,26 +121,24 @@ struct GridViewContent: View {
     @ObservedObject var viewModel: MainViewModel
     let size: CGSize
     let showsList: Bool
-    @State private var folderFilenameWidth: CGFloat = 0
 
     private let columnSpacing: CGFloat = 10
     private let horizontalPadding: CGFloat = 16
-    private var listThumbnailSize: CGFloat { viewModel.thumbnailSize / 2 }
 
     private var columnsCount: Int {
+        if showsList { return 1 }
         // 左右の余白とスクロールバーの幅を確保する。
         let width = max(0, size.width - 2 * horizontalPadding - 16)
-        let filenameWidth = viewModel.appMode == .catalog && !viewModel.isPhotosMode
-            ? viewModel.catalogListFilenameWidth : folderFilenameWidth
-        let minimum = showsList
-            ? listThumbnailSize + max(48, filenameWidth) + 20
-            : viewModel.thumbnailSize
-        return max(1, Int((width + columnSpacing) / (minimum + columnSpacing)))
+        return max(1, Int((width + columnSpacing) / (viewModel.thumbnailSize + columnSpacing)))
     }
 
     var body: some View {
         VStack(spacing: 0) {
             FilterBarView(viewModel: viewModel)
+            if showsList {
+                MediaListHeader(viewModel: viewModel)
+                Divider()
+            }
             
             GeometryReader { viewport in
                 ScrollViewReader { proxy in
@@ -176,26 +176,42 @@ struct GridViewContent: View {
         .onChange(of: columnsCount, initial: true) { _, count in
             if viewModel.gridColumnsCount != count { viewModel.gridColumnsCount = count }
         }
-        .task(id: showsList) {
-            guard showsList else { return }
-            for await files in viewModel.$allFiles.values {
-                folderFilenameWidth = MainViewModel.medianFilenameWidth(in: files)
-            }
-        }
     }
 
+    @ViewBuilder
     private func itemsContent(viewport: CGSize) -> some View {
-        let columns = Array(
-            repeating: GridItem(.flexible(minimum: showsList ? 0 : viewModel.thumbnailSize), spacing: columnSpacing),
-            count: columnsCount)
-        return LazyVGrid(columns: columns, spacing: showsList ? 2 : columnSpacing) {
-            ForEach(viewModel.fileItems) { item in
-                GridItemWrapper(item: item, viewModel: viewModel, showsList: showsList, viewport: viewport)
+        if showsList {
+            LazyVStack(spacing: 0) {
+                ForEach(viewModel.fileItems) { item in
+                    GridItemWrapper(item: item, viewModel: viewModel) {
+                        MediaListRow(
+                            item: item, metadata: viewModel.metadataCache[item.url.standardizedFileURL],
+                            viewport: viewport)
+                    }
                     .id(item.id)
+                }
             }
+        } else {
+            let columns = Array(
+                repeating: GridItem(.flexible(minimum: viewModel.thumbnailSize), spacing: columnSpacing),
+                count: columnsCount)
+            LazyVGrid(columns: columns, spacing: columnSpacing) {
+                ForEach(viewModel.fileItems) { item in
+                    GridItemWrapper(item: item, viewModel: viewModel) {
+                        VStack {
+                            GridItemView(item: item, viewModel: viewModel, viewport: viewport)
+                            Text(item.name)
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                        .padding(5)
+                    }
+                    .id(item.id)
+                }
+            }
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical)
         }
-        .padding(.horizontal, horizontalPadding)
-        .padding(.vertical)
     }
 
     private func scroll(to file: FileItem, with proxy: ScrollViewProxy) {
@@ -235,38 +251,13 @@ struct GridViewContent: View {
     }
 }
 
-struct GridItemWrapper: View {
+struct GridItemWrapper<Content: View>: View {
     let item: FileItem
     @ObservedObject var viewModel: MainViewModel
-    
-    let showsList: Bool
-    let viewport: CGSize
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        Group {
-            if showsList {
-                let size = viewModel.thumbnailSize / 2
-                HStack(spacing: 10) {
-                    AsyncThumbnailView(url: item.url, size: CGSize(width: size, height: size),
-                                       id: item.uuid, orientation: item.orientation,
-                                       revision: item.modificationDate, viewport: viewport)
-                        .accessibilityHidden(true)
-                    Text(item.name)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .help(item.name)
-            } else {
-                VStack {
-                    GridItemView(item: item, viewModel: viewModel, viewport: viewport)
-                    Text(item.name)
-                        .font(.caption)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .padding(5)
+        content()
         .contentShape(Rectangle())
         .onTapGesture {
             let modifiers = NSEvent.modifierFlags
@@ -392,7 +383,7 @@ struct GridItemOverlay: View {
                 }
                 
                 // Color Label & Flag Indicator
-                if let colorName = viewModel.metadataCache[item.url.standardizedFileURL]?.colorLabel ?? item.colorLabel, let color = colorFromName(colorName) {
+                if let colorName = viewModel.metadataCache[item.url.standardizedFileURL]?.colorLabel ?? item.colorLabel, let color = mediaLabelColor(colorName) {
                     HStack(spacing: 2) {
                         Circle()
                             .fill(color)
@@ -452,16 +443,17 @@ struct GridItemOverlay: View {
         }
     }
     
-    private func colorFromName(_ name: String) -> Color? {
-        switch name.lowercased() {
-        case "red": return .red
-        case "orange": return .orange
-        case "yellow": return .yellow
-        case "green": return .green
-        case "blue": return .blue
-        case "purple": return .purple
-        case "gray": return .gray
-        default: return nil
-        }
+}
+
+func mediaLabelColor(_ name: String) -> Color? {
+    switch name.lowercased() {
+    case "red": return .red
+    case "orange": return .orange
+    case "yellow": return .yellow
+    case "green": return .green
+    case "blue": return .blue
+    case "purple": return .purple
+    case "gray": return .gray
+    default: return nil
     }
 }

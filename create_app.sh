@@ -3,10 +3,11 @@ set -e
 
 APP_NAME="SwiftViewer"
 APP_BUNDLE="$APP_NAME.app"
-BUILD_DIR=".build/debug"
+BUILD_CONFIGURATION="${SWIFTVIEWER_BUILD_CONFIGURATION:-debug}"
+BUILD_DIR=".build/$BUILD_CONFIGURATION"
 BINARY="$BUILD_DIR/$APP_NAME"
 
-swift build
+swift build --configuration "$BUILD_CONFIGURATION"
 
 if [ ! -f "$BINARY" ]; then
     echo "Error: Binary not found at $BINARY. Please run 'swift build' first."
@@ -28,6 +29,9 @@ cp "$BINARY" "$APP_BUNDLE/Contents/MacOS/"
 if [ -d "$BUILD_DIR/${APP_NAME}_SwiftViewerCore.bundle" ]; then
     cp -r "$BUILD_DIR/${APP_NAME}_SwiftViewerCore.bundle" "$APP_BUNDLE/Contents/Resources/"
 fi
+
+# Lightroom から移行するためのプラグインをアプリと一緒に配布する。
+cp -R "Lightroom/SwiftViewer.lrplugin" "$APP_BUNDLE/Contents/Resources/"
 
 # create Info.plist
 # create Info.plist

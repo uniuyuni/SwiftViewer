@@ -31,26 +31,21 @@ class ThumbnailGenerator {
         for url: URL, id: UUID?, size: CGSize, orientation: Int?, revision: Date?
     ) async -> NSImage? {
         guard !Task.isCancelled else { return nil }
-        let cache = ThumbnailCacheService.shared
-        if let id, let cached = cache.loadThumbnail(for: id, originalURL: url) { return cached }
-        if let image = await generateThumbnail(for: url, size: size, orientation: orientation, revision: revision) {
+        if FileManager.default.isReadableFile(atPath: url.path),
+           let image = await generateThumbnail(for: url, size: size, orientation: orientation, revision: revision) {
             return image
         }
-        guard !Task.isCancelled, url.pathExtension.lowercased() == "raf", let id else { return nil }
-        return cache.loadThumbnail(for: id)
+        guard !Task.isCancelled, let id, let store = ThumbnailCacheService.shared.offlinePreviews(),
+              await concurrencyManager.acquire(.visible) else { return nil }
+        defer { Task { await concurrencyManager.release(.visible) } }
+        guard !Task.isCancelled else { return nil }
+        let edge = max(1, Int(max(size.width, size.height)))
+        return store.thumbnail(for: id, maxEdge: edge)
     }
 
     static func visibleThumbnailSize(for side: CGFloat) -> CGSize {
         let pixels = (side / 64).rounded(.up) * 64
         return CGSize(width: pixels, height: pixels)
-    }
-
-    private func catalogPreview(for id: UUID, url: URL, offline: Bool) -> NSImage? {
-        let cache = ThumbnailCacheService.shared
-        let image = cache.loadThumbnail(for: id, type: .preview, originalURL: url)
-            ?? cache.loadThumbnail(for: id, originalURL: url)
-        guard image == nil, offline, url.pathExtension.lowercased() == "raf" else { return image }
-        return cache.loadThumbnail(for: id, type: .preview) ?? cache.loadThumbnail(for: id)
     }
 
     func resolveDetailImage(for item: FileItem, previewSide: CGFloat) async -> (image: DetailImage?, offline: Bool) {
@@ -61,7 +56,7 @@ class ThumbnailGenerator {
         }
         guard !Task.isCancelled, let id = item.uuid else { return (nil, offline) }
         // カタログの保存画像は、元ファイルから表示できない場合にだけ使う。
-        return (prepare(catalogPreview(for: id, url: item.url, offline: offline)), offline)
+        return (prepare(ThumbnailCacheService.shared.offlinePreviews()?.image(for: id)), offline)
     }
 
     private func loadDetailImage(for item: FileItem, previewSide: CGFloat) async -> DetailImage? {
@@ -389,6 +384,18 @@ class ThumbnailGenerator {
 
     func generateThumbnailAsync(for url: URL, size: CGSize) async -> NSImage? {
         return await generateThumbnailAndMetadataAsync(for: url, size: size).0
+    }
+
+    func generateOfflinePreview(for url: URL, orientation: Int?, maxEdge: Int) async -> CGImage? {
+        if FileConstants.allowedVideoExtensions.contains(url.pathExtension.lowercased()) {
+            return await generateCatalogImages(
+                for: url, orientation: orientation, previewSide: maxEdge, needsPreview: true, needsThumbnail: false
+            ).preview
+        }
+        guard await concurrencyManager.acquire(.background) else { return nil }
+        defer { Task { await concurrencyManager.release(.background) } }
+        guard !Task.isCancelled else { return nil }
+        return autoreleasepool { OfflinePreviewImage.make(from: url, orientation: orientation, maxEdge: maxEdge) }
     }
 
     func generateCatalogImages(

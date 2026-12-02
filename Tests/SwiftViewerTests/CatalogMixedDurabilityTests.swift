@@ -10,7 +10,7 @@ final class CatalogMixedDurabilityTests: XCTestCase {
         let package = CatalogPackage(url: root.appendingPathComponent("Mixed.svdata"))
         try package.ensureDirectoryStructure()
         let cache = ThumbnailCacheService.shared
-        let previousCache = cache.cachePath(for: UUID()).deletingLastPathComponent()
+        let previousCache = cache.directory
         cache.updateCacheDirectory(to: package.thumbnailsURL)
         ThumbnailGenerationService.shared.cancelAll()
         ThumbnailGenerationService.shared.suspend()
@@ -39,7 +39,13 @@ final class CatalogMixedDurabilityTests: XCTestCase {
         let initial = persistence.currentContext
         let shadow = try CatalogRepository(context: initial).createCatalog(name: "Other catalog")
         let shadowUUID = try XCTUnwrap(shadow.id)
-        _ = try await MediaRepository(context: initial).importMediaItems(from: [first], to: shadow.objectID)
+        let sourceRepository = MediaRepository(context: initial)
+        _ = try await sourceRepository.importMediaItems(from: [first], to: shadow.objectID)
+        let shadowPhoto = try XCTUnwrap(sourceRepository.fetchMediaItems(in: shadow).first)
+        let shadowPreviewID = try XCTUnwrap(shadowPhoto.id)
+        let store = try XCTUnwrap(cache.offlinePreviews(createIfNeeded: true))
+        let pixels = try makeTestOfflinePreview()
+        try store.save(pixels, for: shadowPreviewID)
 
         let clock = ContinuousClock()
         let started = clock.now
@@ -56,9 +62,6 @@ final class CatalogMixedDurabilityTests: XCTestCase {
             let collections = CollectionRepository(context: context)
             let catalog = try catalogs.createCatalog(name: "Cycle \(cycle)")
             let other = try XCTUnwrap(catalogs.fetchCatalogs().first { $0.id == shadowUUID })
-            let otherPhoto = try XCTUnwrap(media.fetchMediaItems(in: other).first)
-            let otherThumbnail = cache.cachePath(for: try XCTUnwrap(otherPhoto.id))
-            try Data([1]).write(to: otherThumbnail)
             let inputs = cycle.isMultiple(of: 2) ? [folder, first] : [first, second, second]
             let inserted = try await media.importMediaItems(from: inputs, to: catalog.objectID)
             XCTAssertEqual(inserted.count, 2, "cycle \(cycle)")
@@ -96,11 +99,11 @@ final class CatalogMixedDurabilityTests: XCTestCase {
                     XCTAssertEqual(group.name, "Group \(cycle)")
                     editedGroup = group
                 case .optimize:
-                    let orphan = cache.cachePath(for: UUID())
-                    try Data([1]).write(to: orphan)
+                    let orphan = UUID()
+                    try store.save(pixels, for: orphan)
                     await model.removeOrphanedCatalogThumbnails()
-                    XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
-                    XCTAssertTrue(FileManager.default.fileExists(atPath: otherThumbnail.path))
+                    XCTAssertFalse(store.contains(orphan))
+                    XCTAssertTrue(store.contains(shadowPreviewID))
                 }
             }
             let group = try XCTUnwrap(editedGroup)
@@ -151,11 +154,11 @@ final class CatalogMixedDurabilityTests: XCTestCase {
             }
 
             let controlItem = try XCTUnwrap(media.fetchMediaItems(in: catalog).first)
-            let preview = cache.cachePath(for: try XCTUnwrap(controlItem.id), type: .preview)
-            try Data([1]).write(to: preview)
+            let previewID = try XCTUnwrap(controlItem.id)
+            try store.save(pixels, for: previewID)
             model.cleanup()
             try catalogs.deleteCatalog(catalog)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: preview.path))
+            XCTAssertFalse(store.contains(previewID))
             XCTAssertEqual(try catalogs.fetchCatalogs().count, 1)
             XCTAssertEqual(try media.fetchMediaItems(in: other).count, 1)
 

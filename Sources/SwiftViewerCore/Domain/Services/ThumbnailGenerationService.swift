@@ -127,8 +127,8 @@ public class ThumbnailGenerationService: ObservableObject {
         let cache = self.cache
         let directory = cache.directory
         let configuredSide = UserDefaults.standard.integer(forKey: "previewImageSize")
-        let side = configuredSide > 0 ? min(configuredSide, 3840) : 1024
-        let workers = side >= 3840 ? 2 : 3
+        let side = configuredSide > 0 ? min(configuredSide, 3840) : OfflinePreviewHEICEncoder.defaultMaxEdge
+        let workers = side >= 3840 ? 1 : (side >= 2048 ? 2 : 3)
 
         currentTask = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -145,37 +145,32 @@ public class ThumbnailGenerationService: ObservableObject {
                     }
                 }
 
+                let offlinePreviews = items.isEmpty ? nil : cache.offlinePreviews(in: directory, createIfNeeded: true)
                 let incomplete = await withTaskGroup(of: NSManagedObjectID?.self) { group in
                     var remaining = items.makeIterator()
                     func submit(_ item: WorkItem) {
                         group.addTask {
                             guard await self.isPending(item.objectID, generation: token) else { return nil }
-                            let needsPreview = forced.contains(item.objectID) || !FileManager.default.fileExists(
-                                atPath: cache.cachePath(for: item.uuid, type: .preview, in: directory, originalURL: item.url).path)
-                            let needsThumbnail = forced.contains(item.objectID) || !FileManager.default.fileExists(
-                                atPath: cache.cachePath(for: item.uuid, in: directory, originalURL: item.url).path)
-                            guard needsPreview || needsThumbnail else { return nil }
-
-                            let images = await ThumbnailGenerator.shared.generateCatalogImages(
-                                for: item.url, orientation: item.orientation, previewSide: side,
-                                needsPreview: needsPreview, needsThumbnail: needsThumbnail)
+                            guard let offlinePreviews else { return item.objectID }
+                            let hasPreview = offlinePreviews.contains(item.uuid)
+                            if hasPreview, !forced.contains(item.objectID) { return nil }
+                            guard FileManager.default.isReadableFile(atPath: item.url.path) else {
+                                return hasPreview ? nil : item.objectID
+                            }
+                            let image = await ThumbnailGenerator.shared.generateOfflinePreview(
+                                for: item.url, orientation: item.orientation, maxEdge: side)
                             guard !Task.isCancelled,
                                   await self.isPending(item.objectID, generation: token) else { return nil }
-                            let saved = autoreleasepool {
-                                var hasThumbnail = !needsThumbnail
-                                var hasPreview = !needsPreview
-                                if let thumbnail = images.thumbnail {
-                                    hasThumbnail = cache.saveThumbnail(pixels: thumbnail, for: item.uuid,
-                                                                       type: .thumbnail, in: directory, originalURL: item.url)
-                                }
-                                if let preview = images.preview {
-                                    hasPreview = cache.saveThumbnail(pixels: preview, for: item.uuid,
-                                                                     type: .preview, in: directory, originalURL: item.url)
-                                }
-                                return hasThumbnail && hasPreview
+                            guard let image else { return item.objectID }
+                            do {
+                                try autoreleasepool { try offlinePreviews.save(image, for: item.uuid, maxEdge: side) }
+                            } catch is CancellationError {
+                                return nil
+                            } catch {
+                                return item.objectID
                             }
 
-                            if saved, !item.hasMetadata,
+                            if !item.hasMetadata,
                                await self.isPending(item.objectID, generation: token),
                                let metadata = await ExifReader.shared.readExif(from: item.url) {
                                 await context.perform {
@@ -190,7 +185,7 @@ public class ThumbnailGenerationService: ObservableObject {
                                     }
                                 }
                             }
-                            return saved ? nil : item.objectID
+                            return nil
                         }
                     }
                     for _ in 0..<workers {

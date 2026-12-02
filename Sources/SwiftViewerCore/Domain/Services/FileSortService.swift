@@ -8,13 +8,16 @@ struct FileSortService {
         let keys = files.map { file -> SortKey in
             let filename = file.url.lastPathComponent as NSString
             let ext = filename.pathExtension.lowercased()
+            let metadata = metadataCache[file.url] ?? metadataCache[file.url.standardizedFileURL]
             return SortKey(
                 file: file, name: file.displayName ?? (filename as String),
                 stem: option == .name ? filename.deletingPathExtension : "",
                 fileExtension: ext, isRaw: rgbExtensions.contains(ext) == false && imageExtensions.contains(ext),
                 date: option == .date
-                    ? metadataCache[file.url]?.dateTimeOriginal ?? file.creationDate ?? file.modificationDate ?? .distantPast
-                    : .distantPast
+                    ? metadata?.dateTimeOriginal ?? file.creationDate ?? file.modificationDate ?? .distantPast
+                    : metadata?.dateTimeOriginal,
+                attributeValue: attributeValue(for: file, metadata: metadata, option: option),
+                colorLabel: option == .colorLabel ? metadata?.colorLabel ?? file.colorLabel ?? "" : ""
             )
         }
 
@@ -23,12 +26,21 @@ struct FileSortService {
             case .name where left.stem == right.stem:
                 if left.isRaw != right.isRaw { return !left.isRaw }
                 return left.fileExtension < right.fileExtension
-            case .date where left.date != right.date:
-                return ascending ? left.date < right.date : left.date > right.date
-            case .size where left.file.fileSize != right.file.fileSize:
-                let leftSize = left.file.fileSize ?? 0
-                let rightSize = right.file.fileSize ?? 0
-                if leftSize != rightSize { return ascending ? leftSize < rightSize : leftSize > rightSize }
+            case .date, .exifDate:
+                if left.date != right.date {
+                    guard let leftDate = left.date else { return false }
+                    guard let rightDate = right.date else { return true }
+                    return ascending ? leftDate < rightDate : leftDate > rightDate
+                }
+            case .colorLabel:
+                let comparison = left.colorLabel.localizedStandardCompare(right.colorLabel)
+                if comparison != .orderedSame {
+                    return comparison == (ascending ? .orderedAscending : .orderedDescending)
+                }
+            case .size, .rating, .favorite, .flag:
+                if left.attributeValue != right.attributeValue {
+                    return ascending ? left.attributeValue < right.attributeValue : left.attributeValue > right.attributeValue
+                }
             default:
                 break
             }
@@ -36,6 +48,18 @@ struct FileSortService {
             let comparison = left.name.localizedStandardCompare(right.name)
             return comparison == (ascending ? .orderedAscending : .orderedDescending)
         }.map(\.file)
+    }
+
+    private static func attributeValue(
+        for file: FileItem, metadata: ExifMetadata?, option: MainViewModel.SortOption
+    ) -> Int64 {
+        switch option {
+        case .size: return file.fileSize ?? 0
+        case .rating: return Int64(metadata?.rating ?? file.rating ?? 0)
+        case .favorite: return metadata?.isFavorite ?? file.isFavorite ?? false ? 1 : 0
+        case .flag: return Int64(metadata?.flagStatus ?? Int(file.flagStatus ?? 0))
+        default: return 0
+        }
     }
 
     private static let rgbExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "tiff", "gif", "webp"]
@@ -47,6 +71,8 @@ struct FileSortService {
         let stem: String
         let fileExtension: String
         let isRaw: Bool
-        let date: Date
+        let date: Date?
+        let attributeValue: Int64
+        let colorLabel: String
     }
 }

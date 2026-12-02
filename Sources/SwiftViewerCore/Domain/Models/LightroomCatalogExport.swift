@@ -7,6 +7,7 @@ struct LightroomCatalogExport: Decodable, Sendable {
         let rating: Int
         let label: String?
         let flag: Int
+        let imageID: Int?
     }
 
     struct Group: Decodable, Sendable {
@@ -16,12 +17,18 @@ struct LightroomCatalogExport: Decodable, Sendable {
 
     let version: Int
     let name: String
+    let catalogPath: String?
     let photos: [Photo]
     let collections: [Group]
 
     func validate() throws {
         guard version == 1 else {
             throw ImportError.invalid("対応していない Lightroom カタログ書き出し形式です。")
+        }
+        if let catalogPath,
+           !catalogPath.hasPrefix("/") || catalogPath.contains("\0")
+           || (catalogPath as NSString).pathExtension.lowercased() != "lrcat" {
+            throw ImportError.invalid("Lightroom カタログのパスが無効です。")
         }
         guard photos.allSatisfy({ $0.path.hasPrefix("/") && !$0.path.contains("\0") }),
               collections.allSatisfy({ !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {

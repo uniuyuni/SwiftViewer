@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import ImageIO
 import CoreGraphics
 
@@ -12,6 +13,8 @@ public struct ExifMetadata: @unchecked Sendable {
     public var shutterSpeed: String?
     public var iso: Int?
     public var dateTimeOriginal: Date?
+    var iccProfileName: String?
+    var colorSpaceName: String?
     public var width: Int?
     public var height: Int?
     public var orientation: Int?
@@ -176,6 +179,12 @@ class ExifReader {
         
         var metadata = ExifMetadata()
         metadata.rawProps = props
+        metadata.iccProfileName = props[kCGImagePropertyProfileName as String] as? String
+        if let name = props[kCGImagePropertyNamedColorSpace as String] as? String {
+            metadata.colorSpaceName = CGColorSpace(name: name as CFString)
+                .flatMap { NSColorSpace(cgColorSpace: $0)?.localizedName } ?? name
+        }
+        metadata.colorSpaceName = metadata.colorSpaceName ?? metadata.iccProfileName
         
         // Basic dimensions and orientation
         let w = props[kCGImagePropertyPixelWidth as String] as? Int
@@ -195,10 +204,6 @@ class ExifReader {
         if let tiff = props[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
             metadata.cameraMake = tiff[kCGImagePropertyTIFFMake as String] as? String
             metadata.cameraModel = tiff[kCGImagePropertyTIFFModel as String] as? String
-            
-            if let dateString = tiff[kCGImagePropertyTIFFDateTime as String] as? String {
-                metadata.dateTimeOriginal = ExifReader.shared.parseDate(dateString)
-            }
             
             metadata.software = tiff[kCGImagePropertyTIFFSoftware as String] as? String
         }
@@ -241,8 +246,16 @@ class ExifReader {
                 metadata.lensModel = lens
             }
             
-            if let dateString = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String {
-                metadata.dateTimeOriginal = ExifReader.shared.parseDate(dateString)
+            let originalDate = exif[kCGImagePropertyExifDateTimeOriginal as String] as? String
+            let digitizedDate = exif[kCGImagePropertyExifDateTimeDigitized as String] as? String
+            metadata.dateTimeOriginal = originalDate.flatMap { ExifReader.shared.parseDate($0) }
+                ?? digitizedDate.flatMap { ExifReader.shared.parseDate($0) }
+            if metadata.colorSpaceName == nil, let code = exif[kCGImagePropertyExifColorSpace as String] as? Int {
+                switch code {
+                case 1: metadata.colorSpaceName = "sRGB"
+                case 2: metadata.colorSpaceName = "Adobe RGB"
+                default: break
+                }
             }
             
             // Extended (CGImageSource)
@@ -261,6 +274,18 @@ class ExifReader {
         return Self.extractMetadata(from: source)
     }
 
+    func readColorInformation(from url: URL) async -> (profile: String?, space: String?) {
+        await Task.detached(priority: .userInitiated) {
+            guard FileManager.default.isReadableFile(atPath: url.path) else { return (nil, nil) }
+            let imageProperties = self.readImageProperties(from: url)
+            if let profile = imageProperties?.iccProfileName {
+                return (profile, imageProperties?.colorSpaceName)
+            }
+            let exif = self.readExifSync(from: url)
+            return (exif?.iccProfileName, imageProperties?.colorSpaceName ?? exif?.colorSpaceName)
+        }.value
+    }
+
     // MARK: - ExifTool Integration
     
     // Explicitly list tags to ensure consistent behavior (Numeric vs String)
@@ -269,7 +294,8 @@ class ExifReader {
         "-FocalLength#", "-FNumber#", "-ExposureTime#", // Numeric for calculations
         "-ISO", // Print-conv (NOT #): Pentax stores an encoded raw value (6=ISO100, 9=200, …) and old Nikons return "0 200"; print-conversion yields the real ISO.
         "-ShutterSpeed#", "-Aperture#", // Composite tags for robustness
-        "-DateTimeOriginal",
+        "-DateTimeOriginal", "-EXIF:CreateDate",
+        "-ICC_Profile:ProfileDescription", "-EXIF:ColorSpace",
         "-RawImageWidth#", "-RawImageHeight#", "-ExifImageWidth#", "-ExifImageHeight#", "-ImageWidth#", "-ImageHeight#", // Numeric for dimensions
         "-Orientation#", // Numeric for robust rotation logic
         "-MeteringMode", "-Metering", // Metering
@@ -439,6 +465,9 @@ class ExifReader {
         meta.lensMake = output["LensMake"] as? String
         meta.lensModel = output["LensModel"] as? String
         meta.software = output["Software"] as? String
+        meta.iccProfileName = output["ProfileDescription"] as? String
+        let exifSpace = output["ColorSpace"] as? String
+        meta.colorSpaceName = meta.iccProfileName ?? (exifSpace == "Uncalibrated" ? nil : exifSpace)
         
         // Focal Length
         meta.focalLength = getDouble("FocalLength")
@@ -478,9 +507,8 @@ class ExifReader {
         meta.orientation = orient
         
         // Date
-        if let dateStr = output["DateTimeOriginal"] as? String {
-            meta.dateTimeOriginal = parseDate(dateStr)
-        }
+        meta.dateTimeOriginal = (output["DateTimeOriginal"] as? String).flatMap(parseDate)
+            ?? (output["CreateDate"] as? String).flatMap(parseDate)
         
         // Extended Fields (Strings)
         meta.meteringMode = output["MeteringMode"] as? String ?? output["Metering"] as? String

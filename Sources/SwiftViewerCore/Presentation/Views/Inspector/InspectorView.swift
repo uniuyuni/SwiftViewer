@@ -263,6 +263,7 @@ struct InspectorView: View {
                     Text("\(exif.width ?? 0) x \(exif.height ?? 0)")
                         .foregroundStyle(.secondary)
                 }
+                InspectorColorInformation(item: item)
                 if let date = exif.dateTimeOriginal {
                     HStack {
                         Text("Date")
@@ -555,6 +556,27 @@ struct InspectorView: View {
         // Fallback to name if URL has no extension (e.g. Photos asset)
         let nameExt = (item.name as NSString).pathExtension.lowercased()
         return FileConstants.rawExtensions.contains(nameExt)
+    }
+}
+
+private struct InspectorColorInformation: View {
+    let item: FileItem
+    @State private var profile: String?
+    @State private var space: String?
+
+    var body: some View {
+        Group {
+            LabeledContent("ICCプロファイル", value: profile ?? "—")
+            LabeledContent("色空間", value: space ?? "—")
+        }
+        .task(id: item.modificationDate) {
+            profile = nil
+            space = nil
+            let information = await ExifReader.shared.readColorInformation(from: item.url)
+            guard !Task.isCancelled else { return }
+            profile = information.profile
+            space = information.space
+        }
     }
 }
 
