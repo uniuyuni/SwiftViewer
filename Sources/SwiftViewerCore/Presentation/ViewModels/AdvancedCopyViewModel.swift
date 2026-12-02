@@ -394,8 +394,8 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
             formatter.dateFormat = currentDateFormat
 
             func getDetachedDate(for url: URL) async -> Date? {
-                if let metadata = await ExifReader.shared.readExif(from: url) {
-                    return metadata.dateTimeOriginal
+                if let date = await ExifReader.shared.readExif(from: url)?.dateTimeOriginal {
+                    return date
                 }
                 return try? FileManager.default.attributesOfItem(atPath: url.path)[.creationDate]
                     as? Date
@@ -541,15 +541,13 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     private var filesSignature: Int = 0
 
     private func getDate(for url: URL) async -> Date? {
-        if let metadata = await ExifReader.shared.readExif(from: url) {
-            return metadata.dateTimeOriginal
+        if let date = await ExifReader.shared.readExif(from: url)?.dateTimeOriginal {
+            return date
         }
         return try? FileManager.default.attributesOfItem(atPath: url.path)[.creationDate] as? Date
     }
 
     private let fileSystemService = FileSystemService.shared
-    private let mediaRepository = MediaRepository()
-    private let collectionRepository = CollectionRepository()
 
     func loadRootFolders() async {
         // Source: Volumes + Standard Folders
@@ -771,6 +769,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         let eventSplitGap = self.eventSplitGap
         let addToCatalog = self.addToCatalog
         let selectedCatalog = self.selectedCatalog
+        let dayFormat = self.dateFormat
 
         Task.detached(priority: .userInitiated) {
             let total = Double(filesToCopy.count)
@@ -793,154 +792,84 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                 exifData = await ExifReader.shared.readExifBatch(from: imageURLs)
             }
 
-            // Helper to get date (using batch cache)
-            func getDate(for file: FileItem) async -> Date? {
-                if let meta = exifData[file.url], let dt = meta.dateTimeOriginal {
-                    return dt
-                }
-                // Fallback to FileItem creationDate (Fastest)
-                if let creation = file.creationDate {
-                    return creation
-                }
-                // Last resort: Disk read
-                return try? FileManager.default.attributesOfItem(atPath: file.url.path)[
-                    .creationDate] as? Date
+            // 撮影日時（EXIF）→ ファイルの作成日時の順で使う。どちらも無ければ「日付不明」にまとめる。
+            func getDate(for file: FileItem) -> Date? {
+                if let date = exifData[file.url]?.dateTimeOriginal { return date }
+                if let creation = file.creationDate { return creation }
+                return try? FileManager.default.attributesOfItem(atPath: file.url.path)[.creationDate] as? Date
             }
 
-            // If splitting events OR organizing by date, we need dates
-            var filesWithDates: [(FileItem, Date)] = []
+            let events: [(folderName: String, files: [FileItem])]
             if organizeByDate {
                 await MainActor.run { self.statusMessage = "Analyzing dates..." }
-                for file in filesToCopy {
-                    if let date = await getDate(for: file) {
-                        filesWithDates.append((file, date))
-                    } else {
-                        filesWithDates.append((file, Date.distantPast))
-                    }
-                }
-            }
-
-            // Group files into events
-            var events: [(folderName: String, files: [FileItem])] = []
-
-            if organizeByDate {
-                if splitEvents {
-                    // Sort by date
-                    filesWithDates.sort { $0.1 < $1.1 }
-
-                    var currentEventFiles: [FileItem] = []
-                    var eventStartDate: Date? = nil
-                    var lastDate: Date? = nil
-
-                    for (file, date) in filesWithDates {
-                        if let last = lastDate {
-                            let diff = date.timeIntervalSince(last)
-                            if diff > Double(eventSplitGap * 60) {  // Gap > eventSplitGap minutes -> New Event
-                                // Close current event
-                                if let start = eventStartDate {
-                                    let formatter = DateFormatter()
-                                    formatter.dateFormat = "yyyy-MM-dd_HHmm"
-                                    let folderName = formatter.string(from: start)
-                                    events.append((folderName, currentEventFiles))
-                                }
-                                currentEventFiles = []
-                                eventStartDate = date
-                            }
-                        } else {
-                            eventStartDate = date
-                        }
-
-                        currentEventFiles.append(file)
-                        lastDate = date
-                    }
-
-                    // Close last event
-                    if let start = eventStartDate, !currentEventFiles.isEmpty {
-                        let formatter = DateFormatter()
-                        formatter.dateFormat = "yyyy-MM-dd_HHmm"
-                        let folderName = formatter.string(from: start)
-                        events.append((folderName, currentEventFiles))
-                    }
-
-                } else {
-                    // Just group by YYYY-MM-DD
-                    var dateGroups: [String: [FileItem]] = [:]
-                    let formatter = DateFormatter()
-                    formatter.dateFormat = "yyyy-MM-dd"
-
-                    for (file, date) in filesWithDates {
-                        let key = formatter.string(from: date)
-                        dateGroups[key, default: []].append(file)
-                    }
-
-                    // Sort keys to ensure deterministic order
-                    let sortedKeys = dateGroups.keys.sorted()
-                    for key in sortedKeys {
-                        if let files = dateGroups[key] {
-                            events.append((key, files))
-                        }
-                    }
-                }
+                events = AdvancedCopyPlanner.groups(
+                    for: filesToCopy.map { ($0, getDate(for: $0)) }, splitEvents: splitEvents,
+                    gapMinutes: eventSplitGap, dayFormat: dayFormat)
             } else {
-                // No grouping
-                events.append(("", filesToCopy))
+                events = [("", filesToCopy)]
             }
 
-            // Process Events
+            var skipped = 0
+            var failures: [String] = []
             for event in events {
-                let folderName = event.folderName
                 let targetFolder =
-                    folderName.isEmpty ? destURL : destURL.appendingPathComponent(folderName)
-
-                if !folderName.isEmpty {
-                    try? FileManager.default.createDirectory(
-                        at: targetFolder, withIntermediateDirectories: true)
+                    event.folderName.isEmpty ? destURL : destURL.appendingPathComponent(event.folderName)
+                do {
+                    try FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+                } catch {
+                    // フォルダを作れなければ、その中に入れる全ファイルを失敗として数える。
+                    failures += event.files.map { "\($0.url.lastPathComponent): \(error.localizedDescription)" }
+                    current += Double(event.files.count)
+                    continue
                 }
 
                 for file in event.files {
-                    let destFile = targetFolder.appendingPathComponent(file.url.lastPathComponent)
-
-                    do {
-                        if FileManager.default.fileExists(atPath: destFile.path) {
-                            print("File exists, skipping: \(destFile.path)")
-                        } else {
-                            try FileManager.default.copyItem(at: file.url, to: destFile)
-                            copiedURLs.append(destFile)
-                        }
-                    } catch {
-                        print("Copy failed for \(file.url): \(error)")
+                    switch AdvancedCopyPlanner.copy(file.url, into: targetFolder) {
+                    case .copied(let url): copiedURLs.append(url)
+                    case .alreadyPresent: skipped += 1
+                    case .failed(let reason):
+                        failures.append(reason)
+                        Logger.shared.log("AdvancedCopy: copy failed: \(reason)")
                     }
-
                     current += 1
 
                     // Throttle updates to avoid flooding Main Thread (max 10 updates/sec)
                     let now = Date()
                     if now.timeIntervalSince(lastUpdate) > 0.1 || current == total {
                         let progress = current / total
-                        await MainActor.run {
-                            self.copyProgress = progress
-                        }
+                        await MainActor.run { self.copyProgress = progress }
                         lastUpdate = now
                     }
                 }
             }
 
             // Add to Catalog if requested
+            var catalogError: String?
             if addToCatalog, let catalog = selectedCatalog, !copiedURLs.isEmpty {
-                await MainActor.run {
-                    self.statusMessage = "Adding to Catalog..."
+                await MainActor.run { self.statusMessage = "Adding to Catalog..." }
+                do {
+                    _ = try await MediaRepository().importMediaItems(from: copiedURLs, to: catalog.objectID)
+                } catch {
+                    catalogError = error.localizedDescription
+                    Logger.shared.log("AdvancedCopy: catalog import failed: \(error)")
                 }
-                let catalogID = catalog.objectID
-                let repository = MediaRepository()  // Create new instance for background task
-                _ = try? await repository.importMediaItems(from: copiedURLs, to: catalogID)
             }
 
-            let finalCopiedURLs = copiedURLs // Capture as immutable
+            var summary = "Copy complete. \(copiedURLs.count) files copied."
+            if skipped > 0 { summary += " \(skipped) already in the destination (skipped)." }
+            let failureCount = failures.count
+            let failureList = failures
+            if failureCount > 0 { summary += " \(failureCount) FAILED — do not erase the card." }
+            if let catalogError { summary += " Adding to the catalog failed: \(catalogError)" }
+            let finalSummary = summary
             await MainActor.run {
                 self.isCopying = false
                 self.copyProgress = 1.0
-                self.statusMessage = "Copy complete. \(finalCopiedURLs.count) files copied."
-                Logger.shared.log("AdvancedCopyViewModel: Copy complete.")
+                self.statusMessage = finalSummary
+                Logger.shared.log("AdvancedCopyViewModel: \(finalSummary)")
+                if failureCount > 0 || catalogError != nil {
+                    self.presentCopyProblems(summary: finalSummary, failures: failureList)
+                }
 
                 // Refresh destination tree to show new folders
                 if let dest = self.selectedDestinationFolder {
@@ -953,6 +882,20 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                 NotificationCenter.default.post(name: .refreshAll, object: nil)
             }
         }
+    }
+
+    /// コピーできなかったファイルがあれば、必ず目に入るように知らせる（カードを消す前に気づけるように）。
+    private func presentCopyProblems(summary: String, failures: [String]) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "コピーできなかったファイルがあります"
+        var text = summary
+        if !failures.isEmpty {
+            text += "\n\n" + failures.prefix(15).joined(separator: "\n")
+            if failures.count > 15 { text += "\n…ほか \(failures.count - 15) 件" }
+        }
+        alert.informativeText = text
+        alert.runModal()
     }
 
     private func refreshDestinationTree(at url: URL) {
