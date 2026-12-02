@@ -1,7 +1,15 @@
 # SwiftViewer ステータス
 
-- バージョン **2.92**（ブランチ `appkit-sidebar-split`。main は 2.89）。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.93**（ブランチ `appkit-sidebar-split`。main は 2.89）。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## グリッドでクリック選択できない不具合の修正（2026-12-02、ブランチ `appkit-sidebar-split`、2.93）
+
+- 症状：試用版 2.92 で画像をクリックしても選択できない。
+- 原因：2.91 で入れた AppKit のグリッドでは、クリックを一覧で受けるためにセルのビューの `hitTest` を nil にしていた。`NSCollectionView.indexPathForItem(at:)` はセルのビューに当たり判定を問い合わせるため、常に nil を返し、選択の処理まで届いていなかった。2.92 の GPU 描画の変更とは関係なく、2.91 から起きていた。既存のテストは選択処理を直接呼んでいたため、見逃していた。
+- 修正：クリック位置の項目を、表示中のセルの枠から求めるようにした（`MediaCollectionNSView.itemIndex(at:)`）。右クリックメニューとドラッグの開始も同じ判定を使う。
+- 回帰テスト（`MediaCollectionMouseTests`）：ウインドウに実際のマウスイベントを送り、クリック・⌘クリック・⇧クリックで選択されることと、右クリックでその項目のメニューが出ることを確認する。全体テスト380件で失敗0件、21件スキップ。
+- 試用版は `~/Prototype/sidebar-bench-20261202/trial-2.93/SwiftViewer.app`。
 
 ## 開閉の高速化と見えていないサムネイルの先行作成（2026-12-02、ブランチ `appkit-sidebar-split`、2.92）
 

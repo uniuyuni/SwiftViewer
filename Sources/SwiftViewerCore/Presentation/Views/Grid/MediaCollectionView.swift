@@ -353,8 +353,17 @@ final class MediaCollectionNSView: NSCollectionView {
 
     private var isGrid: Bool { MainActor.assumeIsolated { interaction?.mode == .grid } }
 
+    /// クリック位置の項目。セルのビューはクリックを受けない（hitTest が nil）ため、
+    /// `indexPathForItem(at:)` は使えない。表示中のセルの枠から求める。
+    func itemIndex(at point: NSPoint) -> Int? {
+        for indexPath in indexPathsForVisibleItems() {
+            if let item = item(at: indexPath), item.view.frame.contains(point) { return indexPath.item }
+        }
+        return nil
+    }
+
     private func index(for event: NSEvent) -> Int? {
-        indexPathForItem(at: convert(event.locationInWindow, from: nil))?.item
+        itemIndex(at: convert(event.locationInWindow, from: nil))
     }
 
     override func mouseDown(with event: NSEvent) {
