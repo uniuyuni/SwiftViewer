@@ -132,7 +132,6 @@ struct MediaListHeader: View {
 struct MediaListRow: View {
     let item: FileItem
     let metadata: ExifMetadata?
-    let viewport: CGSize
 
     var body: some View {
         MediaListLine { column in
@@ -140,7 +139,7 @@ struct MediaListRow: View {
             case .thumbnail:
                 AsyncThumbnailView(url: item.url, size: CGSize(width: 28, height: 28),
                                    id: item.uuid, orientation: item.orientation,
-                                   revision: item.modificationDate, viewport: viewport)
+                                   revision: item.modificationDate, limitsToViewport: true)
                     .accessibilityHidden(true)
             case .name:
                 Text(item.name).truncationMode(.middle).help(item.name)

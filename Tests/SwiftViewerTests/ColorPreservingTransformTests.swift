@@ -115,7 +115,41 @@ final class ColorPreservingTransformTests: XCTestCase {
         XCTAssertEqual(ColorPreservingContext.colorSpace(for: image).name, CGColorSpace.sRGB)
     }
 
+    // MARK: - 一覧のサムネイル保持（CGImage）
+
+    func testThumbnailDisplayImageKeepsProfileDepthAndPixels() throws {
+        for name in Self.wideSpaces {
+            for depth in [8, 16] {
+                let source = try embeddedTIFF(gradient(width: 6, height: 4, space: name, depth: depth))
+                let label = "\(name) \(depth)bit"
+                // 生成済みサムネイル（CGImage を包んだ NSImage）
+                let wrapped = try XCTUnwrap(AsyncThumbnailView.displayImage(from: wrap(source)), label)
+                // ファイルから直接読んだ NSImage（フォールバック経路）
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).tiff")
+                defer { try? FileManager.default.removeItem(at: url) }
+                try tiffData(source).write(to: url)
+                let loaded = try XCTUnwrap(NSImage(contentsOf: url))
+                let fromFile = try XCTUnwrap(AsyncThumbnailView.displayImage(from: loaded), label)
+                for (path, image) in [("wrapped", wrapped), ("file", fromFile)] {
+                    let context = "\(label) \(path)"
+                    assertSameColorSpace(image, source, context)
+                    XCTAssertEqual(image.bitsPerComponent, depth, context)
+                    assertEqual(pixels(image), pixels(source), tolerance: tolerance(depth), context)
+                }
+            }
+        }
+    }
+
     // MARK: - 補助
+
+    private func tiffData(_ image: CGImage) throws -> Data {
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(
+            data, UTType.tiff.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        return data as Data
+    }
 
     private func tolerance(_ depth: Int) -> Float {
         depth > 8 ? 2.0 / 65535.0 : 0.6 / 255.0
