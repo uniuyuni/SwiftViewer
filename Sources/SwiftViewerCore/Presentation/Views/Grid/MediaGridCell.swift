@@ -5,6 +5,8 @@ struct MediaGridCellState: Equatable {
     var name: String
     var thumbnailSize: CGFloat
     var isSelected: Bool
+    /// カレント（詳細ペインの画像・キー操作と範囲選択の基準）。
+    var isCurrent: Bool = false
     var showsOverlay: Bool
     var colorLabel: NSColor?
     var flagStatus: Int
@@ -22,7 +24,7 @@ final class MediaGridCellView: NSView {
             guard state != oldValue else { return }
             // ファイル名・選択枠が変わるときだけ本体を描き直す（印だけの変化は重ねたビューで描く）。
             if state?.name != oldValue?.name || state?.isSelected != oldValue?.isSelected
-                || state?.thumbnailSize != oldValue?.thumbnailSize {
+                || state?.isCurrent != oldValue?.isCurrent || state?.thumbnailSize != oldValue?.thumbnailSize {
                 needsDisplay = true
             }
             overlayView.state = state
@@ -96,6 +98,13 @@ final class MediaGridCellView: NSView {
         if state.isSelected {
             NSColor.controlAccentColor.withAlphaComponent(0.2).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        }
+        if state.isCurrent {
+            // 選択の背景とは別に、カレントを枠線で示す（アクセントカラーなのでライト・ダーク両方で見える）。
+            NSColor.controlAccentColor.setStroke()
+            let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7)
+            border.lineWidth = 2
+            border.stroke()
         }
         let frame = thumbnailRect(in: bounds)
         if showsPlaceholderSymbol {

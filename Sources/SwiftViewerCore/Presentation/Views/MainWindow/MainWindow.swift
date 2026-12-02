@@ -6,7 +6,32 @@ public struct MainWindow: View {
 
 
     
+    /// このビューを表示しているウインドウ（キー監視で、他のウインドウの入力を扱わないため）。
+    private final class WindowRef { weak var window: NSWindow? }
+    @State private var windowRef = WindowRef()
+
     public init() {}
+
+    /// 矢印キーで一覧のカーソルを動かす。⇧・⌘付きは移動先を⇧クリック・⌘クリックしたのと同じ
+    /// （⇧と⌘が同時なら⇧）。⌥・⌃付きは扱わない。扱ったら true。
+    /// 検索欄などに文字を入力中は、左右キーを文字の移動に残す（上下キーと、空の欄での左右キーは一覧で扱う）。
+    static func handleArrowKey(_ event: NSEvent, viewModel: MainViewModel) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.option, .control]).isEmpty else { return false }
+        if let text = event.window?.firstResponder as? NSText, !text.string.isEmpty,
+           event.keyCode == 123 || event.keyCode == 124 {
+            return false
+        }
+        let modifier = MainViewModel.SelectionModifier(event.modifierFlags)
+        switch event.keyCode {
+        case 123: viewModel.moveLeft(modifier)
+        case 124: viewModel.moveRight(modifier)
+        case 125: viewModel.moveDown(modifier)
+        case 126: viewModel.moveUp(modifier)
+        default: return false
+        }
+        return true
+    }
     
     public var body: some View {
         mainContent
@@ -16,6 +41,7 @@ public struct MainWindow: View {
             // 別の表示プロファイルの画面へ移ったときに、移動先の色で再描画する。
             .background(WindowAccessor { window in
                 window?.displaysWhenScreenProfileChanges = true
+                windowRef.window = window
             })
             // Global Quick Look Shortcut
             .background(
@@ -58,6 +84,12 @@ public struct MainWindow: View {
                         }
                     }
                     
+                    // 一覧の矢印キー（修飾なし・⇧・⌘）。このウインドウのキー入力だけを扱う。
+                    if !viewModel.isFullScreen, event.window === windowRef.window,
+                       Self.handleArrowKey(event, viewModel: viewModel) {
+                        return nil
+                    }
+
                     if event.keyCode == 49 { // Space
                         // Avoid interfering with text editing
                         if let _ = NSApp.keyWindow?.firstResponder as? NSTextView {
@@ -197,13 +229,7 @@ public struct MainWindow: View {
         }
         .keyboardShortcut("r", modifiers: .command)
         
-        Button("") { viewModel.selectNext() }
-            .keyboardShortcut(.rightArrow, modifiers: [])
-            .hidden()
-        
-        Button("") { viewModel.selectPrevious() }
-            .keyboardShortcut(.leftArrow, modifiers: [])
-            .hidden()
+        // 左右キーは一覧（GridView の ArrowKeyCommands）で扱う。
             
         Button("Select All") { viewModel.selectAll() }
             .keyboardShortcut("a", modifiers: .command)

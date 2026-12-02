@@ -13,35 +13,7 @@ struct GridView: View {
     var body: some View {
         GridViewContent(viewModel: viewModel, showsList: showMediaAsList)
         .frame(minWidth: 400)
-        // Keyboard handling at root level
-        .background(
-            Button("") {
-                viewModel.moveUp()
-            }
-            .keyboardShortcut(.upArrow, modifiers: [])
-            .hidden()
-        )
-        .background(
-            Button("") {
-                viewModel.moveDown()
-            }
-            .keyboardShortcut(.downArrow, modifiers: [])
-            .hidden()
-        )
-        .background(
-            Button("") {
-                viewModel.moveLeft()
-            }
-            .keyboardShortcut(.leftArrow, modifiers: [])
-            .hidden()
-        )
-        .background(
-            Button("") {
-                viewModel.moveRight()
-            }
-            .keyboardShortcut(.rightArrow, modifiers: [])
-            .hidden()
-        )
+        // 矢印キー（修飾なし・⇧・⌘）は MainWindow のキー監視（`MainWindow.handleArrowKey`）で扱う。
         .toolbar {
             toolbarContent
         }
@@ -202,17 +174,17 @@ struct GridItemWrapper<Content: View>: View {
         content()
         .contentShape(Rectangle())
         .onTapGesture {
-            let modifiers = NSEvent.modifierFlags
-            if modifiers.contains(.command) {
-                viewModel.toggleSelection(item)
-            } else if modifiers.contains(.shift) {
-                viewModel.selectRange(to: item)
-            } else {
-                viewModel.selectFile(item, autoScroll: false)
-            }
+            // マウスでの選択では表示位置を動かさない。⇧と⌘が同時なら⇧を優先する。
+            viewModel.select(item, modifier: .init(NSEvent.modifierFlags), autoScroll: false)
         }
         .background(viewModel.selectedFiles.contains(item) ? Color.accentColor.opacity(0.2) : Color.clear)
         .cornerRadius(8)
+        // カレント（詳細ペインの画像・キー操作と範囲選択の基準）を枠線で示す。
+        .overlay {
+            if viewModel.currentFile?.id == item.id {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 2)
+            }
+        }
         .contextMenu {
             let targetItems = viewModel.selectedFiles.contains(item) ? Array(viewModel.selectedFiles) : [item]
             

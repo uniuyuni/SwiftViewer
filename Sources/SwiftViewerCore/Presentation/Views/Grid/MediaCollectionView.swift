@@ -182,6 +182,7 @@ struct MediaCollectionView: NSViewRepresentable {
                 name: item.name,
                 thumbnailSize: thumbnailSize,
                 isSelected: viewModel.selectedFiles.contains(item),
+                isCurrent: viewModel.currentFile?.id == item.id,
                 showsOverlay: !(viewModel.isPhotosMode && isRaw),
                 colorLabel: colorName.flatMap(Self.labelColor),
                 flagStatus: metadata?.flagStatus ?? Int(item.flagStatus ?? 0),
@@ -209,13 +210,7 @@ struct MediaCollectionView: NSViewRepresentable {
         func select(index: Int, modifiers: NSEvent.ModifierFlags) {
             guard let item = item(at: index) else { return }
             // マウスでの選択では表示位置を動かさない（自動スクロールはキー操作のときだけ）。
-            if modifiers.contains(.command) {
-                viewModel.selectFile(item, toggle: true, autoScroll: false)
-            } else if modifiers.contains(.shift) {
-                viewModel.selectFile(item, extend: true, autoScroll: false)
-            } else {
-                viewModel.selectFile(item, autoScroll: false)
-            }
+            viewModel.select(item, modifier: .init(modifiers), autoScroll: false)
         }
 
         func dragURLs(startingAt index: Int) -> [URL] {
@@ -386,6 +381,8 @@ final class MediaCollectionNSView: NSCollectionView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        // 一覧をクリックしたら、検索欄などの入力を終えて、矢印キーを一覧の操作に使う。
+        if window?.firstResponder is NSText { window?.makeFirstResponder(nil) }
         guard isGrid else { return super.mouseDown(with: event) }
         pressedIndex = index(for: event)
         pressLocation = event.locationInWindow
