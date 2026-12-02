@@ -24,7 +24,35 @@ public class MainViewModel: ObservableObject {
 
     @Published var fileItems: [FileItem] = []
     @Published var allFiles: [FileItem] = []  // Store all files in current folder/catalog before filtering
-    @Published var selectedFiles: Set<FileItem> = []
+    @Published var selectedFiles: Set<FileItem> = [] {
+        didSet {
+            // 選択操作（selectFile）以外で選択が変わったら（全選択・フォルダ切り替えなど）、
+            // それを確定済みの選択として、範囲選択の起点をカレントに合わせる。
+            guard !isApplyingSelection else { return }
+            selectionBase = selectedFiles
+            selectionAnchor = currentFile
+            selectionMode = .add
+        }
+    }
+
+    /// 範囲選択（⇧）のモード。起点を選んだ（⌘で足した）なら追加、外したなら解除。
+    enum SelectionMode { case add, remove }
+    /// 選択操作の修飾。⇧と⌘が同時なら⇧を優先する。
+    enum SelectionModifier {
+        case none, extend, toggle
+
+        init(_ flags: NSEvent.ModifierFlags) {
+            if flags.contains(.shift) { self = .extend }
+            else if flags.contains(.command) { self = .toggle }
+            else { self = .none }
+        }
+    }
+    /// 確定済みの選択（⇧の範囲を除いた部分）。
+    private(set) var selectionBase: Set<FileItem> = []
+    /// 範囲選択の起点。
+    private(set) var selectionAnchor: FileItem?
+    private(set) var selectionMode: SelectionMode = .add
+    private var isApplyingSelection = false
     @Published var currentFile: FileItem? {  // The most recently selected item (for DetailView)
         didSet {
             if let url = currentFile?.url {
@@ -33,12 +61,12 @@ public class MainViewModel: ObservableObject {
         }
     }
     // thumbnailSize is declared later with default value logic
-    @Published var columnVisibility: NavigationSplitViewVisibility = .all {
-        didSet {
-            if let data = try? JSONEncoder().encode(columnVisibility) {
-                UserDefaults.standard.set(data, forKey: "columnVisibility")
-            }
-        }
+    /// サイドバーの表示状態。開閉のたびに ViewModel 全体の変更通知を出すと、サイドバーのツリーや
+    /// 一覧など ViewModel を観測する全ビューが再評価されるため、別の小さなオブジェクトで通知する。
+    let paneState = PaneLayoutState()
+    var columnVisibility: NavigationSplitViewVisibility {
+        get { paneState.columnVisibility }
+        set { paneState.columnVisibility = newValue }
     }
     private let fileSystemService = FileSystemService.shared
     private var cancellables = Set<AnyCancellable>()
@@ -172,6 +200,11 @@ public class MainViewModel: ObservableObject {
         newWindow.makeKeyAndOrderFront(nil)
         
         self.subWindow = newWindow
+    }
+
+    /// サイドバーの表示・非表示を切り替える（アニメーションは分割ビュー側が行う）。
+    func toggleSidebar() {
+        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
     }
 
     func toggleInspector() {
@@ -2648,7 +2681,7 @@ public class MainViewModel: ObservableObject {
     /// 上下キーで移動する列数。表示には使わないため、変更を通知しない（幅の変化で全ビューを再評価しない）。
     var gridColumnsCount: Int = 1
 
-    func moveSelection(offset: Int) {
+    func moveSelection(offset: Int, modifier: SelectionModifier = .none) {
         isAutoScrollEnabled = true
         guard !fileItems.isEmpty else { return }
 
@@ -2664,54 +2697,77 @@ public class MainViewModel: ObservableObject {
         newIndex = max(0, min(newIndex, fileItems.count - 1))
 
         let newItem = fileItems[newIndex]
-        selectFile(newItem)
+        // ⇧・⌘付きの矢印キーは、移動先を⇧クリック・⌘クリックしたのと同じ。
+        select(newItem, modifier: modifier)
     }
 
-    func moveUp() {
-        moveSelection(offset: -gridColumnsCount)
+    func moveUp(_ modifier: SelectionModifier = .none) {
+        moveSelection(offset: -gridColumnsCount, modifier: modifier)
     }
 
-    func moveDown() {
-        moveSelection(offset: gridColumnsCount)
+    func moveDown(_ modifier: SelectionModifier = .none) {
+        moveSelection(offset: gridColumnsCount, modifier: modifier)
     }
 
-    func moveLeft() {
-        moveSelection(offset: -1)
+    func moveLeft(_ modifier: SelectionModifier = .none) {
+        moveSelection(offset: -1, modifier: modifier)
     }
 
-    func moveRight() {
-        moveSelection(offset: 1)
+    func moveRight(_ modifier: SelectionModifier = .none) {
+        moveSelection(offset: 1, modifier: modifier)
     }
 
     func selectFile(
         _ item: FileItem, toggle: Bool = false, extend: Bool = false, autoScroll: Bool = true
     ) {
+        select(item, modifier: extend ? .extend : (toggle ? .toggle : .none), autoScroll: autoScroll)
+    }
+
+    /// 選択の規則（クリック・矢印キー共通）。
+    /// - 修飾なし：その1枚だけを選び、起点もそこにする。
+    /// - ⌘：今の選択を確定し、対象を足す（選択済みなら外す）。起点は対象、モードは足した／外したで決まる。
+    /// - ⇧：起点から対象までの範囲を、確定済みの選択に足す（解除モードなら外す）。範囲は毎回置き換えるので、
+    ///   戻れば縮む。確定済みの選択と起点は変えない。
+    /// いずれもカレントは対象になる（⌘で外した画像でも、詳細ペインはその画像のまま）。
+    func select(_ item: FileItem, modifier: SelectionModifier, autoScroll: Bool = true) {
         isAutoScrollEnabled = autoScroll
-        if extend, let current = currentFile, let currentIndex = fileItems.firstIndex(of: current),
-            let newIndex = fileItems.firstIndex(of: item)
-        {
-            // Range selection
-            let start = min(currentIndex, newIndex)
-            let end = max(currentIndex, newIndex)
-            let range = fileItems[start...end]
-            selectedFiles.formUnion(range)
-            currentFile = item
-        } else if toggle {
-            // Toggle selection
-            if selectedFiles.contains(item) {
-                selectedFiles.remove(item)
-                if currentFile == item {
-                    currentFile = selectedFiles.first  // Fallback
-                }
-            } else {
-                selectedFiles.insert(item)
-                currentFile = item
-            }
-        } else {
-            // Single selection
+        isApplyingSelection = true
+        defer { isApplyingSelection = false }
+        switch modifier {
+        case .none:
+            selectionBase = [item]
+            selectionAnchor = item
+            selectionMode = .add
             selectedFiles = [item]
-            currentFile = item
+        case .toggle:
+            var base = selectedFiles
+            if base.contains(item) {
+                base.remove(item)
+                selectionMode = .remove
+            } else {
+                base.insert(item)
+                selectionMode = .add
+            }
+            selectionBase = base
+            selectionAnchor = item
+            selectedFiles = base
+        case .extend:
+            let anchor = selectionAnchor.flatMap { anchor in fileItems.contains(anchor) ? anchor : nil }
+                ?? currentFile ?? item
+            if selectionAnchor != anchor {
+                selectionAnchor = anchor
+                selectionBase = selectedFiles
+                selectionMode = .add
+            }
+            guard let from = fileItems.firstIndex(of: anchor), let to = fileItems.firstIndex(of: item) else {
+                selectedFiles = selectionBase.union([item])
+                break
+            }
+            let range = Set(fileItems[min(from, to)...max(from, to)])
+            selectedFiles = selectionMode == .add
+                ? selectionBase.union(range) : selectionBase.subtracting(range)
         }
+        currentFile = item
     }
 
     func toggleSelection(_ item: FileItem) {
@@ -4386,4 +4442,16 @@ public class MainViewModel: ObservableObject {
         }
     }
 
+}
+
+/// 分割の表示状態（サイドバーの開閉）。観測するのは分割の配置とツールバーだけ。
+@MainActor
+final class PaneLayoutState: ObservableObject {
+    @Published var columnVisibility: NavigationSplitViewVisibility = .all {
+        didSet {
+            if let data = try? JSONEncoder().encode(columnVisibility) {
+                UserDefaults.standard.set(data, forKey: "columnVisibility")
+            }
+        }
+    }
 }

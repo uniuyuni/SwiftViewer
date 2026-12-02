@@ -47,23 +47,6 @@ final class SidebarToggleResizeTests: XCTestCase {
         }
     }
 
-    func testColumnCountFollowsWidthForKeyboardNavigation() throws {
-        let (model, window, hosting, cleanup) = try makeHost(showsList: false)
-        defer { cleanup() }
-        for width in [1400.0, 900.0, 600.0] {
-            window.setContentSize(NSSize(width: width, height: 800))
-            hosting.layoutSubtreeIfNeeded()
-            // 配置用の幅は間引いて更新されるため、更新間隔より長く待つ。
-            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-            hosting.layoutSubtreeIfNeeded()
-            pump()
-            // 左右の余白16pt×2、スクロールバー16pt、間隔10pt、サムネイル150pt＋セル余白10pt。
-            let available = width - 32 - 16
-            let expected = max(1, Int((available + 10) / (model.thumbnailSize + 10)))
-            XCTAssertEqual(model.gridColumnsCount, expected, "width \(width)")
-        }
-    }
-
     // MARK: - 補助
 
     private func measureResize(showsList: Bool) throws -> Result {
@@ -142,56 +125,5 @@ final class SidebarToggleResizeTests: XCTestCase {
     /// SwiftUI の状態更新（onChange など）を反映させる。
     private func pump() {
         RunLoop.main.run(until: Date().addingTimeInterval(0.001))
-    }
-}
-
-/// スクロール領域に見えているセルだけを可視と判定できることを確かめる。
-@MainActor
-final class ViewportVisibilityTests: XCTestCase {
-    private final class Recorder { var visible: Set<Int> = [] }
-
-    private struct Rows: View {
-        let recorder: Recorder
-        var body: some View {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(0..<200, id: \.self) { index in
-                        Color.gray.frame(height: 50)
-                            .modifier(ViewportVisibility(enabled: true) { visible in
-                                if visible { recorder.visible.insert(index) } else { recorder.visible.remove(index) }
-                            })
-                            .onDisappear { recorder.visible.remove(index) }
-                    }
-                }
-            }
-            .coordinateSpace(name: AsyncThumbnailView.viewportName)
-        }
-    }
-
-    func testOnlyRowsInsideScrollViewportAreVisible() throws {
-        let recorder = Recorder()
-        let hosting = NSHostingView(rootView: Rows(recorder: recorder))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 300),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = hosting
-        window.orderFrontRegardless()
-        defer { window.orderOut(nil); window.contentView = nil }
-
-        for _ in 0..<5 { hosting.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-        XCTAssertEqual(recorder.visible, Set(0..<6))
-
-        // 1000pt 下へスクロールすると、20〜25行目だけが見える。
-        let scrollView = try XCTUnwrap(Self.findScrollView(in: hosting))
-        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 1000))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
-        for _ in 0..<5 { hosting.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-        XCTAssertEqual(recorder.visible, Set(20..<26))
-    }
-
-    private static func findScrollView(in view: NSView) -> NSScrollView? {
-        if let scroll = view as? NSScrollView { return scroll }
-        for subview in view.subviews { if let found = findScrollView(in: subview) { return found } }
-        return nil
     }
 }

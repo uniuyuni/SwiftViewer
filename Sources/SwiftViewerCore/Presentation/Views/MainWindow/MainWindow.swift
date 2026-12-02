@@ -4,12 +4,34 @@ public struct MainWindow: View {
     @StateObject private var viewModel = MainViewModel()
     @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
 
-    private var showsOnlyFiles: Bool {
-        filesOnlyWithSidebar && !viewModel.isFullScreen && viewModel.columnVisibility != .detailOnly
-    }
 
     
+    /// このビューを表示しているウインドウ（キー監視で、他のウインドウの入力を扱わないため）。
+    private final class WindowRef { weak var window: NSWindow? }
+    @State private var windowRef = WindowRef()
+
     public init() {}
+
+    /// 矢印キーで一覧のカーソルを動かす。⇧・⌘付きは移動先を⇧クリック・⌘クリックしたのと同じ
+    /// （⇧と⌘が同時なら⇧）。⌥・⌃付きは扱わない。扱ったら true。
+    /// 検索欄などに文字を入力中は、左右キーを文字の移動に残す（上下キーと、空の欄での左右キーは一覧で扱う）。
+    static func handleArrowKey(_ event: NSEvent, viewModel: MainViewModel) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.option, .control]).isEmpty else { return false }
+        if let text = event.window?.firstResponder as? NSText, !text.string.isEmpty,
+           event.keyCode == 123 || event.keyCode == 124 {
+            return false
+        }
+        let modifier = MainViewModel.SelectionModifier(event.modifierFlags)
+        switch event.keyCode {
+        case 123: viewModel.moveLeft(modifier)
+        case 124: viewModel.moveRight(modifier)
+        case 125: viewModel.moveDown(modifier)
+        case 126: viewModel.moveUp(modifier)
+        default: return false
+        }
+        return true
+    }
     
     public var body: some View {
         mainContent
@@ -19,6 +41,7 @@ public struct MainWindow: View {
             // 別の表示プロファイルの画面へ移ったときに、移動先の色で再描画する。
             .background(WindowAccessor { window in
                 window?.displaysWhenScreenProfileChanges = true
+                windowRef.window = window
             })
             // Global Quick Look Shortcut
             .background(
@@ -61,6 +84,12 @@ public struct MainWindow: View {
                         }
                     }
                     
+                    // 一覧の矢印キー（修飾なし・⇧・⌘）。このウインドウのキー入力だけを扱う。
+                    if !viewModel.isFullScreen, event.window === windowRef.window,
+                       Self.handleArrowKey(event, viewModel: viewModel) {
+                        return nil
+                    }
+
                     if event.keyCode == 49 { // Space
                         // Avoid interfering with text editing
                         if let _ = NSApp.keyWindow?.firstResponder as? NSTextView {
@@ -118,10 +147,19 @@ public struct MainWindow: View {
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
+                        // 以前は NavigationSplitView が自動で置いていたサイドバーの切り替えボタン。
+                        Button(action: { viewModel.toggleSidebar() }) {
+                            ToolbarActionLabel("Sidebar", systemImage: "sidebar.left", mode: mode)
+                        }
+                        .disabled(viewModel.isFullScreen)
+                    }
+                }
+                ToolbarItem(placement: .navigation) {
+                    ToolbarControl { mode in
                         Button(action: { viewModel.toggleInspector() }) {
                             ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
                         }
-                        .disabled(showsOnlyFiles)
+                        .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }
                 }
                 ToolbarItem(placement: .navigation) {
@@ -129,7 +167,7 @@ public struct MainWindow: View {
                         Button(action: { viewModel.isPreviewVisible.toggle() }) {
                             ToolbarActionLabel("Preview", systemImage: "eye", mode: mode)
                         }
-                        .disabled(showsOnlyFiles)
+                        .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }
                 }
             }
@@ -158,7 +196,7 @@ public struct MainWindow: View {
     
 
     private var splitView: some View {
-        MainSplitContent(viewModel: viewModel, showsOnlyFiles: showsOnlyFiles)
+        MainSplitContent(viewModel: viewModel, pane: viewModel.paneState)
     }
 
     @ViewBuilder
@@ -191,13 +229,7 @@ public struct MainWindow: View {
         }
         .keyboardShortcut("r", modifiers: .command)
         
-        Button("") { viewModel.selectNext() }
-            .keyboardShortcut(.rightArrow, modifiers: [])
-            .hidden()
-        
-        Button("") { viewModel.selectPrevious() }
-            .keyboardShortcut(.leftArrow, modifiers: [])
-            .hidden()
+        // 左右キーは一覧（GridView の ArrowKeyCommands）で扱う。
             
         Button("Select All") { viewModel.selectAll() }
             .keyboardShortcut("a", modifiers: .command)
@@ -399,20 +431,41 @@ struct MainWindowAlerts: ViewModifier {
 /// サイドバーとファイル一覧・詳細・インスペクターの配置。
 struct MainSplitContent: View {
     @ObservedObject var viewModel: MainViewModel
-    let showsOnlyFiles: Bool
+    @ObservedObject var pane: PaneLayoutState
+    @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
+
+    private var showsOnlyFiles: Bool {
+        Self.showsOnlyFiles(filesOnlyWithSidebar: filesOnlyWithSidebar, viewModel: viewModel)
+    }
+
+    /// 「左ペイン表示中はファイル一覧のみ」で、詳細やインスペクターを隠すかどうか。
+    static func showsOnlyFiles(filesOnlyWithSidebar: Bool, viewModel: MainViewModel) -> Bool {
+        filesOnlyWithSidebar && !viewModel.isFullScreen && viewModel.columnVisibility != .detailOnly
+    }
+    @AppStorage("animatesSidebarToggle") private var animatesSidebarToggle = true
 
     var body: some View {
         Group {
             if viewModel.isFullScreen {
                 detailContent
             } else {
-                NavigationSplitView(columnVisibility: $viewModel.columnVisibility) {
+                // サイドバーの開閉は AppKit の分割ビューで行い、SwiftUI のアニメーションで
+                // 一覧や詳細を毎フレーム組み直さない。
+                SidebarSplitView(isSidebarVisible: sidebarVisibility, animatesToggle: animatesSidebarToggle) {
                     SidebarView(viewModel: viewModel)
-                        .navigationSplitViewColumnWidth(min: 150, ideal: 200, max: 400)
                 } detail: {
                     detailContent
                 }
             }
+        }
+    }
+
+    private var sidebarVisibility: Binding<Bool> {
+        Binding {
+            viewModel.columnVisibility != .detailOnly
+        } set: { visible in
+            let target: NavigationSplitViewVisibility = visible ? .all : .detailOnly
+            if (viewModel.columnVisibility != .detailOnly) != visible { viewModel.columnVisibility = target }
         }
     }
     
@@ -448,4 +501,16 @@ struct MainSplitContent: View {
         }
     }
     
+}
+
+/// 「ファイル一覧のみ」の間は無効にするツールバー項目用。分割の表示状態の変化だけを観測する。
+struct DisabledWhileFilesOnly: ViewModifier {
+    @ObservedObject var viewModel: MainViewModel
+    @ObservedObject var pane: PaneLayoutState
+    @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
+
+    func body(content: Content) -> some View {
+        content.disabled(MainSplitContent.showsOnlyFiles(filesOnlyWithSidebar: filesOnlyWithSidebar,
+                                                         viewModel: viewModel))
+    }
 }
