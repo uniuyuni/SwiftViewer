@@ -17,10 +17,10 @@ class ThumbnailGenerator {
 
     final class DetailImage: Sendable {
         let pixels: CGImage
-        /// 表示上の大きさ（元画像の画素数）。先に出す縮小版でも元の大きさを持ち、
-        /// 全画素版に差し替えても倍率や表示位置が変わらないようにする。
+        /// 表示上の大きさ（元画像の画素数）。縮めた版でも元の大きさを持ち、
+        /// 全画素版と入れ替えても倍率や表示位置が変わらないようにする。
         let size: CGSize
-        /// 元画像の全画素か（false なら先に出す縮小版）。
+        /// 元画像の全画素か（false なら表示の大きさに縮めた版）。
         let isComplete: Bool
 
         init(pixels: CGImage, size: CGSize? = nil, isComplete: Bool = true) {
@@ -66,30 +66,43 @@ class ThumbnailGenerator {
         return (prepare(ThumbnailCacheService.shared.offlinePreviews()?.image(for: id)), offline)
     }
 
-    /// 全画素の展開には時間がかかる（4,000 万画素の JPEG で 0.3〜0.5 秒）ため、先に画面の大きさで
-    /// 展開した縮小版を返す。RAW（埋め込みプレビューで十分速い）、展開済み、元画像が十分小さい場合は nil。
-    func loadQuickDetailImage(for item: FileItem, maxPixelEdge: Int) async -> DetailImage? {
-        guard !Task.isCancelled, maxPixelEdge > 0,
+    /// 画面に収めた表示で、表示の大きさに縮めた画像を使える画像なら、その表示上の大きさ
+    /// （元画像の画素数、向き適用後）を返す。RAW（埋め込みプレビューを使う）や読めないファイルは nil。
+    func fittableDetailSize(for item: FileItem) async -> CGSize? {
+        guard !Task.isCancelled,
               !FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased()),
-              detailCache.object(forKey: detailKey(for: item)) == nil,
               let source = CGImageSourceCreateWithURL(
                 item.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              // 縮小しても大差ない大きさなら、最初から全画素を読む。
-              Double(max(width, height)) > Double(maxPixelEdge) * 1.5 else { return nil }
-        guard await concurrencyManager.acquire(.selected) else { return nil }
-        defer { Task { await concurrencyManager.release(.selected) } }
-        guard !Task.isCancelled else { return nil }
-        let pixels = autoreleasepool {
-            Self.imageThumbnail(from: source, maxEdge: maxPixelEdge, useEmbedded: false, hdr: true)
-        }
-        guard let pixels, !Task.isCancelled else { return nil }
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0
+        else { return nil }
         // 全画素版と同じく向きを適用した後の大きさ（5〜8 は縦横が入れ替わる）。
         let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-        let size = (5...8).contains(orientation)
+        return (5...8).contains(orientation)
             ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+    }
+
+    /// 長辺 `maxPixelEdge` に Image I/O で縮めた画像。全画素版を GPU で大きく縮めて描くと、
+    /// 細かい明るい部分にジャギーが出るため、画面に収めた表示ではこちらを使う。
+    /// 全画素の展開（4,000 万画素の JPEG で 0.3〜0.5 秒）より速く、メモリも表示の大きさ分で済む。
+    /// `size` は表示上の大きさ（`fittableDetailSize`）で、全画素版に替えても倍率や位置は変わらない。
+    func loadFittedDetailImage(for item: FileItem, size: CGSize, maxPixelEdge: Int) async -> DetailImage? {
+        guard !Task.isCancelled, maxPixelEdge > 0 else { return nil }
+        guard await concurrencyManager.acquire(.selected) else { return nil }
+        defer { Task { await concurrencyManager.release(.selected) } }
+        guard !Task.isCancelled, let source = CGImageSourceCreateWithURL(
+            item.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        // JPEG は 1/2・1/4・1/8 の大きさで速く展開できるが、Image I/O は 1/8 以下の小ささを頼むと
+        // かえって遅い（4,000 万画素で 1/4 なら約 60 ms、それより小さいと約 120 ms）。
+        // 小さい表示では 1/4 の大きさで展開してから、ビット深度と色空間を保ったまま縮める。
+        let quarter = Int((max(size.width, size.height) / 4).rounded(.up))
+        let pixels: CGImage? = autoreleasepool {
+            guard let decoded = Self.imageThumbnail(
+                from: source, maxEdge: max(maxPixelEdge, quarter), useEmbedded: false, hdr: true) else { return nil }
+            return Self.scaled(decoded, to: maxPixelEdge)
+        }
+        guard let pixels, !Task.isCancelled else { return nil }
         return DetailImage(pixels: pixels, size: size, isComplete: false)
     }
 

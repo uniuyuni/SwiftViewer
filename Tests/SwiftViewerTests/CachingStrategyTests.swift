@@ -68,9 +68,9 @@ final class CachingStrategyTests: XCTestCase {
         XCTAssertEqual(fallback.image?.size, CGSize(width: 80, height: 120))
     }
 
-    /// 全画素の前に出す縮小版は、画面の大きさで展開しつつ元画像（向き適用後）の大きさを持つ。
-    /// 十分小さい画像・RAW・展開済みの画像では作らない。
-    func testQuickDetailPreviewKeepsOriginalGeometry() async throws {
+    /// 画面に収めた表示用の縮めた版は、指定の長辺で展開しつつ元画像（向き適用後）の大きさを持ち、
+    /// 全画素版と入れ替えても表示上の大きさが変わらない。RAW や読めないファイルでは使わない。
+    func testFittedDetailImageKeepsOriginalGeometry() async throws {
         let directory = try XCTUnwrap(temporaryCache)
         let url = directory.appendingPathComponent("large.jpg")
         let pixels = try XCTUnwrap(try bitmap(width: 3000, height: 2000)
@@ -82,25 +82,26 @@ final class CachingStrategyTests: XCTestCase {
         let item = FileItem(url: url, isDirectory: false, modificationDate: Date())
         let generator = ThumbnailGenerator.shared
 
-        let quickImage = await generator.loadQuickDetailImage(for: item, maxPixelEdge: 1000)
-        let quick = try XCTUnwrap(quickImage)
-        XCTAssertFalse(quick.isComplete)
-        XCTAssertEqual(quick.size, CGSize(width: 2000, height: 3000))
-        XCTAssertEqual(max(quick.pixels.width, quick.pixels.height), 1000)
-        XCTAssertGreaterThan(quick.pixels.height, quick.pixels.width, "向きを適用した縦長で展開する")
-
-        let small = await generator.loadQuickDetailImage(for: item, maxPixelEdge: 2400)
-        XCTAssertNil(small, "縮小しても大差ないなら全画素を待つ")
+        let fittableSize = await generator.fittableDetailSize(for: item)
+        let size = try XCTUnwrap(fittableSize)
+        XCTAssertEqual(size, CGSize(width: 2000, height: 3000), "向きを適用した大きさ")
+        let fittedImage = await generator.loadFittedDetailImage(for: item, size: size, maxPixelEdge: 1000)
+        let fitted = try XCTUnwrap(fittedImage)
+        XCTAssertFalse(fitted.isComplete)
+        XCTAssertEqual(fitted.size, size)
+        XCTAssertEqual(max(fitted.pixels.width, fitted.pixels.height), 1000)
+        XCTAssertGreaterThan(fitted.pixels.height, fitted.pixels.width, "向きを適用した縦長で展開する")
 
         let full = await generator.resolveDetailImage(for: item, previewSide: 1000)
         XCTAssertEqual(full.image?.isComplete, true)
-        XCTAssertEqual(full.image?.size, quick.size, "差し替えても表示上の大きさが変わらない")
-        let cached = await generator.loadQuickDetailImage(for: item, maxPixelEdge: 1000)
-        XCTAssertNil(cached, "展開済みなら縮小版は作らない")
+        XCTAssertEqual(full.image?.size, fitted.size, "入れ替えても表示上の大きさが変わらない")
 
         let raw = FileItem(url: directory.appendingPathComponent("photo.raf"), isDirectory: false)
-        let rawQuick = await generator.loadQuickDetailImage(for: raw, maxPixelEdge: 1000)
-        XCTAssertNil(rawQuick)
+        let rawSize = await generator.fittableDetailSize(for: raw)
+        XCTAssertNil(rawSize)
+        let missing = FileItem(url: directory.appendingPathComponent("missing.jpg"), isDirectory: false)
+        let missingSize = await generator.fittableDetailSize(for: missing)
+        XCTAssertNil(missingSize)
     }
 
     // MARK: - メモリキャッシュ（ImageCacheService）

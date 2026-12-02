@@ -161,9 +161,15 @@ struct ZoomableImageView: View {
     let viewModel: MainViewModel
     var isSecondary = false
 
-    @State private var image: ThumbnailGenerator.DetailImage?
-    /// 表示中の画像がどの要求のものか（縮小版から全画素版への差し替えを見分ける）。
+    /// 全画素版（RAW は埋め込みプレビュー、元ファイルが無ければカタログの保存画像）。
+    @State private var full: ThumbnailGenerator.DetailImage?
+    /// 画面に収めた表示用に、表示の大きさへ Image I/O で縮めた版。
+    @State private var fitted: ThumbnailGenerator.DetailImage?
+    /// 表示中の画像がどの要求のものか（縮めた版と全画素版の入れ替えを見分ける）。
     @State private var shownRequest: ImageRequest?
+    /// 縮めた版を使える画像の表示上の大きさと、その要求。
+    @State private var fittableSize: CGSize?
+    @State private var fittableRequest: ImageRequest?
     @StateObject private var zoom = PreviewZoomInteraction()
     @GestureState private var isDragging = false
     @State private var viewport: CGSize = .zero
@@ -172,12 +178,45 @@ struct ZoomableImageView: View {
     @State private var isLoading = true
     @State private var scrollMonitor: Any?
     @State private var pointer = Pointer()
+    @Environment(\.displayScale) private var displayScale
 
     private var transform: PreviewZoomInteraction.Transform { zoom.transform }
+
+    /// 倍率や位置の基準にする画像（表示上の大きさは全画素版も縮めた版も同じ）。
+    private var image: ThumbnailGenerator.DetailImage? { full ?? fitted }
+
+    /// 画面に収めた表示の近くでは縮めた版を、拡大したら全画素版を描く。
+    private func displayed(fit: CGFloat, scale: CGFloat) -> ThumbnailGenerator.DetailImage? {
+        if let fitted, full == nil || scale <= fit * 1.01 { return fitted }
+        return full
+    }
+
+    /// 縮めた版を作る長辺の画素数（64 単位に切り上げ）。全画素とあまり変わらないなら nil（全画素版を描く）。
+    private var fittedEdge: Int? {
+        guard fittableRequest == request, let size = fittableSize,
+              viewport.width > 0, viewport.height > 0 else { return nil }
+        let longest = max(size.width, size.height)
+        let edge = longest * min(viewport.width / size.width, viewport.height / size.height) * displayScale
+        guard edge * 1.25 < longest else { return nil }
+        return Int((edge / 64).rounded(.up)) * 64
+    }
+
+    private struct FittedRequest: Equatable {
+        let request: ImageRequest
+        let edge: Int?
+    }
+
+    /// 画面に収めた大きさより拡大しているか。
+    private var isZoomedIn: Bool {
+        guard let size = fittableSize, let scale = transform.scale,
+              viewport.width > 0, viewport.height > 0 else { return false }
+        return scale > min(viewport.width / size.width, viewport.height / size.height) * 1.01
+    }
 
     private final class Pointer {
         var location: CGPoint?
         var bitmap: NSBitmapImageRep?
+        var bitmapSource: CGImage?
     }
 
     private struct ImageRequest: Equatable {
@@ -197,8 +236,11 @@ struct ZoomableImageView: View {
                     let fit = fitScale(for: image, in: geometry.size)
                     let scale = transform.scale ?? fit
 
-                    Image(decorative: image.pixels, scale: 1)
-                        .interpolation(!isSecondary && scale > 1 ? .none : .high)
+                    let shown = displayed(fit: fit, scale: scale) ?? image
+
+                    Image(decorative: shown.pixels, scale: 1)
+                        // 全画素版を 100% を超えて拡大したときだけ、画素を角のまま見せる。
+                        .interpolation(!isSecondary && scale > 1 && shown.isComplete ? .none : .high)
                         .resizable()
                         // HDR の画像は、対応ディスプレイでは 1.0 を超える明るさのまま表示する。
                         .allowedDynamicRange(.high)
@@ -264,6 +306,7 @@ struct ZoomableImageView: View {
             }
         }
         .task(id: request) { await loadImage() }
+        .task(id: FittedRequest(request: request, edge: fittedEdge)) { await loadFitted() }
         .onAppear {
             guard !isSecondary, scrollMonitor == nil else { return }
             scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
@@ -302,21 +345,19 @@ struct ZoomableImageView: View {
         }
         if !isSecondary { viewModel.previewCursor.update(nil) }
         let screen = NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080)
-        let backingScale = NSScreen.main?.backingScaleFactor ?? 2
         let generator = ThumbnailGenerator.shared
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
 
-        // 全画素の展開を待たずに、画面の大きさの縮小版を先に出す。
-        if let quick = await generator.loadQuickDetailImage(
-            for: item, maxPixelEdge: Int(max(screen.width, screen.height) * backingScale)) {
-            guard !Task.isCancelled else { return }
-            withTransaction(transaction) {
-                offline = false
-                finishedLoading = true
-                isLoading = false
-                show(quick)
-                updateZoomReadout()
+        // 縮めた版を使える画像なら（作るのは loadFitted）、全画素版は拡大したとき、
+        // または同じ画像を少し見続けたときに読む。次々送っている間は全画素を展開しない。
+        let size = await generator.fittableDetailSize(for: item)
+        guard !Task.isCancelled else { return }
+        fittableSize = size
+        fittableRequest = request
+        if size != nil {
+            let deadline = Date().addingTimeInterval(Self.fullImageDelay)
+            while Date() < deadline, fittedEdge != nil, !isZoomedIn {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
             }
         }
 
@@ -325,16 +366,17 @@ struct ZoomableImageView: View {
         guard !Task.isCancelled else { return }
 
         // 選択が変わっても、次の画像が用意できるまで現在の描画を保持する。
-        withTransaction(transaction) {
+        withTransaction(Self.immediate) {
             offline = result.offline
             finishedLoading = true
             isLoading = false
             if let resolved = result.image {
-                show(resolved)
-            } else if image?.isComplete == false {
-                // 全画素を読めなかったときは、先に出した縮小版を残す。
+                present(resolved)
+            } else if shownRequest == request, fitted != nil {
+                // 全画素を読めなかったときは、縮めた版を残す。
             } else {
-                image = nil
+                full = nil
+                fitted = nil
                 shownRequest = nil
                 pointer.bitmap = nil
             }
@@ -342,21 +384,53 @@ struct ZoomableImageView: View {
         }
     }
 
-    private func show(_ image: ThumbnailGenerator.DetailImage) {
-        let replacesPreview = self.image?.isComplete == false && self.image?.size == image.size
-            && shownRequest == request
-        self.image = image
+    /// 同じ画像をこれだけ見続けたら、拡大に備えて全画素版を読む。
+    static let fullImageDelay: TimeInterval = 0.6
+
+    private static var immediate: Transaction {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        return transaction
+    }
+
+    /// 表示の大きさに縮めた版を作る。表示の大きさが変わったら作り直す。
+    private func loadFitted() async {
+        guard let edge = fittedEdge, let size = fittableSize else { return }
+        // ペインの大きさを変えている間は作り直しを待つ。
+        if fitted != nil, shownRequest == request {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+        }
+        guard let image = await ThumbnailGenerator.shared.loadFittedDetailImage(
+            for: item, size: size, maxPixelEdge: edge), !Task.isCancelled else { return }
+        withTransaction(Self.immediate) {
+            offline = false
+            finishedLoading = true
+            isLoading = false
+            present(image)
+            updateZoomReadout()
+        }
+    }
+
+    private func present(_ newImage: ThumbnailGenerator.DetailImage) {
+        let sameRequest = shownRequest == request
+        // 同じ画像の縮めた版と全画素版を入れ替えるときは、倍率・位置をそのまま保つ。
+        let keepsTransform = sameRequest && image?.size == newImage.size
+        if !sameRequest {
+            full = nil
+            fitted = nil
+        }
+        if newImage.isComplete { full = newImage } else { fitted = newImage }
         shownRequest = request
         pointer.bitmap = nil
-        // 先に出した縮小版を同じ画像の全画素版に差し替えるときは、倍率・位置をそのまま保つ。
-        guard !replacesPreview else { return }
+        guard !keepsTransform else { return }
         if let scale = viewModel.persistedZoomScale {
             let center = viewModel.persistedZoomCenterNormalized ?? CGPoint(x: 0.5, y: 0.5)
-            let offset = CGSize(width: (0.5 - center.x) * image.size.width * scale,
-                                height: (0.5 - center.y) * image.size.height * scale)
-            zoom.update(.init(scale: scale, offset: offset), imageSize: image.size, viewport: viewport)
+            let offset = CGSize(width: (0.5 - center.x) * newImage.size.width * scale,
+                                height: (0.5 - center.y) * newImage.size.height * scale)
+            zoom.update(.init(scale: scale, offset: offset), imageSize: newImage.size, viewport: viewport)
         } else {
-            zoom.update(.init(), imageSize: image.size, viewport: viewport)
+            zoom.update(.init(), imageSize: newImage.size, viewport: viewport)
         }
     }
 
@@ -404,15 +478,21 @@ struct ZoomableImageView: View {
         let top = (viewport.height - image.size.height * scale) / 2 + transform.offset.height
         let x = Int(floor((location.x - left) / scale))
         let y = Int(floor((location.y - top) / scale))
-        // 色の値は全画素版で読む（縮小版の画素は元画像の座標と一致しない）。
-        guard image.isComplete, (0..<image.pixels.width).contains(x), (0..<image.pixels.height).contains(y) else {
+        guard (0..<Int(image.size.width)).contains(x), (0..<Int(image.size.height)).contains(y) else {
             viewModel.previewCursor.update(nil)
             return
         }
         let point = CGPoint(x: x, y: y)
         guard point != viewModel.previewCursor.sample?.point else { return }
-        if pointer.bitmap == nil { pointer.bitmap = NSBitmapImageRep(cgImage: image.pixels) }
-        let color = pointer.bitmap?.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
+        // 位置は元画像の座標で示し、色は描いている画像（縮めた版なら対応する画素）から読む。
+        let shown = displayed(fit: fitScale(for: image, in: viewport), scale: scale) ?? image
+        if pointer.bitmap == nil || pointer.bitmapSource !== shown.pixels {
+            pointer.bitmap = NSBitmapImageRep(cgImage: shown.pixels)
+            pointer.bitmapSource = shown.pixels
+        }
+        let px = min(shown.pixels.width - 1, x * shown.pixels.width / Int(image.size.width))
+        let py = min(shown.pixels.height - 1, y * shown.pixels.height / Int(image.size.height))
+        let color = pointer.bitmap?.colorAt(x: px, y: py)?.usingColorSpace(.sRGB)
         viewModel.previewCursor.update(.init(point: point, rgb: color?.mapRGB))
     }
 }

@@ -1,7 +1,18 @@
 # SwiftViewer ステータス
 
-- バージョン **2.102**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.103**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## 画面に収めた表示を表示サイズの縮小版にする（2026-12-02、ブランチ `claude/project-thread-r738vr`、2.103）
+
+- 報告（2.102 の試用）：明るい部分が縮小で目立つ（ジャギーのよう）。
+- 確認：詳細表示と同じ SwiftUI の `Image`（高品質補間）で約 460×620 pt に表示して自分のウインドウを撮り（`CGWindowListCreateImage` を自分のウインドウに使う。画面収録の許可は不要）、Image I/O で表示サイズに縮めた画像と比べた。全画素版（7728 px）を GPU で縮めた表示は、高周波成分が基準の 1.8〜1.9 倍（X-T5 の JPG 3 枚）で、木漏れ日の明るい点や光芒がギザギザになる。2.102 の先に出す縮小版（2880 px）は 1.1 倍程度。道具は `~/Prototype/preview-latency-20261202/scaling`。
+- 変更：RAW 以外の画像は、画面に収めた倍率（＋1%）以下では、表示の画素数（`displayScale` 込み、64 単位に切り上げ）に Image I/O で縮めた版を描く（`ThumbnailGenerator.fittableDetailSize`・`loadFittedDetailImage`、`ZoomableImageView.loadFitted`）。ペインの大きさが変わったら 0.15 秒待って作り直す。表示の画素数が元の 1/1.25 を超えるなら全画素版を描く。全画素版は、拡大したとき、または同じ画像を 0.6 秒見続けたときだけ読む（`fullImageDelay`）。縮めた版と全画素版は表示上の大きさが同じで、入れ替えても倍率・位置は変わらない。カーソル位置の色は描いている画像の対応する画素から読む。
+- JPEG は 1/8 以下の大きさを頼むと Image I/O がかえって遅い（4,000 万画素で 1/4 なら約 60 ms、それ以下は約 120 ms）ため、1/4 で展開してから `ColorPreservingContext` で縮める（ビット深度・色空間・HDR を保つ）。
+- 結果（2,888 枚のフォルダ、全体の配置でクリック、外部 1x ディスプレイ）：JPG を選んでから表示まで 約 0.65 秒（2.99）→ 約 0.11 秒。高周波成分 43.4 → 22.6。閲覧中のメモリ（phys_footprint）約 460 MB → 約 170〜200 MB。RAW は従来どおり（約 0.09 秒）。
+- 2.102 の「画面の大きさの縮小版を先に出す」はこの仕組みに置き換えた（`loadQuickDetailImage` は削除）。
+- テスト：`CachingStrategyTests.testFittedDetailImageKeepsOriginalGeometry`。全体テスト 418 件で失敗 0 件、21 件スキップ。リリース構成で 2.103 のアプリと ZIP を作り直した。
+- 未確認：Retina（2x）画面での実機の見え方、拡大・縮小操作中の入れ替えの見え方、HDR・16 ビット画像の縮めた版、RAW（埋め込みプレビューを GPU で 2〜3 倍程度縮めているので軽いジャギーは残り得る）。
 
 ## 詳細表示を先に縮小版で出す（2026-12-02、ブランチ `claude/project-thread-r738vr`、2.102）
 
