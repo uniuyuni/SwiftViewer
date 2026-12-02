@@ -2644,7 +2644,8 @@ public class MainViewModel: ObservableObject {
 
     @Published var thumbnailSize: CGFloat = 150
 
-    @Published var gridColumnsCount: Int = 1
+    /// 上下キーで移動する列数。表示には使わないため、変更を通知しない（幅の変化で全ビューを再評価しない）。
+    var gridColumnsCount: Int = 1
 
     func moveSelection(offset: Int) {
         isAutoScrollEnabled = true

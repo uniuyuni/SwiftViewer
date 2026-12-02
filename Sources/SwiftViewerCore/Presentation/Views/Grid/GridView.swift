@@ -11,10 +11,8 @@ struct GridView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            GridViewContent(viewModel: viewModel, size: geo.size, showsList: showMediaAsList)
-        }
-        .frame(minWidth: 400) // Applied to GeometryReader to ensure minimum size
+        GridViewContent(viewModel: viewModel, showsList: showMediaAsList)
+        .frame(minWidth: 400)
         // Keyboard handling at root level
         .background(
             Button("") {
@@ -119,18 +117,27 @@ private struct PreviewZoomLabel: View {
 
 struct GridViewContent: View {
     @ObservedObject var viewModel: MainViewModel
-    let size: CGSize
     let showsList: Bool
 
-    private let columnSpacing: CGFloat = 10
-    private let horizontalPadding: CGFloat = 16
+    /// 一覧の幅。サイドバーの開閉中は毎フレーム変わるため、変更を通知しない参照に保持する。
+    private final class WidthBox { var value: CGFloat = 0 }
+    @State private var width = WidthBox()
 
-    private var columnsCount: Int {
-        if showsList { return 1 }
-        // 左右の余白とスクロールバーの幅を確保する。
-        let width = max(0, size.width - 2 * horizontalPadding - 16)
-        return max(1, Int((width + columnSpacing) / (viewModel.thumbnailSize + columnSpacing)))
+    private static let columnSpacing: CGFloat = 10
+    private static let horizontalPadding: CGFloat = 16
+    private var columnSpacing: CGFloat { Self.columnSpacing }
+    private var horizontalPadding: CGFloat { Self.horizontalPadding }
+
+    /// 幅とサムネイルサイズから列数を求める。左右の余白とスクロールバーの幅を確保する。
+    static func columnsCount(width: CGFloat, thumbnailSize: CGFloat) -> Int {
+        let available = max(0, width - 2 * horizontalPadding - 16)
+        return max(1, Int((available + columnSpacing) / (thumbnailSize + columnSpacing)))
     }
+
+    /// 列数は幅そのものではなく、列数が変わったときだけ更新して再描画する。
+    @State private var gridColumns = 1
+
+    private var columnsCount: Int { showsList ? 1 : gridColumns }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -140,53 +147,65 @@ struct GridViewContent: View {
                 Divider()
             }
             
-            GeometryReader { viewport in
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        if viewModel.fileItems.isEmpty {
-                            if viewModel.isLoading {
-                                ProgressView("ファイル一覧を読み込み中")
-                                    .frame(maxWidth: .infinity)
-                                    .padding()
-                            } else {
-                                emptyStateView(viewModel: viewModel)
-                            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    if viewModel.fileItems.isEmpty {
+                        if viewModel.isLoading {
+                            ProgressView("ファイル一覧を読み込み中")
+                                .frame(maxWidth: .infinity)
+                                .padding()
                         } else {
-                            itemsContent(viewport: viewport.size)
-                                .onChange(of: viewModel.currentFile) { _, file in
-                                    if let file, viewModel.isAutoScrollEnabled {
-                                        scroll(to: file, with: proxy)
-                                    }
-                                }
-                                .onChange(of: showsList) { _, _ in
-                                    if let file = viewModel.currentFile { scroll(to: file, with: proxy) }
-                                }
-                                .onAppear {
-                                    if let file = viewModel.currentFile { scroll(to: file, with: proxy) }
-                                }
+                            emptyStateView(viewModel: viewModel)
                         }
+                    } else {
+                        itemsContent
+                            .onChange(of: viewModel.currentFile) { _, file in
+                                if let file, viewModel.isAutoScrollEnabled {
+                                    scroll(to: file, with: proxy)
+                                }
+                            }
+                            .onChange(of: showsList) { _, _ in
+                                if let file = viewModel.currentFile { scroll(to: file, with: proxy) }
+                            }
+                            .onAppear {
+                                if let file = viewModel.currentFile { scroll(to: file, with: proxy) }
+                            }
                     }
-                    .coordinateSpace(name: AsyncThumbnailView.viewportName)
                 }
+                .coordinateSpace(name: AsyncThumbnailView.viewportName)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .frame(minWidth: 400, idealWidth: 600)
         .background(Color(nsColor: .windowBackgroundColor))
+        // 幅の変化そのものでは body を再評価せず、列数が変わったときだけ反映する。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            width.value = newWidth
+            updateGridColumns()
+        }
+        .onChange(of: viewModel.thumbnailSize, initial: true) { _, _ in
+            updateGridColumns()
+        }
         .onChange(of: columnsCount, initial: true) { _, count in
             if viewModel.gridColumnsCount != count { viewModel.gridColumnsCount = count }
         }
     }
 
+    private func updateGridColumns() {
+        let count = Self.columnsCount(width: width.value, thumbnailSize: viewModel.thumbnailSize)
+        if gridColumns != count { gridColumns = count }
+    }
+
     @ViewBuilder
-    private func itemsContent(viewport: CGSize) -> some View {
+    private var itemsContent: some View {
         if showsList {
             LazyVStack(spacing: 0) {
                 ForEach(viewModel.fileItems) { item in
                     GridItemWrapper(item: item, viewModel: viewModel) {
                         MediaListRow(
-                            item: item, metadata: viewModel.metadataCache[item.url.standardizedFileURL],
-                            viewport: viewport)
+                            item: item, metadata: viewModel.metadataCache[item.url.standardizedFileURL])
                     }
                     .id(item.id)
                 }
@@ -199,7 +218,7 @@ struct GridViewContent: View {
                 ForEach(viewModel.fileItems) { item in
                     GridItemWrapper(item: item, viewModel: viewModel) {
                         VStack {
-                            GridItemView(item: item, viewModel: viewModel, viewport: viewport)
+                            GridItemView(item: item, viewModel: viewModel)
                             Text(item.name)
                                 .font(.caption)
                                 .lineLimit(1)
@@ -318,10 +337,9 @@ struct GridItemWrapper<Content: View>: View {
 struct GridItemView: View {
     let item: FileItem
     @ObservedObject var viewModel: MainViewModel
-    let viewport: CGSize
     
     var body: some View {
-        AsyncThumbnailView(url: item.url, size: CGSize(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize), id: item.uuid, orientation: item.orientation, revision: item.modificationDate, viewport: viewport)
+        AsyncThumbnailView(url: item.url, size: CGSize(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize), id: item.uuid, orientation: item.orientation, revision: item.modificationDate, limitsToViewport: true)
             .frame(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize)
             .clipped()
             .overlay {
