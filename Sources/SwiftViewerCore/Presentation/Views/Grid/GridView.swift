@@ -174,6 +174,9 @@ struct GridItemWrapper<Content: View>: View {
         content()
         .contentShape(Rectangle())
         .onTapGesture {
+            // リストの行は SwiftUI がクリックを受けるので、グリッドと同じくここで検索欄などの入力を終え、
+            // 矢印キーを一覧の操作に向ける。
+            if let window = NSApp.keyWindow, window.firstResponder is NSText { window.makeFirstResponder(nil) }
             // マウスでの選択では表示位置を動かさない。⇧と⌘が同時なら⇧を優先する。
             viewModel.select(item, modifier: .init(NSEvent.modifierFlags), autoScroll: false)
         }

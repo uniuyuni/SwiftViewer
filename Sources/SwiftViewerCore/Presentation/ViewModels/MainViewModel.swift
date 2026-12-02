@@ -28,7 +28,15 @@ public class MainViewModel: ObservableObject {
         didSet {
             // 選択操作（selectFile）以外で選択が変わったら（全選択・フォルダ切り替えなど）、
             // それを確定済みの選択として、範囲選択の起点をカレントに合わせる。
+            // 評価・ラベルなどの変更で同じ項目を差し替えただけ（ID の集合が同じ）なら、
+            // 確定済みの選択と起点・モードはそのまま保ち、中身だけ新しい値にする。
             guard !isApplyingSelection else { return }
+            if Set(oldValue.map(\.id)) == Set(selectedFiles.map(\.id)) {
+                let latest = Dictionary(selectedFiles.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                selectionBase = Set(selectionBase.map { latest[$0.id] ?? $0 })
+                if let anchor = selectionAnchor, let updated = latest[anchor.id] { selectionAnchor = updated }
+                return
+            }
             selectionBase = selectedFiles
             selectionAnchor = currentFile
             selectionMode = .add
@@ -53,6 +61,14 @@ public class MainViewModel: ObservableObject {
     private(set) var selectionAnchor: FileItem?
     private(set) var selectionMode: SelectionMode = .add
     private var isApplyingSelection = false
+
+    /// 選択中の項目を、属性を変えた新しい値に差し替える（1 回の代入で行い、選択の確定や起点を崩さない）。
+    private func replaceSelected(_ oldItem: FileItem, with newItem: FileItem) {
+        var selection = selectedFiles
+        selection.remove(oldItem)
+        selection.insert(newItem)
+        selectedFiles = selection
+    }
     @Published var currentFile: FileItem? {  // The most recently selected item (for DetailView)
         didSet {
             if let url = currentFile?.url {
@@ -2874,10 +2890,9 @@ public class MainViewModel: ObservableObject {
 
             // Update selectedFiles
             if let oldItem = selectedFiles.first(where: { $0.id == item.id }) {
-                selectedFiles.remove(oldItem)
                 var newItem = oldItem
                 newItem.colorLabel = label
-                selectedFiles.insert(newItem)
+                replaceSelected(oldItem, with: newItem)
                 if updatedItem == nil { updatedItem = newItem }
             }
 
@@ -2904,12 +2919,14 @@ public class MainViewModel: ObservableObject {
         }
 
         // 2. Update selectedFiles (Batch)
+        var selection = selectedFiles
         for newItem in updatedItems {
-            if let oldSelected = selectedFiles.first(where: { $0.id == newItem.id }) {
-                selectedFiles.remove(oldSelected)
-                selectedFiles.insert(newItem)
+            if let oldSelected = selection.first(where: { $0.id == newItem.id }) {
+                selection.remove(oldSelected)
+                selection.insert(newItem)
             }
         }
+        if selection != selectedFiles { selectedFiles = selection }
 
         // 3. Persist (Async)
         Task {
@@ -3177,10 +3194,9 @@ public class MainViewModel: ObservableObject {
 
             // Update selectedFiles
             if let oldItem = selectedFiles.first(where: { $0.id == item.id }) {
-                selectedFiles.remove(oldItem)
                 var newItem = oldItem
                 newItem.isFavorite = newStatus
-                selectedFiles.insert(newItem)
+                replaceSelected(oldItem, with: newItem)
                 if updatedItem == nil { updatedItem = newItem }
             }
 
@@ -3289,10 +3305,9 @@ public class MainViewModel: ObservableObject {
 
             // Update selectedFiles
             if let oldItem = selectedFiles.first(where: { $0.id == item.id }) {
-                selectedFiles.remove(oldItem)
                 var newItem = oldItem
                 newItem.flagStatus = status
-                selectedFiles.insert(newItem)
+                replaceSelected(oldItem, with: newItem)
                 if updatedItem == nil { updatedItem = newItem }
             }
 

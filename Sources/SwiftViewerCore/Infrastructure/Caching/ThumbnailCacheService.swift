@@ -35,8 +35,11 @@ final class ThumbnailCacheService: @unchecked Sendable {
         }
     }
 
+    /// サムネイルのキャッシュ（メモリとディスク）を消す。カタログに保存したオフライン画像は消さない。
     func clearCache() {
         offlinePreviews()?.clearThumbnails()
+        ThumbnailGenerator.shared.diskCache.removeAll()
+        ImageCacheService.shared.clearCache()
     }
 
     func deleteThumbnail(for id: UUID) {

@@ -28,10 +28,10 @@ enum OfflinePreviewHEICEncoder {
         if CGColorSpaceUsesITUR_2100TF(space) {
             return try encodeHDR(image, space: space, maxEdge: maxEdge)
         }
-        guard image.bitsPerComponent <= 8, !CGColorSpaceUsesExtendedRange(space) else {
-            throw EncodingError.unsupportedColorSpace
-        }
-        return try encodeSDR(image, space: space, maxEdge: maxEdge)
+        // 拡張レンジ（PQ/HLG 以外の HDR）は SDR の HEIC に入れると 1.0 を超える部分が切れるので保存しない。
+        guard !CGColorSpaceUsesExtendedRange(space) else { throw EncodingError.unsupportedColorSpace }
+        // 8 ビットを超える SDR（16 ビット TIFF・PNG など）は 10 ビット HEIC で保存する。
+        return try encodeSDR(image, space: space, maxEdge: maxEdge, minimumDepth: image.bitsPerComponent > 8 ? 10 : 8)
     }
 
     private static func encodeHDR(_ image: CGImage, space: CGColorSpace, maxEdge: Int) throws -> Data {
@@ -50,7 +50,9 @@ enum OfflinePreviewHEICEncoder {
         return data
     }
 
-    private static func encodeSDR(_ image: CGImage, space: CGColorSpace, maxEdge: Int) throws -> Data {
+    private static func encodeSDR(
+        _ image: CGImage, space: CGColorSpace, maxEdge: Int, minimumDepth: Int
+    ) throws -> Data {
         var reference: SSIMReference?
         var best: Data?
         var lower = 1
@@ -60,8 +62,12 @@ enum OfflinePreviewHEICEncoder {
             let quality = best == nil && lower == 1 && upper == 100 ? 25 : (lower + upper) / 2
             let data = try makeHEIC(image, quality: quality, maxEdge: maxEdge)
             let decoded = try decode(data, maxEdge: maxEdge)
+            // 色空間は名前が分かるなら同じ名前であること（ProPhoto が P3 に変わるのも拒否する）、
+            // 名前がなければ広色域が狭まっていないこと。階調は求めた深度以上で戻ること。
             guard let returnedSpace = decoded.colorSpace,
-                  !space.isWideGamutRGB || returnedSpace.isWideGamutRGB else {
+                  decoded.bitsPerComponent >= minimumDepth,
+                  space.name.map({ $0 == returnedSpace.name }) ?? (!space.isWideGamutRGB || returnedSpace.isWideGamutRGB)
+            else {
                 throw EncodingError.unsupportedColorSpace
             }
             if reference == nil || reference?.width != decoded.width || reference?.height != decoded.height {

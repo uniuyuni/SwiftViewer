@@ -32,9 +32,28 @@ final class OfflinePreviewStoreTests: XCTestCase {
         let store = try XCTUnwrap(OfflinePreviewStore(catalogDirectory: directory, createIfNeeded: true))
         let id = UUID()
         try store.save(image(width: 120, height: 60, bits: 8, colorSpace: CGColorSpace.sRGB), for: id)
-        let deepSDR = try image(width: 60, height: 120, bits: 16, colorSpace: CGColorSpace.sRGB)
-        XCTAssertThrowsError(try store.save(deepSDR, for: id))
-        XCTAssertEqual(store.image(for: id)?.size, NSSize(width: 120, height: 60))
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue
+            | CGBitmapInfo.byteOrder16Little.rawValue
+        let context = try XCTUnwrap(CGContext(data: nil, width: 60, height: 120, bitsPerComponent: 16,
+                                              bytesPerRow: 0, space: space, bitmapInfo: info))
+        context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [3, 3, 3, 1])))
+        context.fill(CGRect(x: 0, y: 0, width: 60, height: 120))
+        XCTAssertThrowsError(try store.save(try XCTUnwrap(context.makeImage()), for: id), "拡張レンジは保存しない")
+        XCTAssertEqual(store.image(for: id)?.size, NSSize(width: 120, height: 60), "既存の画像は残る")
+    }
+
+    func testSixteenBitSDRIsStoredWithTenBitsAndSameProfile() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try XCTUnwrap(OfflinePreviewStore(catalogDirectory: directory, createIfNeeded: true))
+        let id = UUID()
+        for name in [CGColorSpace.sRGB, CGColorSpace.adobeRGB1998] {
+            try store.save(image(width: 256, height: 64, bits: 16, colorSpace: name), for: id)
+            let stored = try XCTUnwrap(store.image(for: id)?.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            XCTAssertGreaterThanOrEqual(stored.bitsPerComponent, 10, "\(name)")
+            XCTAssertEqual(stored.colorSpace?.name, name)
+        }
     }
 
     func testPQIsStoredWithTenBitDepthAndPQTransfer() throws {

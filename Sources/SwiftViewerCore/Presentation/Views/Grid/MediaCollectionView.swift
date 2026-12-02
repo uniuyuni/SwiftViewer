@@ -95,10 +95,12 @@ struct MediaCollectionView: NSViewRepresentable {
             let itemsChanged = force || ids != itemIDs
             let layoutChanged = force || newMode != mode || newSize != thumbnailSize
             let oldMode = mode
+            let oldPrefetchSize = prefetchSize
             items = newItems
             mode = newMode
             thumbnailSize = newSize
-            if itemsChanged || layoutChanged {
+            // スライダーを動かしても、作るサムネイルの大きさ（64 単位に丸めた値）が同じなら作り直さない。
+            if itemsChanged || prefetchSize != oldPrefetchSize {
                 restartPrefetch()
             }
             if itemsChanged || newMode != oldMode {
@@ -112,10 +114,12 @@ struct MediaCollectionView: NSViewRepresentable {
         }
 
         /// セルが読み込むのと同じ大きさで、全項目のサムネイルを先に作り始める。
+        private var prefetchSize: CGSize {
+            ThumbnailGenerator.visibleThumbnailSize(for: mode == .grid ? thumbnailSize : 28)
+        }
+
         private func restartPrefetch() {
-            let side: CGFloat = mode == .grid ? thumbnailSize : 28
-            prefetcher.start(items: items, size: ThumbnailGenerator.visibleThumbnailSize(for: side),
-                             visible: visibleRange())
+            prefetcher.start(items: items, size: prefetchSize, visible: visibleRange())
         }
 
         func visibleRange() -> Range<Int> {

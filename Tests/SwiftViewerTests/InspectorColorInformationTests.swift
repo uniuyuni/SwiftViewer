@@ -39,4 +39,23 @@ final class InspectorColorInformationTests: XCTestCase {
         XCTAssertNil(information.profile)
         XCTAssertNil(information.space)
     }
+
+    func testTIFFDateIsUsedWhenExifDatesAreMissing() throws {
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                            space: CGColorSpaceCreateDeviceRGB(),
+                                            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).tif")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.tiff.identifier as CFString,
+                                                                      1, nil))
+        let properties = [
+            kCGImagePropertyTIFFDictionary as String: [kCGImagePropertyTIFFDateTime as String: "2020:05:06 07:08:09"]
+        ]
+        CGImageDestinationAddImage(destination, try XCTUnwrap(bitmap.makeImage()), properties as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        let date = try XCTUnwrap(ExifReader.extractMetadata(from: source)?.dateTimeOriginal)
+        XCTAssertEqual(Calendar.current.component(.year, from: date), 2020)
+    }
 }

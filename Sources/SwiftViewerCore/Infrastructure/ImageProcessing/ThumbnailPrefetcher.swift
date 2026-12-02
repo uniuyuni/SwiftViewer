@@ -25,8 +25,13 @@ final class ThumbnailPrefetcher {
     private(set) var completedCount = 0
     var onFinished: (() -> Void)?
 
-    init(workerCount: Int = 2, work: Work? = nil) {
+    /// 見えている範囲から前後それぞれ何件まで先に作るか。大きなカタログで全件を作り続け、
+    /// ディスクキャッシュから見えている項目を追い出さないための上限。
+    let window: Int
+
+    init(workerCount: Int = 2, window: Int = 1500, work: Work? = nil) {
         self.workerCount = workerCount
+        self.window = window
         self.work = work ?? { item, size in
             await ThumbnailGenerator.shared.prefetchThumbnail(
                 for: item.url, size: size, orientation: item.orientation, revision: item.modificationDate)
@@ -35,6 +40,8 @@ final class ThumbnailPrefetcher {
 
     var totalCount: Int { items.count }
     var isRunning: Bool { !workers.isEmpty }
+    private var activeWorkers = 0
+    private var generation = 0
 
     func start(items newItems: [FileItem], size newSize: CGSize, visible range: Range<Int>) {
         cancel()
@@ -43,41 +50,52 @@ final class ThumbnailPrefetcher {
         finished = Array(repeating: false, count: newItems.count)
         completedCount = 0
         updateVisible(range)
-        guard !newItems.isEmpty else { return }
+    }
+
+    func cancel() {
+        generation += 1
+        workers.forEach { $0.cancel() }
+        workers = []
+        activeWorkers = 0
+    }
+
+    /// 表示範囲が変わったら、次の項目からその範囲の近くを優先する。
+    /// 窓の端まで作り終えて止まっていたら、新しい範囲で作業を再開する。
+    func updateVisible(_ range: Range<Int>) {
+        let clamped = range.clamped(to: 0..<max(0, items.count))
+        visible = clamped
+        up = clamped.lowerBound
+        down = clamped.lowerBound - 1
+        preferUp = true
+        if workers.isEmpty, !items.isEmpty { spawnWorkers() }
+    }
+
+    private func spawnWorkers() {
+        let current = generation
+        activeWorkers = workerCount
         workers = (0..<workerCount).map { _ in
             Task(priority: .utility) { @MainActor [weak self] in
                 while !Task.isCancelled, let self, let index = self.nextIndex() {
                     let item = self.items[index]
                     let size = self.size
                     _ = await self.work(item, size)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.generation == current else { return }
                     self.completedCount += 1
                 }
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.generation == current else { return }
                 self.workerDidFinish()
             }
         }
     }
 
-    func cancel() {
-        workers.forEach { $0.cancel() }
-        workers = []
-    }
-
-    /// 表示範囲が変わったら、次の項目からその範囲の近くを優先する。
-    func updateVisible(_ range: Range<Int>) {
-        let clamped = range.clamped(to: 0..<max(0, items.count))
-        visible = clamped
-        up = clamped.lowerBound
-        down = clamped.lowerBound - 1
-    }
-
     /// 表示範囲の先頭から、後ろと前を交互に、まだ作っていない項目を選ぶ。
     private func nextIndex() -> Int? {
-        while up < items.count, finished[up] { up += 1 }
-        while down >= 0, finished[down] { down -= 1 }
-        let canUp = up < items.count
-        let canDown = down >= 0
+        let upperLimit = min(items.count, visible.upperBound + window)
+        let lowerLimit = max(0, visible.lowerBound - window)
+        while up < upperLimit, finished[up] { up += 1 }
+        while down >= lowerLimit, finished[down] { down -= 1 }
+        let canUp = up < upperLimit
+        let canDown = down >= lowerLimit
         guard canUp || canDown else { return nil }
         let index: Int
         // 見えている範囲の中は先に、その外は前後交互に進む。
@@ -95,10 +113,10 @@ final class ThumbnailPrefetcher {
     }
 
     private func workerDidFinish() {
-        guard workers.contains(where: { !$0.isCancelled }) else { return }
-        if completedCount >= items.count {
-            workers = []
-            onFinished?()
-        }
+        activeWorkers -= 1
+        guard activeWorkers == 0 else { return }
+        workers = []
+        // 全項目を作り終えたときだけ完了を知らせる（窓の端で止まっただけなら、範囲が動けば再開する）。
+        if !finished.contains(false) { onFinished?() }
     }
 }

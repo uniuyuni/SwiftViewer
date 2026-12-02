@@ -123,6 +123,9 @@ class ThumbnailGenerator {
         guard await concurrencyManager.acquire(priority) else { return nil }
         defer { Task { await concurrencyManager.release(priority) } }
         guard !Task.isCancelled else { return nil }
+        // 見えているセルが作っている間は、先行作成が同じ項目を二重に作らないようにする。
+        if priority != .background { markInFlight(cacheKey, true) }
+        defer { if priority != .background { markInFlight(cacheKey, false) } }
 
         if let image = autoreleasepool(invoking: {
             makePreview(for: url, maxEdge: max(Int(max(size.width, size.height)), 1), orientation: orientation)
@@ -134,7 +137,22 @@ class ThumbnailGenerator {
             if priority != .background { ImageCacheService.shared.setImage(thumbnail, forKey: cacheKey) }
             return thumbnail
         }
+        // 先行作成では、メモリにしか置けない旧経路（動画など）は使わない。
+        guard priority != .background else { return nil }
         return await legacyThumbnail(for: url, size: size, orientation: orientation, revision: revision)
+    }
+
+    private let inFlightLock = NSLock()
+    private var inFlightKeys = Set<String>()
+
+    private func markInFlight(_ key: String, _ active: Bool) {
+        inFlightLock.withLock {
+            if active { inFlightKeys.insert(key) } else { inFlightKeys.remove(key) }
+        }
+    }
+
+    private func isInFlight(_ key: String) -> Bool {
+        inFlightLock.withLock { inFlightKeys.contains(key) }
     }
 
     /// ディスクのサムネイルキャッシュ（テストで差し替えられるよう変数にしている）。
@@ -144,14 +162,18 @@ class ThumbnailGenerator {
     /// 戻り値は、作成済みまたは作成できたかどうか。
     func prefetchThumbnail(for url: URL, size: CGSize, orientation: Int?, revision: Date?) async -> Bool {
         let cacheKey = thumbnailKey(for: url, size: size, revision: revision)
-        if ImageCacheService.shared.image(forKey: cacheKey) != nil || diskCache.contains(cacheKey) { return true }
+        if ImageCacheService.shared.image(forKey: cacheKey) != nil || diskCache.contains(cacheKey)
+            || isInFlight(cacheKey) { return true }
         guard FileManager.default.isReadableFile(atPath: url.path) else { return false }
         return await generateThumbnail(for: url, size: size, orientation: orientation,
                                        priority: .background, revision: revision) != nil
     }
 
     private func thumbnailKey(for url: URL, size: CGSize, revision: Date?) -> String {
-        "\(url.path)_\(Int(size.width))x\(Int(size.height))_\(revision?.timeIntervalSinceReferenceDate ?? 0)_v17"
+        // 更新日時が渡されなければファイルから読む。0 に固定すると、ファイルを差し替えても古いサムネイルが出続ける。
+        let date = revision
+            ?? (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        return "\(url.path)_\(Int(size.width))x\(Int(size.height))_\(date?.timeIntervalSinceReferenceDate ?? 0)_v17"
     }
 
     private func legacyThumbnail(for url: URL, size: CGSize, orientation: Int?, revision: Date? = nil) async -> NSImage? {

@@ -206,6 +206,11 @@ class ExifReader {
             metadata.cameraModel = tiff[kCGImagePropertyTIFFModel as String] as? String
             
             metadata.software = tiff[kCGImagePropertyTIFFSoftware as String] as? String
+            // EXIF の撮影日時がない画像（スキャン・書き出し・PNG・TIFF など）は TIFF の日時を使う。
+            // EXIF の撮影日時・デジタル化日時があれば、下で上書きする。
+            if let dateString = tiff[kCGImagePropertyTIFFDateTime as String] as? String {
+                metadata.dateTimeOriginal = ExifReader.shared.parseDate(dateString)
+            }
         }
         
         // IPTC (Rating, etc.) — ImageIO can return Int, NSNumber, or String; XMP star rating is often not in IPTC
@@ -250,6 +255,7 @@ class ExifReader {
             let digitizedDate = exif[kCGImagePropertyExifDateTimeDigitized as String] as? String
             metadata.dateTimeOriginal = originalDate.flatMap { ExifReader.shared.parseDate($0) }
                 ?? digitizedDate.flatMap { ExifReader.shared.parseDate($0) }
+                ?? metadata.dateTimeOriginal
             if metadata.colorSpaceName == nil, let code = exif[kCGImagePropertyExifColorSpace as String] as? Int {
                 switch code {
                 case 1: metadata.colorSpaceName = "sRGB"

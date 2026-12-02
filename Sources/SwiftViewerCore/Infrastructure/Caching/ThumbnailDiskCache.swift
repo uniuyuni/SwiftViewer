@@ -27,7 +27,11 @@ final class ThumbnailDiskCache: @unchecked Sendable {
             self.directory = caches.appendingPathComponent("SwiftViewer/Thumbnails", isDirectory: true)
         }
         self.byteLimit = byteLimit
-        try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+        } catch {
+            Logger.shared.log("ThumbnailDiskCache: cannot create \(self.directory.path): \(error)")
+        }
     }
 
     private func fileURL(forKey key: String) -> URL {
@@ -36,7 +40,23 @@ final class ThumbnailDiskCache: @unchecked Sendable {
     }
 
     func contains(_ key: String) -> Bool {
-        FileManager.default.fileExists(atPath: fileURL(forKey: key).path)
+        // 0 バイトなど書きかけのファイルは「無い」とみなし、作り直させる。
+        let size = (try? fileURL(forKey: key).resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        return size > 0
+    }
+
+    /// 保存したサムネイルをすべて消す（「サムネイルキャッシュを消去」）。
+    func removeAll() {
+        ioQueue.sync {
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil)) ?? []
+            for file in files {
+                do { try FileManager.default.removeItem(at: file) } catch {
+                    Logger.shared.log("ThumbnailDiskCache: failed to remove \(file.lastPathComponent): \(error)")
+                }
+            }
+            lock.withLock { writesSinceTrim = 0 }
+        }
     }
 
     /// 保存済みのサムネイルを読む（見つからなければ nil）。
@@ -55,7 +75,10 @@ final class ThumbnailDiskCache: @unchecked Sendable {
         let url = fileURL(forKey: key)
         ioQueue.async { [self] in
             guard let data = Self.encode(image) else { return }
-            try? data.write(to: url, options: .atomic)
+            do { try data.write(to: url, options: .atomic) } catch {
+                Logger.shared.log("ThumbnailDiskCache: write failed: \(error)")
+                return
+            }
             let shouldTrim: Bool = lock.withLock {
                 writesSinceTrim += 1
                 if writesSinceTrim >= 200 { writesSinceTrim = 0; return true }
@@ -66,6 +89,13 @@ final class ThumbnailDiskCache: @unchecked Sendable {
     }
 
     static func encode(_ image: CGImage) -> Data? {
+        // 浮動小数点・拡張レンジ（HDR）の値は PNG に入らず 1.0 を超える部分が切れるので、保存しない。
+        if image.bitmapInfo.contains(.floatComponents)
+            || (image.colorSpace.map(CGColorSpaceUsesExtendedRange) ?? false)
+            || (image.colorSpace.map(CGColorSpaceUsesITUR_2100TF) ?? false)
+        {
+            return nil
+        }
         let deep = image.bitsPerComponent > 8 || image.bitmapInfo.contains(.floatComponents)
         let type = deep ? UTType.png : UTType.heic
         let data = NSMutableData()

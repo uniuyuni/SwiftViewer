@@ -152,4 +152,45 @@ final class ThumbnailPrefetchTests: XCTestCase {
         let pixels = try XCTUnwrap(shown.flatMap(AsyncThumbnailView.displayImage))
         XCTAssertEqual(pixels.colorSpace?.copyICCData() as Data?, space.copyICCData() as Data?)
     }
+
+    func testPrefetchStopsAtWindowAndResumesWhenVisibleRangeMoves() async throws {
+        var order: [Int] = []
+        let prefetcher = ThumbnailPrefetcher(workerCount: 1, window: 2) { item, _ in
+            await MainActor.run { order.append(self.index(of: item)) }
+            return true
+        }
+        prefetcher.start(items: items(30), size: CGSize(width: 64, height: 64), visible: 10..<12)
+        let deadline = Date().addingTimeInterval(2)
+        while prefetcher.isRunning, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(Set(order), Set(8..<14), "見えている範囲の前後 2 件まで")
+        prefetcher.updateVisible(20..<22)
+        while order.count < 12, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(Set(order.dropFirst(6)), Set(18..<24), "範囲が動けば、止まっていた作業を再開する")
+    }
+
+    func testDiskCacheSkipsHDRAndRemoveAllEmptiesDirectory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("disk-hdr-\(UUID())")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let cache = ThumbnailDiskCache(directory: directory)
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3))
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue
+            | CGBitmapInfo.byteOrder16Little.rawValue
+        let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 16,
+                                              bytesPerRow: 0, space: space, bitmapInfo: info))
+        context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [2, 2, 2, 1])))
+        context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        cache.store(try XCTUnwrap(context.makeImage()), forKey: "hdr")
+        cache.waitForPendingWrites()
+        XCTAssertFalse(cache.contains("hdr"), "1.0 を超える値が切れるので HDR は保存しない")
+
+        let sdr = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)).makeImage()
+        cache.store(try XCTUnwrap(sdr), forKey: "sdr")
+        cache.waitForPendingWrites()
+        XCTAssertTrue(cache.contains("sdr"))
+        cache.removeAll()
+        XCTAssertFalse(cache.contains("sdr"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [])
+    }
 }

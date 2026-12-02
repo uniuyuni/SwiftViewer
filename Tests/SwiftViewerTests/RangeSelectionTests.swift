@@ -36,6 +36,27 @@ final class RangeSelectionTests: XCTestCase {
         XCTAssertEqual(model.selectionAnchor, model.fileItems[2], "起点は動かない")
     }
 
+    func testChangingLabelKeepsAnchorSoShiftStillShrinks() {
+        let model = makeModel()
+        model.select(model.fileItems[2], modifier: .none)
+        model.select(model.fileItems[6], modifier: .extend)
+        model.updateColorLabel(for: Array(model.selectedFiles), label: "Red")
+        XCTAssertEqual(selected(model), Array(2...6), "ラベルを付けても選択は同じ")
+        XCTAssertEqual(model.selectionAnchor?.id, model.fileItems[2].id, "起点は動かない")
+        model.select(model.fileItems[4], modifier: .extend)
+        XCTAssertEqual(selected(model), Array(2...4), "ラベルを付けた後も⇧で戻ると縮む")
+    }
+
+    func testChangingLabelKeepsRemoveMode() {
+        let model = makeModel()
+        model.select(model.fileItems[2], modifier: .none)
+        model.select(model.fileItems[8], modifier: .extend)
+        model.select(model.fileItems[4], modifier: .toggle)
+        model.updateColorLabel(for: Array(model.selectedFiles), label: "Blue")
+        model.select(model.fileItems[6], modifier: .extend)
+        XCTAssertEqual(selected(model), [2, 3, 7, 8], "解除モードのまま")
+    }
+
     func testCommandDeselectThenShiftRemovesRangeAndCanGrowBack() {
         let model = makeModel()
         model.select(model.fileItems[2], modifier: .none)
