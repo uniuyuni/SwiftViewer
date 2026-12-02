@@ -34,4 +34,26 @@ final class PreviewZoomInteractionTests: XCTestCase {
             XCTAssertEqual((cursor.y - viewport.height / 2 - transform.offset.height) / scale, 75, accuracy: 0.001)
         }
     }
+
+    /// 全画素版を裏で読み始めるまでの時間は設定で変えられ、未設定なら 0.6 秒、
+    /// 「拡大したときだけ」なら見続けても読まない。
+    func testFullImageLoadDelaySetting() {
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: FullImageLoadDelay.key)
+        defer {
+            if let saved { defaults.set(saved, forKey: FullImageLoadDelay.key) }
+            else { defaults.removeObject(forKey: FullImageLoadDelay.key) }
+        }
+        defaults.removeObject(forKey: FullImageLoadDelay.key)
+        XCTAssertEqual(FullImageLoadDelay.current, 0.6)
+        defaults.set(2.0, forKey: FullImageLoadDelay.key)
+        XCTAssertEqual(FullImageLoadDelay.current, 2)
+        defaults.set(0.0, forKey: FullImageLoadDelay.key)
+        XCTAssertEqual(FullImageLoadDelay.current, 0)
+        defaults.set(FullImageLoadDelay.never, forKey: FullImageLoadDelay.key)
+        XCTAssertNil(FullImageLoadDelay.current)
+        XCTAssertTrue(FullImageLoadDelay.choices.contains(FullImageLoadDelay.defaultValue))
+        XCTAssertEqual(FullImageLoadDelay.label(FullImageLoadDelay.never), "拡大したときだけ")
+        XCTAssertEqual(FullImageLoadDelay.label(0), "すぐ")
+    }
 }

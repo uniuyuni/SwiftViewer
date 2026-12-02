@@ -90,6 +90,30 @@ struct DetailView: View {
     }
 }
 
+/// 画面に収めて見ている画像の全画素版を、拡大に備えて裏で読み始めるまでの時間（設定）。
+enum FullImageLoadDelay {
+    static let key = "fullImageLoadDelay"
+    /// 既定は 0.6 秒。負の値は「拡大したときだけ読む」。
+    static let defaultValue: Double = 0.6
+    static let never: Double = -1
+    static let choices: [Double] = [0, 0.3, 0.6, 1, 2, never]
+
+    /// 待つ秒数。nil なら見続けても読まない（拡大したときだけ読む）。
+    static func seconds(_ value: Double) -> TimeInterval? { value < 0 ? nil : value }
+
+    static var current: TimeInterval? {
+        seconds(UserDefaults.standard.object(forKey: key) as? Double ?? defaultValue)
+    }
+
+    static func label(_ value: Double) -> String {
+        switch value {
+        case ..<0: return "拡大したときだけ"
+        case 0: return "すぐ"
+        default: return "\(value.formatted()) 秒"
+        }
+    }
+}
+
 @MainActor
 final class PreviewZoomReadout: ObservableObject {
     @Published private(set) var percent: Int?
@@ -354,7 +378,9 @@ struct ZoomableImageView: View {
         fittableSize = size
         fittableRequest = request
         if size != nil {
-            let deadline = Date().addingTimeInterval(Self.fullImageDelay)
+            // 待ち時間は設定で変えられる。「拡大したときだけ」なら見続けても読まない。
+            let delay = FullImageLoadDelay.current
+            let deadline = delay.map { Date().addingTimeInterval($0) } ?? .distantFuture
             while Date() < deadline, fittedEdge != nil, !isZoomedIn {
                 try? await Task.sleep(for: .milliseconds(50))
                 guard !Task.isCancelled else { return }
@@ -383,9 +409,6 @@ struct ZoomableImageView: View {
             updateZoomReadout()
         }
     }
-
-    /// 同じ画像をこれだけ見続けたら、拡大に備えて全画素版を読む。
-    static let fullImageDelay: TimeInterval = 0.6
 
     private static var immediate: Transaction {
         var transaction = Transaction(animation: nil)

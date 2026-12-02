@@ -57,6 +57,7 @@ struct AppearanceSettingsView: View {
     @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
     @AppStorage("animatesSidebarToggle") private var animatesSidebarToggle = true
     @AppStorage("toolbarDisplayMode") private var toolbarDisplayMode = ToolbarDisplayMode.systemDefault
+    @AppStorage(FullImageLoadDelay.key) private var fullImageLoadDelay = FullImageLoadDelay.defaultValue
     
     var body: some View {
         Form {
@@ -83,6 +84,13 @@ struct AppearanceSettingsView: View {
                 Text("2048px").tag(2048)
                 Text("3840px (4K)").tag(3840)
             }
+
+            Picker("全画素を裏で読み始めるまで", selection: $fullImageLoadDelay) {
+                ForEach(FullImageLoadDelay.choices, id: \.self) { value in
+                    Text(FullImageLoadDelay.label(value)).tag(value)
+                }
+            }
+            .help("プレビューを画面に収めて見ているとき、拡大に備えて全画素の画像を読み始めるまでの時間。短いほど拡大がすぐ鮮明になり、長いほど画像を次々送るときのメモリと処理が減ります。")
         }
         .padding()
     }
