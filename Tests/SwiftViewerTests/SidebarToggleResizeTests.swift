@@ -47,23 +47,6 @@ final class SidebarToggleResizeTests: XCTestCase {
         }
     }
 
-    func testColumnCountFollowsWidthForKeyboardNavigation() throws {
-        let (model, window, hosting, cleanup) = try makeHost(showsList: false)
-        defer { cleanup() }
-        for width in [1400.0, 900.0, 600.0] {
-            window.setContentSize(NSSize(width: width, height: 800))
-            hosting.layoutSubtreeIfNeeded()
-            // 配置用の幅は間引いて更新されるため、更新間隔より長く待つ。
-            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-            hosting.layoutSubtreeIfNeeded()
-            pump()
-            // 左右の余白16pt×2、スクロールバー16pt、間隔10pt、サムネイル150pt＋セル余白10pt。
-            let available = width - 32 - 16
-            let expected = max(1, Int((available + 10) / (model.thumbnailSize + 10)))
-            XCTAssertEqual(model.gridColumnsCount, expected, "width \(width)")
-        }
-    }
-
     // MARK: - 補助
 
     private func measureResize(showsList: Bool) throws -> Result {

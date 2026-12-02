@@ -89,19 +89,25 @@ final class MediaCollectionViewTests: XCTestCase {
         XCTAssertTrue(titles.contains("Finderで表示"))
     }
 
+    /// 実際に1行目に並んでいるセルの数。
+    static func firstRowCount(_ collection: NSCollectionView) -> Int {
+        let frames = (0..<collection.numberOfItems(inSection: 0)).compactMap {
+            collection.layoutAttributesForItem(at: IndexPath(item: $0, section: 0))?.frame
+        }
+        guard let top = frames.first?.minY else { return 0 }
+        return frames.filter { abs($0.minY - top) < 0.5 }.count
+    }
+
     func testColumnsFollowWidthEveryLayout() throws {
         let (model, window, host, collection) = makeHost(width: 900)
         let wide = model.gridColumnsCount
-        XCTAssertEqual(wide, GridViewContent.columnsCount(width: collection.enclosingScrollView!.frame.width,
-                                                          thumbnailSize: 100))
+        XCTAssertEqual(wide, Self.firstRowCount(collection), "上下キーの列数は実際の列数")
         window.setContentSize(NSSize(width: 600, height: 700))
         host.layoutSubtreeIfNeeded()
         collection.layoutSubtreeIfNeeded()
         // 先送りせず、その場で列数が変わる。
         XCTAssertLessThan(model.gridColumnsCount, wide)
-        XCTAssertEqual(model.gridColumnsCount,
-                       GridViewContent.columnsCount(width: collection.enclosingScrollView!.frame.width,
-                                                    thumbnailSize: 100))
+        XCTAssertEqual(model.gridColumnsCount, Self.firstRowCount(collection))
     }
 
     func testListModeUsesOneColumnRows() throws {
@@ -179,5 +185,114 @@ final class MediaCollectionMouseTests: XCTestCase {
 
         // 何もない所（セルの外）をクリックしても選択は変わらない。
         XCTAssertNil(collection.itemIndex(at: NSPoint(x: 2, y: 2)))
+    }
+
+    private func makeScrollingHost(count: Int = 200) throws
+        -> (MainViewModel, NSWindow, NSView, MediaCollectionNSView) {
+        let defaults = UserDefaults.standard
+        let original = defaults.object(forKey: "showMediaAsList")
+        defaults.set(false, forKey: "showMediaAsList")
+        addTeardownBlock {
+            if let original { defaults.set(original, forKey: "showMediaAsList") }
+            else { defaults.removeObject(forKey: "showMediaAsList") }
+        }
+        let model = MainViewModel(persistenceController: PersistenceController(inMemory: true), inMemory: true)
+        model.thumbnailSize = 76.3427734375
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Keys-\(UUID())")
+        model.fileItems = (0..<count).map {
+            FileItem(url: directory.appendingPathComponent("photo-\($0).jpg"), isDirectory: false)
+        }
+        let host = NSHostingView(rootView: GridView(viewModel: model))
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1000, height: 600),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        addTeardownBlock { window.orderOut(nil); window.contentView = nil }
+        settle(host)
+        let collection = try XCTUnwrap(Self.find(MediaCollectionNSView.self, in: host))
+        return (model, window, host, collection)
+    }
+
+    private func settle(_ host: NSView) {
+        for _ in 0..<10 { host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T { return match }
+        for subview in view.subviews { if let found = find(type, in: subview) { return found } }
+        return nil
+    }
+
+    private func frame(of index: Int, in collection: NSCollectionView) throws -> NSRect {
+        try XCTUnwrap(collection.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame)
+    }
+
+    /// 上下キーは、実際の列数で同じ列の1つ上・下へ移動する（幅・サイズを変えた後も）。
+    func testUpDownMovesToSameColumnAfterLayoutChanges() throws {
+        let (model, window, host, collection) = try makeScrollingHost()
+        func checkDown(from index: Int, _ label: String) throws {
+            model.selectFile(model.fileItems[index])
+            settle(host)
+            model.moveDown()
+            settle(host)
+            let target = try XCTUnwrap(model.fileItems.firstIndex(where: { $0.id == model.currentFile?.id }))
+            let from = try frame(of: index, in: collection)
+            let to = try frame(of: target, in: collection)
+            XCTAssertEqual(to.minX, from.minX, accuracy: 0.5, "\(label) 同じ列")
+            XCTAssertGreaterThan(to.minY, from.minY, label)
+            XCTAssertEqual(target - index, MediaCollectionViewTests.firstRowCount(collection), "\(label) 1行下")
+            model.moveUp()
+            settle(host)
+            XCTAssertEqual(model.currentFile?.id, model.fileItems[index].id, "\(label) 上で戻る")
+        }
+        try checkDown(from: 2, "初期")
+        window.setContentSize(NSSize(width: 640, height: 600))
+        settle(host)
+        try checkDown(from: 5, "幅を狭めた後")
+        model.thumbnailSize = 150
+        settle(host)
+        try checkDown(from: 1, "サムネイルを大きくした後")
+    }
+
+    /// キーで移動して見えなくなったら、最小限だけスクロールする。
+    func testKeyboardMoveRevealsWithMinimalScroll() throws {
+        let (model, _, host, collection) = try makeScrollingHost()
+        let clip = try XCTUnwrap(collection.enclosingScrollView?.contentView)
+        model.selectFile(model.fileItems[0])
+        settle(host)
+        for _ in 0..<8 { model.moveDown(); settle(host) }
+        let current = try XCTUnwrap(model.fileItems.firstIndex(where: { $0.id == model.currentFile?.id }))
+        let target = try frame(of: current, in: collection)
+        let visible = clip.bounds
+        XCTAssertTrue(visible.contains(target), "選択した項目が見えている")
+        XCTAssertEqual(target.maxY, visible.maxY, accuracy: 20, "下端に合わせる最小限のスクロール")
+    }
+
+    /// ⌘クリック・⇧クリック・クリックでは表示位置が動かない。
+    func testMouseSelectionKeepsScrollPosition() throws {
+        let (model, window, host, collection) = try makeScrollingHost()
+        let scroll = try XCTUnwrap(collection.enclosingScrollView)
+        // 下の方を選んでから、少し上へスクロールしておく（選択中の項目は見えない位置）。
+        model.selectFile(model.fileItems[150])
+        settle(host)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 300))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        settle(host)
+        let before = scroll.contentView.bounds.origin
+        for (index, modifiers) in [(20, NSEvent.ModifierFlags.command), (22, .shift), (24, []), (26, .command)] {
+            let visible = collection.indexPathsForVisibleItems().map(\.item)
+            let item = visible.contains(index + 10) ? index + 10 : try XCTUnwrap(visible.sorted().dropFirst(4).first)
+            let view = try XCTUnwrap(collection.item(at: IndexPath(item: item, section: 0))).view
+            let location = collection.convert(NSPoint(x: view.frame.midX, y: view.frame.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: location, modifierFlags: modifiers,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+            }
+            settle(host)
+            XCTAssertEqual(scroll.contentView.bounds.origin.y, before.y, accuracy: 0.5, "修飾キー \(modifiers.rawValue)")
+        }
     }
 }

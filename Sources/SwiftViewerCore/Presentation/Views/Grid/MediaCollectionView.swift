@@ -61,8 +61,11 @@ struct MediaCollectionView: NSViewRepresentable {
                           force: false)
         coordinator.refreshVisibleCells()
         if modeChanged || coordinator.lastScrolledFile != viewModel.currentFile?.id {
-            if viewModel.isAutoScrollEnabled || modeChanged {
-                coordinator.scrollToCurrentFile(animated: !modeChanged)
+            if modeChanged {
+                coordinator.scrollToCurrentFile(animated: false)
+            } else if viewModel.isAutoScrollEnabled {
+                // キー操作で選択が動いたときは、見えていなければ最小限だけスクロールする。
+                coordinator.revealCurrentFile()
             }
             coordinator.lastScrolledFile = viewModel.currentFile?.id
         }
@@ -149,6 +152,18 @@ struct MediaCollectionView: NSViewRepresentable {
             }
         }
 
+        /// 選択中の項目が全部見えていなければ、近い方の端に合わせて最小限スクロールする。
+        func revealCurrentFile() {
+            guard let collectionView, let file = viewModel.currentFile,
+                  let index = items.firstIndex(where: { $0.id == file.id }) else { return }
+            let indexPath = IndexPath(item: index, section: 0)
+            collectionView.layoutSubtreeIfNeeded()
+            guard let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return }
+            let visible = collectionView.visibleRect
+            guard frame.minY < visible.minY || frame.maxY > visible.maxY else { return }
+            collectionView.scrollToItems(at: [indexPath], scrollPosition: .nearestHorizontalEdge)
+        }
+
         private func configure(_ cell: NSCollectionViewItem, item: FileItem) {
             let metadata = viewModel.metadataCache[item.url.standardizedFileURL]
             if let cell = cell as? MediaGridItem {
@@ -193,10 +208,11 @@ struct MediaCollectionView: NSViewRepresentable {
 
         func select(index: Int, modifiers: NSEvent.ModifierFlags) {
             guard let item = item(at: index) else { return }
+            // マウスでの選択では表示位置を動かさない（自動スクロールはキー操作のときだけ）。
             if modifiers.contains(.command) {
-                viewModel.toggleSelection(item)
+                viewModel.selectFile(item, toggle: true, autoScroll: false)
             } else if modifiers.contains(.shift) {
-                viewModel.selectRange(to: item)
+                viewModel.selectFile(item, extend: true, autoScroll: false)
             } else {
                 viewModel.selectFile(item, autoScroll: false)
             }
@@ -260,8 +276,6 @@ struct MediaCollectionView: NSViewRepresentable {
         func layoutAttributes(for width: CGFloat, contentWidth: CGFloat) -> MediaCollectionLayout.Attributes {
             switch mode {
             case .grid:
-                let count = GridViewContent.columnsCount(width: width, thumbnailSize: thumbnailSize)
-                if viewModel.gridColumnsCount != count { viewModel.gridColumnsCount = count }
                 // セルの大きさは幅に関係なく一定にし、余りは列の間隔に回す（フローレイアウトが行を均等に配る）。
                 // 幅が変わってもセルは位置が動くだけで、中身の SwiftUI を組み直さない。
                 return .init(itemSize: NSSize(width: ceil(thumbnailSize + 10), height: gridCellHeight),
@@ -269,10 +283,15 @@ struct MediaCollectionView: NSViewRepresentable {
                              insets: NSEdgeInsets(top: 16, left: GridViewContent.horizontalPadding,
                                                   bottom: 16, right: GridViewContent.horizontalPadding))
             case .list:
-                if viewModel.gridColumnsCount != 1 { viewModel.gridColumnsCount = 1 }
                 return .init(itemSize: NSSize(width: max(1, contentWidth), height: MediaListMetrics.rowHeight),
                              spacing: 0, insets: NSEdgeInsetsZero)
             }
+        }
+
+        /// 実際に並んだ列数を、上下キーで移動する列数として使う（レイアウトが唯一の情報源）。
+        func layoutDidPrepare(columns: Int) {
+            let count = mode == .list ? 1 : max(1, columns)
+            if viewModel.gridColumnsCount != count { viewModel.gridColumnsCount = count }
         }
 
         // MARK: NSCollectionViewDataSource
@@ -433,6 +452,7 @@ final class ActionMenuItem: NSMenuItem {
 @MainActor
 protocol MediaCollectionMetrics: AnyObject {
     func layoutAttributes(for width: CGFloat, contentWidth: CGFloat) -> MediaCollectionLayout.Attributes
+    func layoutDidPrepare(columns: Int)
 }
 
 /// 幅が変わるたびに項目の大きさを計算し直すフローレイアウト。
@@ -461,6 +481,14 @@ final class MediaCollectionLayout: NSCollectionViewFlowLayout {
             preparedWidth = width
         }
         super.prepare()
+        // 1行目に並んだ項目の数＝実際の列数。
+        if let metrics, let collectionView, collectionView.numberOfSections > 0,
+           collectionView.numberOfItems(inSection: 0) > 0,
+           let first = layoutAttributesForItem(at: IndexPath(item: 0, section: 0)) {
+            let row = NSRect(x: 0, y: first.frame.minY, width: collectionViewContentSize.width, height: 1)
+            let columns = layoutAttributesForElements(in: row).filter { $0.representedElementCategory == .item }.count
+            MainActor.assumeIsolated { metrics.layoutDidPrepare(columns: columns) }
+        }
     }
 
     override func shouldInvalidateLayout(forBoundsChange newBounds: NSRect) -> Bool {

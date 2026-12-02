@@ -122,18 +122,6 @@ struct GridViewContent: View {
     static let columnSpacing: CGFloat = 10
     static let horizontalPadding: CGFloat = 16
 
-    /// 幅とサムネイルサイズから列数を求める。左右の余白とスクロールバーの幅を確保する。
-    static func columnsCount(width: CGFloat, thumbnailSize: CGFloat) -> Int {
-        let available = max(0, width - 2 * horizontalPadding - 16)
-        return max(1, Int((available + columnSpacing) / (thumbnailSize + columnSpacing)))
-    }
-
-    /// 列の幅。余白を除いた幅を列で等分する。
-    static func columnWidth(width: CGFloat, thumbnailSize: CGFloat, count: Int) -> CGFloat {
-        let available = width - 2 * horizontalPadding - columnSpacing * CGFloat(count - 1)
-        return max(thumbnailSize, available / CGFloat(count))
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             FilterBarView(viewModel: viewModel)
