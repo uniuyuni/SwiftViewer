@@ -114,6 +114,12 @@ class ThumbnailGenerator {
         guard !Task.isCancelled else { return nil }
         let cacheKey = thumbnailKey(for: url, size: size, revision: revision)
         if let cached = ImageCacheService.shared.image(forKey: cacheKey) { return cached }
+        // 先に作っておいた（または前回作った）サムネイルはディスクから読む。
+        if let stored = diskCache.image(forKey: cacheKey) {
+            let thumbnail = Self.wrap(stored)
+            if priority != .background { ImageCacheService.shared.setImage(thumbnail, forKey: cacheKey) }
+            return thumbnail
+        }
         guard await concurrencyManager.acquire(priority) else { return nil }
         defer { Task { await concurrencyManager.release(priority) } }
         guard !Task.isCancelled else { return nil }
@@ -123,10 +129,25 @@ class ThumbnailGenerator {
         }) {
             guard !Task.isCancelled else { return nil }
             let thumbnail = Self.wrap(image)
-            ImageCacheService.shared.setImage(thumbnail, forKey: cacheKey)
+            diskCache.store(image, forKey: cacheKey)
+            // 先行作成分はメモリに置かず、ディスクだけに残す。
+            if priority != .background { ImageCacheService.shared.setImage(thumbnail, forKey: cacheKey) }
             return thumbnail
         }
         return await legacyThumbnail(for: url, size: size, orientation: orientation, revision: revision)
+    }
+
+    /// ディスクのサムネイルキャッシュ（テストで差し替えられるよう変数にしている）。
+    var diskCache = ThumbnailDiskCache.shared
+
+    /// 見えていない項目のサムネイルを低い優先度で作ってディスクに置く。作成済みなら何もしない。
+    /// 戻り値は、作成済みまたは作成できたかどうか。
+    func prefetchThumbnail(for url: URL, size: CGSize, orientation: Int?, revision: Date?) async -> Bool {
+        let cacheKey = thumbnailKey(for: url, size: size, revision: revision)
+        if ImageCacheService.shared.image(forKey: cacheKey) != nil || diskCache.contains(cacheKey) { return true }
+        guard FileManager.default.isReadableFile(atPath: url.path) else { return false }
+        return await generateThumbnail(for: url, size: size, orientation: orientation,
+                                       priority: .background, revision: revision) != nil
     }
 
     private func thumbnailKey(for url: URL, size: CGSize, revision: Date?) -> String {

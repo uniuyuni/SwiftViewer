@@ -36,9 +36,21 @@ struct MediaCollectionView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
+        // スクロールで表示範囲が変わったら、先行作成の順番を入れ替える。
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        coordinator.boundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
+        ) { [weak coordinator] _ in
+            MainActor.assumeIsolated { coordinator?.visibleRangeDidChange() }
+        }
         coordinator.apply(items: viewModel.fileItems, mode: mode, thumbnailSize: viewModel.thumbnailSize, force: true)
         coordinator.scrollToCurrentFile(animated: false)
         return scrollView
+    }
+
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.prefetcher.cancel()
+        if let observer = coordinator.boundsObserver { NotificationCenter.default.removeObserver(observer) }
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
@@ -66,6 +78,9 @@ struct MediaCollectionView: NSViewRepresentable {
         private var itemIDs: [String] = []
         private var thumbnailSize: CGFloat = 0
         var lastScrolledFile: String?
+        /// 見えていない項目のサムネイルを先に作る。
+        let prefetcher = ThumbnailPrefetcher()
+        var boundsObserver: NSObjectProtocol?
 
         init(viewModel: MainViewModel, mode: Mode) {
             self.viewModel = viewModel
@@ -80,13 +95,35 @@ struct MediaCollectionView: NSViewRepresentable {
             items = newItems
             mode = newMode
             thumbnailSize = newSize
+            if itemsChanged || layoutChanged {
+                restartPrefetch()
+            }
             if itemsChanged || newMode != oldMode {
                 itemIDs = ids
                 collectionView?.reloadData()
+                DispatchQueue.main.async { [weak self] in self?.visibleRangeDidChange() }
             } else if layoutChanged {
                 collectionView?.collectionViewLayout?.invalidateLayout()
                 refreshVisibleCells()
             }
+        }
+
+        /// セルが読み込むのと同じ大きさで、全項目のサムネイルを先に作り始める。
+        private func restartPrefetch() {
+            let side: CGFloat = mode == .grid ? thumbnailSize : 28
+            prefetcher.start(items: items, size: ThumbnailGenerator.visibleThumbnailSize(for: side),
+                             visible: visibleRange())
+        }
+
+        func visibleRange() -> Range<Int> {
+            guard let collectionView else { return 0..<0 }
+            let indexes = collectionView.indexPathsForVisibleItems().map(\.item)
+            guard let low = indexes.min(), let high = indexes.max() else { return 0..<0 }
+            return low..<(high + 1)
+        }
+
+        func visibleRangeDidChange() {
+            prefetcher.updateVisible(visibleRange())
         }
 
         /// 表示中のセルの中身（ファイル情報・大きさ）を更新する。

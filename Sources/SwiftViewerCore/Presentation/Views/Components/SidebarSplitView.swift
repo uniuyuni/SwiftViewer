@@ -118,5 +118,5 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
 
 /// サイドバーと詳細ペインの開閉アニメーションの共通設定。
 enum PaneAnimation {
-    static let duration: TimeInterval = 0.15
+    static let duration: TimeInterval = 0.075
 }

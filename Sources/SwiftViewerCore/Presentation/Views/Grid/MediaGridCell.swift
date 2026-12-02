@@ -12,16 +12,62 @@ struct MediaGridCellState: Equatable {
     var isFavorite: Bool
 }
 
-/// グリッドのセル。SwiftUI のホストを使わず AppKit で直接描き、幅が変わっても位置が動くだけにする。
+/// グリッドのセル。SwiftUI のホストを使わず AppKit で描き、幅が変わっても位置が動くだけにする。
+///
+/// サムネイルはレイヤーの contents に置き、拡大縮小と色の変換を Core Animation（GPU）に任せる。
+/// セルを描き直しても、サムネイルを CPU で描き直したり色変換したりしない。
 final class MediaGridCellView: NSView {
-    var state: MediaGridCellState? { didSet { if state != oldValue { needsDisplay = true } } }
-    var thumbnail: CGImage? { didSet { needsDisplay = true } }
-    var isLoading = false { didSet { if isLoading != oldValue { needsDisplay = true } } }
+    var state: MediaGridCellState? {
+        didSet {
+            guard state != oldValue else { return }
+            // ファイル名・選択枠が変わるときだけ本体を描き直す（印だけの変化は重ねたビューで描く）。
+            if state?.name != oldValue?.name || state?.isSelected != oldValue?.isSelected
+                || state?.thumbnailSize != oldValue?.thumbnailSize {
+                needsDisplay = true
+            }
+            overlayView.state = state
+            // 何も印がないセルは重ねたビューを隠し、描画用のメモリを確保しない。
+            overlayView.isHidden = !(state.map(MediaGridOverlayView.hasMarks) ?? false)
+            if state?.thumbnailSize != oldValue?.thumbnailSize { needsLayout = true }
+        }
+    }
+    var thumbnail: CGImage? {
+        didSet {
+            thumbnailView.image = thumbnail
+            updatePlaceholderSymbol()
+        }
+    }
+    var isLoading = false { didSet { updatePlaceholderSymbol() } }
+
+    /// 読み込めなかったときだけ「写真」の記号を出す。出し入れが変わるときだけ描き直す。
+    private var showsPlaceholderSymbol = false
+    private func updatePlaceholderSymbol() {
+        let shows = thumbnail == nil && !isLoading
+        if shows != showsPlaceholderSymbol {
+            showsPlaceholderSymbol = shows
+            needsDisplay = true
+        }
+    }
+
+    private let thumbnailView = ThumbnailLayerView()
+    private let overlayView = MediaGridOverlayView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        // ファイル名などの描画命令は別スレッドで実行させる。
+        layer?.drawsAsynchronously = true
+        addSubview(thumbnailView)
+        addSubview(overlayView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override var isFlipped: Bool { true }
     /// クリックやドラッグはコレクションビューで受ける。
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override var wantsUpdateLayer: Bool { false }
 
     private static let nameAttributes: [NSAttributedString.Key: Any] = {
         let paragraph = NSMutableParagraphStyle()
@@ -35,7 +81,14 @@ final class MediaGridCellView: NSView {
     /// サムネイルの枠（セルの上端から 5pt、中央寄せ）。
     func thumbnailRect(in bounds: NSRect) -> NSRect {
         let side = state?.thumbnailSize ?? 0
-        return NSRect(x: (bounds.width - side) / 2, y: 5, width: side, height: side)
+        return NSRect(x: ((bounds.width - side) / 2).rounded(), y: 5, width: side, height: side)
+    }
+
+    override func layout() {
+        super.layout()
+        let frame = thumbnailRect(in: bounds)
+        thumbnailView.frame = frame
+        overlayView.frame = frame
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -45,33 +98,69 @@ final class MediaGridCellView: NSView {
             NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
         }
         let frame = thumbnailRect(in: bounds)
-        if let thumbnail, let context = NSGraphicsContext.current?.cgContext {
-            let scale = min(frame.width / CGFloat(thumbnail.width), frame.height / CGFloat(thumbnail.height))
-            let size = NSSize(width: CGFloat(thumbnail.width) * scale, height: CGFloat(thumbnail.height) * scale)
-            let rect = NSRect(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2,
-                              width: size.width, height: size.height)
-            context.saveGState()
-            // 上下反転した座標系に合わせて画像を描く。
-            context.translateBy(x: 0, y: rect.maxY + rect.minY)
-            context.scaleBy(x: 1, y: -1)
-            context.interpolationQuality = .high
-            context.draw(thumbnail, in: rect)
-            context.restoreGState()
-        } else {
-            NSColor.gray.withAlphaComponent(0.1).setFill()
-            frame.fill()
-            if !isLoading, let symbol = NSImage(systemSymbolName: "photo", accessibilityDescription: nil) {
+        if showsPlaceholderSymbol {
+            if let symbol = NSImage(systemSymbolName: "photo", accessibilityDescription: nil) {
                 let tinted = symbol.withSymbolConfiguration(.init(paletteColors: [.secondaryLabelColor])) ?? symbol
                 let size = NSSize(width: 18, height: 14)
                 tinted.draw(in: NSRect(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2,
                                        width: size.width, height: size.height))
             }
         }
-        drawOverlay(state, in: frame)
-
         let nameRect = NSRect(x: 5, y: frame.maxY + 4, width: bounds.width - 10, height: bounds.height - frame.maxY - 4)
         (state.name as NSString).draw(with: nameRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                                       attributes: Self.nameAttributes)
+    }
+}
+
+private class PassThroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// サムネイルをレイヤーの contents として表示する（CPU で描かない）。
+/// 画像がない間は灰色の下地をレイヤーの背景色で表す。
+private final class ThumbnailLayerView: PassThroughView {
+    var image: CGImage? {
+        didSet { if image !== oldValue { needsDisplay = true } }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.contentsGravity = .resizeAspect
+        layer.minificationFilter = .trilinear
+        layer.contents = image
+        layer.backgroundColor = image == nil ? NSColor.gray.withAlphaComponent(0.1).cgColor : nil
+    }
+}
+
+/// サムネイルの上に重ねる印（選択、カラーラベル・フラグ、星・お気に入り）。従来の GridItemOverlay と同じ配置。
+private final class MediaGridOverlayView: PassThroughView {
+    var state: MediaGridCellState? { didSet { if state != oldValue { needsDisplay = true } } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.drawsAsynchronously = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var isFlipped: Bool { true }
+
+    static func hasMarks(_ state: MediaGridCellState) -> Bool {
+        state.isSelected || (state.showsOverlay
+            && (state.colorLabel != nil || state.flagStatus != 0 || state.rating > 0 || state.isFavorite))
     }
 
     private func drawSymbol(_ name: String, color: NSColor, size: CGFloat, at point: NSPoint) {
@@ -81,8 +170,9 @@ final class MediaGridCellView: NSView {
         image.draw(in: NSRect(origin: point, size: image.size))
     }
 
-    /// 選択の印、カラーラベル・フラグ、星・お気に入り（従来の GridItemOverlay と同じ配置）。
-    private func drawOverlay(_ state: MediaGridCellState, in frame: NSRect) {
+    override func draw(_ dirtyRect: NSRect) {
+        guard let state else { return }
+        let frame = bounds
         if state.isSelected, let check = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(paletteColors: [.white, .systemBlue])) {
             let size = check.size
@@ -91,8 +181,8 @@ final class MediaGridCellView: NSView {
         }
         guard state.showsOverlay else { return }
 
-        var x = frame.minX + 0
-        let top = frame.minY - 0
+        var x = frame.minX
+        let top = frame.minY
         if let color = state.colorLabel {
             NSColor.white.setFill()
             NSBezierPath(ovalIn: NSRect(x: x, y: top, width: 10, height: 10)).fill()
@@ -125,7 +215,7 @@ final class MediaGridItem: NSCollectionViewItem {
     var cellView: MediaGridCellView { view as! MediaGridCellView }
 
     override func loadView() {
-        view = MediaGridCellView()
+        view = MediaGridCellView(frame: .zero)
     }
 
     override func prepareForReuse() {
@@ -133,8 +223,8 @@ final class MediaGridItem: NSCollectionViewItem {
         loadTask?.cancel()
         loadTask = nil
         loadedKey = nil
+        cellView.isLoading = true
         cellView.thumbnail = nil
-        cellView.isLoading = false
     }
 
     @MainActor

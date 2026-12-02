@@ -47,9 +47,18 @@ actor ImageWorkLimiter {
     }
 
     private func canStart(_ priority: Priority) -> Bool {
-        // 一覧のデコードが詰まっていても、選択画像用の枠を残す。
-        let activeLimit = priority == .selected ? capacity : capacity - 1
-        return active < activeLimit && (priority != .background || backgroundActive < max(1, capacity - 2))
+        // バックグラウンド（見えていない項目の先行作成など）は表示用とは別枠で数え、
+        // 表示用の枠を減らさない。表示用の枠が埋まっている間は新しく始めない。
+        let foreground = active - backgroundActive
+        switch priority {
+        case .selected:
+            // 一覧のデコードが詰まっていても、選択画像用の枠を残す。
+            return foreground < capacity
+        case .visible:
+            return foreground < capacity - 1
+        case .background:
+            return backgroundActive < max(1, capacity - 2) && foreground < capacity - 1
+        }
     }
 
     private func hasWaiting(above priority: Priority) -> Bool {
