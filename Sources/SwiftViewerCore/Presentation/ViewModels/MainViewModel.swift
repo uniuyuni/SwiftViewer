@@ -166,6 +166,7 @@ public class MainViewModel: ObservableObject {
         newWindow.level = .normal
         newWindow.collectionBehavior = [.fullScreenAuxiliary, .canJoinAllSpaces] // Allow showing on top/spaces
         newWindow.isReleasedWhenClosed = false // We manage lifecycle
+        newWindow.displaysWhenScreenProfileChanges = true // 表示プロファイル変更時に再描画
         
         newWindow.setFrame(target.frame, display: true)
         newWindow.makeKeyAndOrderFront(nil)

@@ -16,6 +16,10 @@ public struct MainWindow: View {
             .task {
                 await viewModel.loadRootFolders(restoreSelection: true)
             }
+            // 別の表示プロファイルの画面へ移ったときに、移動先の色で再描画する。
+            .background(WindowAccessor { window in
+                window?.displaysWhenScreenProfileChanges = true
+            })
             // Global Quick Look Shortcut
             .background(
                 Button("Quick Look") {
