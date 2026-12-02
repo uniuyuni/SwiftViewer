@@ -5,7 +5,13 @@ import CoreData
 public class PersistenceController {
     public static let shared = PersistenceController()
 
-    public var container: NSPersistentContainer
+    /// カタログの切り替えでメインスレッドから差し替え、バックグラウンドからも読むので、ロックで守る。
+    private let containerLock = NSLock()
+    private var storedContainer: NSPersistentContainer!
+    public var container: NSPersistentContainer {
+        get { containerLock.withLock { storedContainer } }
+        set { containerLock.withLock { storedContainer = newValue } }
+    }
     private var currentStoreURL: URL?
 
     private static var _cachedModel: NSManagedObjectModel?
@@ -178,7 +184,7 @@ public class PersistenceController {
         return context
     }
     
-    private static func createProgrammaticModel() -> NSManagedObjectModel {
+    static func createProgrammaticModel() -> NSManagedObjectModel {
         let model = NSManagedObjectModel()
         
         // Entities
@@ -229,7 +235,9 @@ public class PersistenceController {
         cat_importing.attributeType = .booleanAttributeType
         cat_importing.defaultValue = false
         cat_importing.isOptional = false
-        
+
+        // SwiftPM のビルドでは .xcdatamodeld がコンパイルされず、実際にはこのモデルが使われる。
+        // SwiftViewer.xcdatamodel はこのモデルと同じ属性にそろえておく（CoreDataModelConsistencyTests）。
         catalog.properties = [cat_id, cat_name, cat_created, cat_modified, cat_color, cat_importing]
         
         // Properties - MediaItem
@@ -540,7 +548,6 @@ public class PersistenceController {
         col_type.attributeType = .stringAttributeType
         col_type.isOptional = true
         
-        collection.properties = [col_id, col_name, col_type]
         
         // Relationships
         let cat_items = NSRelationshipDescription()

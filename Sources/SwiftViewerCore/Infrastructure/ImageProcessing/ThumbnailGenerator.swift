@@ -89,7 +89,7 @@ class ThumbnailGenerator {
             ), let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                let width = properties[kCGImagePropertyPixelWidth] as? Int,
                let height = properties[kCGImagePropertyPixelHeight] as? Int,
-               let pixels = Self.imageThumbnail(from: source, maxEdge: max(width, height), useEmbedded: false) {
+               let pixels = Self.imageThumbnail(from: source, maxEdge: max(width, height), useEmbedded: false, hdr: true) {
                 return DetailImage(pixels: pixels)
             }
             return prepare(NSImage(contentsOf: item.url) ?? RawImageLoader.loadRaw(url: item.url))
@@ -319,115 +319,7 @@ class ThumbnailGenerator {
         return nil
     }
     
-    func generateThumbnailAndMetadataAsync(for url: URL, size: CGSize) async -> (NSImage?, ExifMetadata?) {
-        guard await concurrencyManager.acquire(.background) else { return (nil, nil) }
-        defer { Task { await concurrencyManager.release(.background) } }
-        guard !Task.isCancelled else { return (nil, nil) }
 
-        let key = "\(url.path)_\(Int(size.width))x\(Int(size.height))_v5"
-        
-        // Check cache for image
-        let cachedImage = ImageCacheService.shared.image(forKey: key)
-        
-        // If image is cached, we still might need metadata if it's not in DB.
-        // But ThumbnailGenerationService only calls this if it needs to generate thumbnail OR check metadata?
-        // Actually, if image is cached, we return it. Metadata might be skipped.
-        // But we want to ensure metadata is extracted.
-        // If we return (cachedImage, nil), the service won't update metadata.
-        // So we should probably extract metadata even if image is cached?
-        // Reading metadata is fast.
-        // But if we have thousands of files, reading all is slow.
-        // The service should only call this if it needs to.
-        
-        var image: NSImage? = cachedImage
-        var metadata: ExifMetadata? = nil
-        
-        let ext = url.pathExtension.lowercased()
-        let isRaw = FileConstants.rawExtensions.contains(ext)
-        
-        // Create Source
-        let imageSourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, imageSourceOptions) else {
-             return (image, nil)
-        }
-        
-        // Extract Metadata
-        metadata = ExifReader.extractMetadata(from: imageSource)
-        
-        // RAW: Use ExifTool for reliable metadata (especially Orientation)
-        // Always try ExifTool for RAWs, even if image is cached, because CoreGraphics metadata is often incomplete for RAWs.
-        if isRaw {
-            if let exifToolMeta = ExifReader.shared.readExifUsingExifTool(from: url) {
-                metadata = exifToolMeta
-            }
-        }
-        
-        // Generate Thumbnail if needed
-        if image == nil {
-            if isRaw {
-                // Try with applyTransform: true first to get correct orientation
-                // Skip RAF
-                if ext != "raf", let img = downsample(imageAt: url, to: size, applyTransform: true) {
-                    image = img
-                    ImageCacheService.shared.setImage(img, forKey: key)
-                }
-            } else {
-                // RGB
-                if let img = downsample(imageAt: url, to: size, applyTransform: true) {
-                    image = img
-                    ImageCacheService.shared.setImage(img, forKey: key)
-                } else if let img = NSImage(contentsOf: url) {
-                    image = img
-                    ImageCacheService.shared.setImage(img, forKey: key)
-                }
-            }
-        }
-        
-        // Check if generated image is too small for RAWs OR if generation failed (Fallback Logic)
-        if isRaw {
-            var shouldFallback = false
-            
-            if let img = image {
-                let thumbLongEdge = max(img.size.width, img.size.height)
-                let targetLongEdge = max(size.width, size.height)
-                
-                // If generated image is significantly smaller (e.g. < 90% of target), try fallback
-                if thumbLongEdge < targetLongEdge * 0.9 {
-                    shouldFallback = true
-                }
-            } else {
-                shouldFallback = true
-            }
-            
-            if shouldFallback {
-                if let largePreview = EmbeddedPreviewExtractor.shared.extractPreview(from: url) {
-                    if let resized = resize(image: largePreview, to: size) {
-                        image = resized
-                        ImageCacheService.shared.setImage(resized, forKey: key)
-                    } else {
-                        // Use full size if resize fails
-                        // Use full size if resize fails
-                        image = largePreview
-                        
-                        // Rotate if needed (we don't have orientation passed here? We do have metadata!)
-                        // But wait, generateThumbnailAndMetadataSync doesn't take orientation arg.
-                        // It extracts metadata.
-                        // So we should use the extracted metadata orientation!
-                        // EmbeddedPreviewExtractor already handles rotation. Do not rotate again.
-                        // if let meta = metadata, let orientation = meta.orientation { ... }
-                        
-                        ImageCacheService.shared.setImage(image!, forKey: key)
-                    }
-                }
-            }
-        }
-        
-        return (image, metadata)
-    }
-
-    func generateThumbnailAsync(for url: URL, size: CGSize) async -> NSImage? {
-        return await generateThumbnailAndMetadataAsync(for: url, size: size).0
-    }
 
     func generateOfflinePreview(for url: URL, orientation: Int?, maxEdge: Int) async -> CGImage? {
         if FileConstants.allowedVideoExtensions.contains(url.pathExtension.lowercased()) {
@@ -499,15 +391,18 @@ class ThumbnailGenerator {
     }
 
     private static func imageThumbnail(
-        from source: CGImageSource, maxEdge: Int, useEmbedded: Bool, transform: Bool = true
+        from source: CGImageSource, maxEdge: Int, useEmbedded: Bool, transform: Bool = true, hdr: Bool = false
     ) -> CGImage? {
-        CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        var options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: !useEmbedded,
             kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailWithTransform: transform,
             kCGImageSourceThumbnailMaxPixelSize: maxEdge
-        ] as CFDictionary)
+        ]
+        // 詳細表示では HDR（PQ/HLG、ゲインマップ付き HEIC・JPEG）を HDR のまま取り出す。
+        if hdr { options[kCGImageSourceDecodeRequest] = kCGImageSourceDecodeToHDR }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     static func scaled(_ image: CGImage, to maxEdge: Int) -> CGImage? {
@@ -578,42 +473,13 @@ class ThumbnailGenerator {
     }
     
     func rotate(image: NSImage, orientation: Int) -> NSImage? {
-        var degrees: CGFloat = 0
-        switch orientation {
-        case 3, 4: degrees = 180
-        case 6, 5: degrees = -90 // Right -> Rotate Clockwise 90? No, CG coords are different.
-            // EXIF 6 (Right Top) means the 0th row is visual right side. We need to rotate 90 CW?
-            // Let's stick to standard mapping.
-            // 6: 90 CW (or -90 CCW?)
-            // In AsyncThumbnailView we used: 6 -> 90 degrees.
-            // Here we rotate the IMAGE.
-            degrees = -90 // 90 CW
-        case 8, 7: degrees = 90 // 90 CCW
-        default: return image
-        }
-        
-        // If 0, return
-        if degrees == 0 { return image }
-        
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        
-        let radians = degrees * .pi / 180
-        
-        // 回転後の外接矩形を浮動小数点で求めると180°で1px広がるため、縦横は入れ替えだけで決める。
-        let newSize = abs(degrees) == 90
-            ? CGSize(width: image.size.height, height: image.size.width)
-            : image.size
-        
-        guard let context = ColorPreservingContext.make(
-            like: cgImage, width: Int(newSize.width), height: Int(newSize.height)) else { return nil }
-        
-        context.translateBy(x: newSize.width / 2, y: newSize.height / 2)
-        context.rotate(by: radians)
-        context.translateBy(x: -image.size.width / 2, y: -image.size.height / 2)
-        
-        context.draw(cgImage, in: CGRect(origin: .zero, size: image.size))
-        
-        guard let newCGImage = context.makeImage() else { return nil }
-        return NSImage(cgImage: newCGImage, size: newSize)
+        guard (2...8).contains(orientation) else { return image }
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+            let rotated = ColorPreservingContext.applyOrientation(cgImage, orientation: orientation)
+        else { return nil }
+        // 表示上の大きさ（ポイント）は、元の大きさの縦横を向きに合わせて入れ替える。
+        let size = (5...8).contains(orientation)
+            ? CGSize(width: image.size.height, height: image.size.width) : image.size
+        return NSImage(cgImage: rotated, size: size)
     }
 }

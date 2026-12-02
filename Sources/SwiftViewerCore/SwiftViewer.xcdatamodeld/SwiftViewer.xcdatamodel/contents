@@ -4,13 +4,13 @@
         <attribute name="color" optional="YES" attributeType="String"/>
         <attribute name="createdDate" optional="NO" attributeType="Date" defaultDateTimeInterval="0"/>
         <attribute name="id" optional="NO" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="isImporting" optional="NO" attributeType="Boolean" defaultValueString="NO" usesScalarValueType="YES"/>
         <attribute name="modifiedDate" optional="NO" attributeType="Date" defaultDateTimeInterval="0"/>
         <attribute name="name" optional="NO" attributeType="String"/>
         <relationship name="mediaItems" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="MediaItem" inverseName="catalog" inverseEntity="MediaItem"/>
         <relationship name="collections" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="Collection" inverseName="catalog" inverseEntity="Collection"/>
     </entity>
     <entity name="Collection" representedClassName="Collection" syncable="YES">
-        <attribute name="filterCriteria" optional="YES" attributeType="Binary"/>
         <attribute name="id" optional="NO" attributeType="UUID" usesScalarValueType="NO"/>
         <attribute name="name" optional="NO" attributeType="String"/>
         <attribute name="type" optional="NO" attributeType="String"/>

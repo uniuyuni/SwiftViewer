@@ -30,6 +30,7 @@ final class OfflinePreviewStore: @unchecked Sendable {
             do {
                 try FileManager.default.createDirectory(at: catalogDirectory, withIntermediateDirectories: true)
             } catch {
+                Logger.shared.log("OfflinePreviewStore: cannot create \(catalogDirectory.path): \(error)")
                 return nil
             }
         } else if !FileManager.default.fileExists(atPath: url.path) {
@@ -39,6 +40,8 @@ final class OfflinePreviewStore: @unchecked Sendable {
         var connection: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | (createIfNeeded ? SQLITE_OPEN_CREATE : 0)
         guard sqlite3_open_v2(url.path, &connection, flags, nil) == SQLITE_OK, let connection else {
+            let message = connection.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
+            Logger.shared.log("OfflinePreviewStore: cannot open \(url.path): \(message)")
             sqlite3_close(connection)
             return nil
         }
@@ -52,6 +55,7 @@ final class OfflinePreviewStore: @unchecked Sendable {
                 );
                 """
             guard sqlite3_exec(connection, setup, nil, nil, nil) == SQLITE_OK else {
+                Logger.shared.log("OfflinePreviewStore: cannot create table: \(String(cString: sqlite3_errmsg(connection)))")
                 sqlite3_close(connection)
                 return nil
             }
@@ -67,10 +71,22 @@ final class OfflinePreviewStore: @unchecked Sendable {
 
     func contains(_ id: UUID) -> Bool {
         lock.withLock {
-            (try? withStatement("SELECT 1 FROM previews WHERE id=?", id: id) {
-                sqlite3_step($0) == SQLITE_ROW
-            }) ?? false
+            do {
+                return try withStatement("SELECT 1 FROM previews WHERE id=?", id: id) {
+                    let result = sqlite3_step($0)
+                    if result != SQLITE_ROW, result != SQLITE_DONE { logStepFailure(result) }
+                    return result == SQLITE_ROW
+                }
+            } catch {
+                Logger.shared.log("OfflinePreviewStore: lookup failed: \(error)")
+                return false
+            }
         }
+    }
+
+    /// 「データが無い」と DB の異常（ロック中・破損など）を区別できるよう、異常は記録する。
+    private func logStepFailure(_ result: Int32) {
+        Logger.shared.log("OfflinePreviewStore: sqlite error \(result): \(String(cString: sqlite3_errmsg(db)))")
     }
 
     func save(_ preview: CGImage, for id: UUID, maxEdge: Int = OfflinePreviewHEICEncoder.defaultMaxEdge) throws {
@@ -179,7 +195,9 @@ final class OfflinePreviewStore: @unchecked Sendable {
     private func payload(for id: UUID) -> Data? {
         lock.withLock {
             try? withStatement("SELECT payload FROM previews WHERE id=?", id: id) { statement in
-                guard sqlite3_step(statement) == SQLITE_ROW,
+                let result = sqlite3_step(statement)
+                if result != SQLITE_ROW, result != SQLITE_DONE { logStepFailure(result) }
+                guard result == SQLITE_ROW,
                       let bytes = sqlite3_column_blob(statement, 0) else { return nil }
                 return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
             }

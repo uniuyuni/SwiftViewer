@@ -30,6 +30,10 @@ enum LightroomOfflinePreviewImport {
             return Report(failed: items.count, firstError: "オフライン画像の保存先を開けませんでした。")
         }
         let reader = LightroomPreviewReader(catalogURL: catalogURL)
+        if reader == nil {
+            // previews.db が無い・開けない（Lightroom が起動中でロックされている場合を含む）。
+            Logger.shared.log("Lightroom のプレビュー索引を開けません（Lightroom を終了してから再度お試しください）: \(catalogURL.path)")
+        }
         return await withTaskGroup(of: Outcome.self) { group in
             var remaining = items.makeIterator()
             func submit(_ item: Item) {
@@ -70,6 +74,9 @@ enum LightroomOfflinePreviewImport {
                     progress?(Double(processed) / Double(items.count))
                 }
                 if !Task.isCancelled, let item = remaining.next() { submit(item) }
+            }
+            if reader == nil, report.missing > 0, report.firstError == nil {
+                report.firstError = "Lightroom のプレビューを読めませんでした。Lightroom を終了してから、もう一度取り込んでください。"
             }
             return report
         }

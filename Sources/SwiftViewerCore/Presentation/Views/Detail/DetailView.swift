@@ -198,6 +198,8 @@ struct ZoomableImageView: View {
                     Image(decorative: image.pixels, scale: 1)
                         .interpolation(!isSecondary && scale > 1 ? .none : .high)
                         .resizable()
+                        // HDR の画像は、対応ディスプレイでは 1.0 を超える明るさのまま表示する。
+                        .allowedDynamicRange(.high)
                         .frame(width: image.size.width * fit, height: image.size.height * fit)
                         .scaleEffect(scale / fit)
                         .offset(x: transform.offset.width, y: transform.offset.height)

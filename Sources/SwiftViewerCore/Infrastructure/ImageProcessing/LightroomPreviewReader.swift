@@ -217,10 +217,15 @@ final class LightroomPreviewReader: @unchecked Sendable {
     }
 
     private static func colorSpace(_ value: String) -> CGColorSpace? {
-        switch value.lowercased() {
-        case "adobergb": return adobeRGB
+        switch value.lowercased().replacingOccurrences(of: " ", with: "") {
+        case "adobergb", "adobergb1998": return adobeRGB
         case "srgb": return sRGB
-        default: return nil
+        case "displayp3", "p3": return CGColorSpace(name: CGColorSpace.displayP3)
+        case "prophoto", "prophotorgb", "rommrgb": return CGColorSpace(name: CGColorSpace.rommrgb)
+        default:
+            // 分からない値を sRGB と決めつけずに記録する（ICC が無い JPEG は sRGB として扱われるため）。
+            Logger.shared.log("LightroomPreviewReader: unknown colorProfile '\(value)'; preview keeps no profile")
+            return nil
         }
     }
 }

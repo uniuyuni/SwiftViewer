@@ -62,11 +62,13 @@ enum OfflinePreviewHEICEncoder {
             let quality = best == nil && lower == 1 && upper == 100 ? 25 : (lower + upper) / 2
             let data = try makeHEIC(image, quality: quality, maxEdge: maxEdge)
             let decoded = try decode(data, maxEdge: maxEdge)
-            // 色空間は名前が分かるなら同じ名前であること（ProPhoto が P3 に変わるのも拒否する）、
-            // 名前がなければ広色域が狭まっていないこと。階調は求めた深度以上で戻ること。
+            // 広色域が狭まっていないこと。広色域どうしで名前の分かる色空間が別のものに変わった場合
+            // （ProPhoto が P3 になるなど）も拒否する。階調は求めた深度以上で戻ること。
             guard let returnedSpace = decoded.colorSpace,
                   decoded.bitsPerComponent >= minimumDepth,
-                  space.name.map({ $0 == returnedSpace.name }) ?? (!space.isWideGamutRGB || returnedSpace.isWideGamutRGB)
+                  !space.isWideGamutRGB || returnedSpace.isWideGamutRGB,
+                  !(space.isWideGamutRGB && space.name != nil && returnedSpace.name != nil
+                    && space.name != returnedSpace.name)
             else {
                 throw EncodingError.unsupportedColorSpace
             }

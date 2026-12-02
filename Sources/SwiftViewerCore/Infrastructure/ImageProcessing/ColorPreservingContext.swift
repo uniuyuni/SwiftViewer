@@ -33,7 +33,10 @@ enum ColorPreservingContext {
                 return context
             }
         }
-        // 最後の手段：sRGB 8ビット（Core Graphics が非対応の色空間など）。
+        // 最後の手段：sRGB 8ビット（Core Graphics が非対応の色空間など）。階調・色域が落ちるので記録を残す。
+        Logger.shared.log(
+            "ColorPreservingContext: falling back to 8-bit sRGB for \(space.name.map { $0 as String } ?? "unnamed space"), "
+                + "\(image.bitsPerComponent)-bit source")
         return CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                          bytesPerRow: 0, space: sRGB, bitmapInfo: alpha.rawValue)
     }
@@ -63,5 +66,39 @@ enum ColorPreservingContext {
             return [int16, float16]
         }
         return [int8]
+    }
+}
+
+extension ColorPreservingContext {
+    /// EXIF の向き（1〜8、反転を含む）を画素に適用する。色空間とビット深度は元の画像のまま。
+    /// 向きが 1 または不明なら nil を返す（呼び出し側で元の画像を使う）。
+    static func applyOrientation(_ image: CGImage, orientation: Int) -> CGImage? {
+        let degrees: CGFloat
+        let mirrored: Bool
+        switch orientation {
+        case 2: degrees = 0; mirrored = true
+        case 3: degrees = 180; mirrored = false
+        case 4: degrees = 180; mirrored = true
+        case 5: degrees = 90; mirrored = true
+        case 6: degrees = 90; mirrored = false
+        case 7: degrees = -90; mirrored = true
+        case 8: degrees = -90; mirrored = false
+        default: return nil
+        }
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let swapsAxes = abs(degrees) == 90
+        // 縦横は入れ替えだけで決める（浮動小数点の外接矩形だと 1px 広がることがある）。
+        let newWidth = swapsAxes ? height : width
+        let newHeight = swapsAxes ? width : height
+        guard let context = make(like: image, width: Int(newWidth), height: Int(newHeight)) else { return nil }
+        context.interpolationQuality = .high
+        // 回転してから左右反転する（5: 90° 右回転＋反転 = 転置、7: 90° 左回転＋反転）。
+        context.translateBy(x: newWidth / 2, y: newHeight / 2)
+        if mirrored { context.scaleBy(x: -1, y: 1) }
+        context.rotate(by: -degrees * .pi / 180)
+        context.translateBy(x: -width / 2, y: -height / 2)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 }

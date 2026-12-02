@@ -9,9 +9,10 @@ struct FileSortService {
             let filename = file.url.lastPathComponent as NSString
             let ext = filename.pathExtension.lowercased()
             let metadata = metadataCache[file.url] ?? metadataCache[file.url.standardizedFileURL]
+            let name = file.displayName ?? (filename as String)
             return SortKey(
-                file: file, name: file.displayName ?? (filename as String),
-                stem: option == .name ? filename.deletingPathExtension : "",
+                file: file, name: name,
+                stem: option == .name ? (name as NSString).deletingPathExtension : "",
                 fileExtension: ext, isRaw: rgbExtensions.contains(ext) == false && imageExtensions.contains(ext),
                 date: option == .date
                     ? metadata?.dateTimeOriginal ?? file.creationDate ?? file.modificationDate ?? .distantPast
@@ -23,9 +24,15 @@ struct FileSortService {
 
         return keys.sorted { left, right in
             switch option {
-            case .name where left.stem == right.stem:
+            case .name:
+                // 拡張子を除いた名前 → 同じなら RGB を先 → 拡張子、の順に比べる（どの組でも同じ規則なので
+                // 並びが一意に決まる。以前は名前全体の比較と混ざり、順序が定まらない組があった）。
+                let comparison = left.stem.localizedStandardCompare(right.stem)
+                if comparison != .orderedSame {
+                    return comparison == (ascending ? .orderedAscending : .orderedDescending)
+                }
                 if left.isRaw != right.isRaw { return !left.isRaw }
-                return left.fileExtension < right.fileExtension
+                if left.fileExtension != right.fileExtension { return left.fileExtension < right.fileExtension }
             case .date, .exifDate:
                 if left.date != right.date {
                     guard let leftDate = left.date else { return false }

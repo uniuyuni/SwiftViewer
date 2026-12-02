@@ -9,7 +9,7 @@ class EmbeddedPreviewExtractor {
     private let jpegStart: [UInt8] = [0xFF, 0xD8]
     private let jpegEnd: [UInt8] = [0xFF, 0xD9]
 
-    private let exifToolPath = "/usr/local/bin/exiftool"
+    private let exifToolPath = ExifToolWriter.toolPath() ?? "/usr/local/bin/exiftool"
 
     /// Candidate embedded-image tags. The largest one (by byte size) wins.
     /// Preview-class tags plus ThumbnailTIFF (TIFF previews are NOT findable by the
@@ -252,67 +252,10 @@ class EmbeddedPreviewExtractor {
     }
     
     private func rotate(image: NSImage, orientation: Int) -> NSImage {
-        var degrees: CGFloat = 0
-        var isMirrored = false
-        
-        switch orientation {
-        case 1: degrees = 0
-        case 3: degrees = 180
-        case 6: degrees = 90 // 90 CW (Needs -90 radians in CGContext? No, wait.)
-            // CGContext rotate(by: angle) -> positive is CCW.
-            // Orient 6 (Right Top) -> Needs 90 CW rotation to be Upright.
-            // 90 CW = -90 CCW.
-            // context.rotate(by: -radians).
-            // If degrees = 90, radians = 90. rotate(by: -90) -> 90 CW. Correct.
-        case 8: degrees = -90 // 90 CCW (Needs 90 radians in CGContext)
-            // Orient 8 (Left Bottom) -> Needs 90 CCW rotation to be Upright.
-            // 90 CCW = 90 CCW.
-            // context.rotate(by: -radians).
-            // If degrees = -90, radians = -90. rotate(by: -(-90)) = rotate(by: 90) -> 90 CCW. Correct.
-        case 2: isMirrored = true
-        case 4: degrees = 180; isMirrored = true
-        case 5: degrees = 90; isMirrored = true
-        case 7: degrees = -90; isMirrored = true
-        default: return image
-        }
-        
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-            return image
-        }
-        
-        let originalWidth = CGFloat(cgImage.width)
-        let originalHeight = CGFloat(cgImage.height)
-        
-        let radians = degrees * .pi / 180
-        let swapsAxes = abs(degrees) == 90
-        let newWidth = swapsAxes ? originalHeight : originalWidth
-        let newHeight = swapsAxes ? originalWidth : originalHeight
-        
-        guard let context = ColorPreservingContext.make(
-            like: cgImage, width: Int(newWidth), height: Int(newHeight)) else {
-            print("DEBUG: rotate failed to create CGContext")
-            return image
-        }
-        
-        context.interpolationQuality = .high
-        
-        context.translateBy(x: newWidth / 2, y: newHeight / 2)
-        if isMirrored {
-            context.scaleBy(x: -1, y: 1)
-        }
-        context.rotate(by: -radians)
-        
-        context.translateBy(x: -originalWidth / 2, y: -originalHeight / 2)
-        
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: originalWidth, height: originalHeight))
-        
-        guard let newCGImage = context.makeImage() else {
-            print("DEBUG: rotate failed to makeImage")
-            return image
-        }
-        
-        print("DEBUG: rotate success. New Size: \(newWidth)x\(newHeight)")
-        return NSImage(cgImage: newCGImage, size: NSSize(width: newWidth, height: newHeight))
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+            let rotated = ColorPreservingContext.applyOrientation(cgImage, orientation: orientation)
+        else { return image }
+        return NSImage(cgImage: rotated, size: NSSize(width: rotated.width, height: rotated.height))
     }
     
     private func extractUsingBinaryScan(url: URL, skipRotation: Bool) -> (NSImage?, Int?)? {

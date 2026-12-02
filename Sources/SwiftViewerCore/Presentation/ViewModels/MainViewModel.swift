@@ -23,7 +23,9 @@ public class MainViewModel: ObservableObject {
     @Published var catalogs: [Catalog] = []
 
     @Published var fileItems: [FileItem] = []
-    @Published var allFiles: [FileItem] = []  // Store all files in current folder/catalog before filtering
+    @Published var allFiles: [FileItem] = [] {  // Store all files in current folder/catalog before filtering
+        didSet { facetCache.removeAll() }
+    }
     @Published var selectedFiles: Set<FileItem> = [] {
         didSet {
             // 選択操作（selectFile）以外で選択が変わったら（全選択・フォルダ切り替えなど）、
@@ -126,7 +128,22 @@ public class MainViewModel: ObservableObject {
     @Published var currentCollection: Collection?
 
     // Metadata Cache for Locations mode
-    @Published public var metadataCache: [URL: ExifMetadata] = [:]
+    @Published public var metadataCache: [URL: ExifMetadata] = [:] {
+        didSet { facetCache.removeAll() }
+    }
+    /// フィルタ欄の候補（日付・カメラなど）の計算結果。一覧やメタデータが変わったら捨てる。
+    /// 以前は画面を描くたびに全件から計算し直していた。
+    private var facetCache: [String: [String]] = [:]
+    private var facetScopeKey: String {
+        "\(appMode)-\(currentCollection?.objectID.uriRepresentation().absoluteString ?? "")-\(selectedPhotosGroupID ?? "")"
+    }
+    private func cachedFacet(_ name: String, _ compute: () -> [String]) -> [String] {
+        let key = name + "|" + facetScopeKey
+        if let cached = facetCache[key] { return cached }
+        let value = compute()
+        facetCache[key] = value
+        return value
+    }
     @Published public var isLoadingMetadata: Bool = false
     @Published public var isLoading: Bool = false
     private var metadataTask: Task<Void, Never>?
@@ -752,6 +769,7 @@ public class MainViewModel: ObservableObject {
                     importStatusMessage = "取り込みが完了しました"
                     if let previews, previews.missing > 0 || previews.failed > 0 {
                         importStatusMessage = "取り込み完了（プレビューなし \(previews.missing) 件、保存失敗 \(previews.failed) 件）"
+                            + (previews.firstError.map { " \($0)" } ?? "")
                         if let error = previews.firstError { Logger.shared.log("オフラインプレビューの保存に失敗: \(error)") }
                     }
                 }
@@ -1145,7 +1163,9 @@ public class MainViewModel: ObservableObject {
     }
 
     // Flag to prevent FS monitor from reloading during metadata updates
-    private var isUpdatingMetadata = false
+    private var metadataWriteCount = 0
+    private var isUpdatingMetadata: Bool { metadataWriteCount > 0 }
+    private var didReportMissingExifTool = false
 
     // MARK: - Filter Persistence
 
@@ -1165,56 +1185,7 @@ public class MainViewModel: ObservableObject {
 
     // MARK: - File Operations (Multi-file)
 
-    private func updateCatalogPath(oldURL: URL, newURL: URL) async {
-        let context = persistenceController.container.viewContext
-        await context.perform {
-            let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-            // Use standardized path for better matching
-            let oldPath = oldURL.standardizedFileURL.path
-            request.predicate = NSPredicate(format: "originalPath == %@", oldPath)
 
-            do {
-                let items = try context.fetch(request)
-                if let item = items.first {
-                    item.originalPath = newURL.standardizedFileURL.path
-                    try context.save()
-                    print("Updated Catalog path for \(oldPath) to \(newURL.path)")
-                } else {
-                    print("Warning: MediaItem not found for path \(oldPath)")
-                }
-            } catch {
-                print("Failed to update catalog path: \(error)")
-            }
-        }
-    }
-
-    private func checkAndImportToCatalog(url: URL) async {
-        guard let catalog = currentCatalog else { return }
-        let catalogID = catalog.objectID
-
-        // Only import if the parent folder is already in the catalog
-        let parentPath = url.deletingLastPathComponent().standardizedFileURL.path
-        let context = persistenceController.container.viewContext
-
-        await context.perform {
-            guard let bgCatalog = try? context.existingObject(with: catalogID) as? Catalog else {
-                return
-            }
-
-            let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-            request.predicate = NSPredicate(
-                format: "catalog == %@ AND originalPath == %@", bgCatalog, parentPath)
-            request.fetchLimit = 1
-
-            if let count = try? context.count(for: request), count > 0 {
-                // Parent exists, safe to import
-                Task {
-                    try? await self.mediaRepository.importMediaItems(
-                        from: [url], to: catalogID, progress: nil)
-                }
-            }
-        }
-    }
 
     // MARK: - Metadata Editing
 
@@ -1236,79 +1207,93 @@ public class MainViewModel: ObservableObject {
     }
 
     var availableDates: [String] {
-        let scope = metadataInScope
-        let dates = scope.compactMap { $0.dateTimeOriginal }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        var result = Array(Set(dates.map { formatter.string(from: $0) })).sorted(by: >)
-
-        let hasUnknown = scope.contains { $0.dateTimeOriginal == nil }
-        if hasUnknown {
-            result.insert("Unknown", at: 0)
+        cachedFacet("availableDates") {
+            let scope = metadataInScope
+            let dates = scope.compactMap { $0.dateTimeOriginal }
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd"
+            var result = Array(Set(dates.map { formatter.string(from: $0) })).sorted(by: >)
+    
+            let hasUnknown = scope.contains { $0.dateTimeOriginal == nil }
+            if hasUnknown {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-        return result
     }
 
     var availableFileTypes: [String] {
-        let urls = (appMode == .catalog || currentCollection != nil) && selectedPhotosGroupID == nil
-            ? Array(metadataCache.keys) : allFiles.map(\.url)
-        return Set(urls.map { $0.pathExtension.uppercased() }).sorted()
+        cachedFacet("availableFileTypes") {
+            let urls = (appMode == .catalog || currentCollection != nil) && selectedPhotosGroupID == nil
+                ? Array(metadataCache.keys) : allFiles.map(\.url)
+            return Set(urls.map { $0.pathExtension.uppercased() }).sorted()
+        }
     }
 
     var availableMakers: [String] {
-        let scope = metadataInScope
-        let makers = scope.compactMap { $0.cameraMake }
-        var result = Array(Set(makers)).sorted()
-        if scope.contains(where: { $0.cameraMake == nil }) {
-            result.insert("Unknown", at: 0)
+        cachedFacet("availableMakers") {
+            let scope = metadataInScope
+            let makers = scope.compactMap { $0.cameraMake }
+            var result = Array(Set(makers)).sorted()
+            if scope.contains(where: { $0.cameraMake == nil }) {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-        return result
     }
 
     var availableCameras: [String] {
-        let scope = metadataInScope
-        let cameras = scope.compactMap { $0.cameraModel }
-        var result = Array(Set(cameras)).sorted()
-        if scope.contains(where: { $0.cameraModel == nil }) {
-            result.insert("Unknown", at: 0)
+        cachedFacet("availableCameras") {
+            let scope = metadataInScope
+            let cameras = scope.compactMap { $0.cameraModel }
+            var result = Array(Set(cameras)).sorted()
+            if scope.contains(where: { $0.cameraModel == nil }) {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-        return result
     }
 
     var availableLenses: [String] {
-        let scope = metadataInScope
-        let lenses = scope.compactMap { $0.lensModel }
-        var result = Array(Set(lenses)).sorted()
-        if scope.contains(where: { $0.lensModel == nil }) {
-            result.insert("Unknown", at: 0)
+        cachedFacet("availableLenses") {
+            let scope = metadataInScope
+            let lenses = scope.compactMap { $0.lensModel }
+            var result = Array(Set(lenses)).sorted()
+            if scope.contains(where: { $0.lensModel == nil }) {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-        return result
     }
 
     var availableISOs: [String] {
-        let scope = metadataInScope
-        let isos = scope.compactMap { $0.iso }.map { String($0) }
-        var result = Array(Set(isos)).sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }
-        if scope.contains(where: { $0.iso == nil }) {
-            result.insert("Unknown", at: 0)
+        cachedFacet("availableISOs") {
+            let scope = metadataInScope
+            let isos = scope.compactMap { $0.iso }.map { String($0) }
+            var result = Array(Set(isos)).sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }
+            if scope.contains(where: { $0.iso == nil }) {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-        return result
     }
 
     var availableShutterSpeeds: [String] {
-        let scope = metadataInScope
-        let speeds = scope.compactMap { $0.shutterSpeed }
-        let uniqueValues = Set(speeds)
-        var result = uniqueValues.sorted { s1, s2 in
-            let v1 = parseShutterSpeed(s1)
-            let v2 = parseShutterSpeed(s2)
-            return v1 < v2
+        cachedFacet("availableShutterSpeeds") {
+            let scope = metadataInScope
+            let speeds = scope.compactMap { $0.shutterSpeed }
+            let uniqueValues = Set(speeds)
+            var result = uniqueValues.sorted { s1, s2 in
+                let v1 = parseShutterSpeed(s1)
+                let v2 = parseShutterSpeed(s2)
+                return v1 < v2
+            }
+    
+            if scope.contains(where: { $0.shutterSpeed == nil }) {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-
-        if scope.contains(where: { $0.shutterSpeed == nil }) {
-            result.insert("Unknown", at: 0)
-        }
-        return result
     }
 
     // Helper to parse "1/100", "0.5", "2"" to Double for sorting
@@ -1338,25 +1323,29 @@ public class MainViewModel: ObservableObject {
     }
 
     var availableApertures: [String] {
-        let scope = metadataInScope
-        let apertures = scope.compactMap { $0.aperture }.sorted()
-        var seen = Set<String>()
-        var result = apertures.map { String(format: "f/%.1f", $0) }.filter { seen.insert($0).inserted }
-        if scope.contains(where: { $0.aperture == nil }) {
-            result.insert("Unknown", at: 0)
+        cachedFacet("availableApertures") {
+            let scope = metadataInScope
+            let apertures = scope.compactMap { $0.aperture }.sorted()
+            var seen = Set<String>()
+            var result = apertures.map { String(format: "f/%.1f", $0) }.filter { seen.insert($0).inserted }
+            if scope.contains(where: { $0.aperture == nil }) {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-        return result
     }
 
     var availableFocalLengths: [String] {
-        let scope = metadataInScope
-        let lengths = scope.compactMap { $0.focalLength }.sorted()
-        var seen = Set<String>()
-        var result = lengths.map { String(format: "%.0f mm", $0) }.filter { seen.insert($0).inserted }
-        if scope.contains(where: { $0.focalLength == nil }) {
-            result.insert("Unknown", at: 0)
+        cachedFacet("availableFocalLengths") {
+            let scope = metadataInScope
+            let lengths = scope.compactMap { $0.focalLength }.sorted()
+            var seen = Set<String>()
+            var result = lengths.map { String(format: "%.0f mm", $0) }.filter { seen.insert($0).inserted }
+            if scope.contains(where: { $0.focalLength == nil }) {
+                result.insert("Unknown", at: 0)
+            }
+            return result
         }
-        return result
     }
 
     func filterFileItems(_ items: [FileItem]) -> [FileItem] {
@@ -3091,35 +3080,7 @@ public class MainViewModel: ObservableObject {
         lensModel: String?
     ) async {
         guard !urls.isEmpty, updateLensMake || updateLensModel else { return }
-
-        await MainActor.run {
-            self.isUpdatingMetadata = true
-        }
-        FileSystemMonitor.shared.suspend()
-
-        defer {
-            Task {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                FileSystemMonitor.shared.resume()
-
-                await MainActor.run {
-                    self.isUpdatingMetadata = false
-                }
-            }
-        }
-
-        let paths = ["/usr/local/bin/exiftool", "/opt/homebrew/bin/exiftool", "/usr/bin/exiftool"]
-        var exifToolPath = "/usr/local/bin/exiftool"
-        for path in paths where FileManager.default.fileExists(atPath: path) {
-            exifToolPath = path
-            break
-        }
-        guard FileManager.default.fileExists(atPath: exifToolPath) else {
-            Logger.shared.log("ExifTool not found; skipping lens metadata file write.")
-            return
-        }
-
-        var args = ["-overwrite_original"]
+        var args: [String] = []
         if updateLensMake, let s = lensMake {
             let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
             args.append(v.isEmpty ? "-LensMake=" : "-LensMake=\(v)")
@@ -3128,26 +3089,14 @@ public class MainViewModel: ObservableObject {
             let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
             args.append(v.isEmpty ? "-LensModel=" : "-LensModel=\(v)")
         }
-        args.append(contentsOf: urls.map { $0.path })
+        guard !args.isEmpty else { return }
 
-        Logger.shared.log("ExifTool Lens metadata batch (\(urls.count) files): \(args)")
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: exifToolPath)
-        process.arguments = args
-        process.environment = ProcessInfo.processInfo.environment
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
+        await beginMetadataWrite()
+        defer { endMetadataWrite() }
         do {
-            try process.run()
-            process.waitUntilExit()
-            for url in urls {
-                ExifReader.shared.invalidateCache(for: url)
-            }
+            try await Task.detached(priority: .utility) { try ExifToolWriter.write(args, to: urls) }.value
         } catch {
-            Logger.shared.log("ExifTool lens batch failed: \(error)")
+            reportMetadataWriteError(error)
         }
     }
 
@@ -3907,323 +3856,75 @@ public class MainViewModel: ObservableObject {
     nonisolated private func writeMetadata(
         to url: URL, rating: Int, label: String?, isFavorite: Bool? = nil, flagStatus: Int? = nil
     ) {
-        // Enforce Read-Only for RAW files
-        let ext = url.pathExtension.lowercased()
-        if FileConstants.rawExtensions.contains(ext) {
+        // RAW には書き込まない（カタログにだけ保存する）。
+        guard !FileConstants.rawExtensions.contains(url.pathExtension.lowercased()) else {
             Logger.shared.log("Skipping ExifTool write for RAW file: \(url.lastPathComponent)")
             return
         }
-
-        // Find ExifTool
-        let paths = ["/usr/local/bin/exiftool", "/opt/homebrew/bin/exiftool", "/usr/bin/exiftool"]
-        var exifToolPath = "/usr/local/bin/exiftool"
-        for path in paths {
-            if FileManager.default.fileExists(atPath: path) {
-                exifToolPath = path
-                break
-            }
-        }
-
-        var args = ["-overwrite_original"]
-
-        // Handle Rating
-        if rating > 0 {
-            args.append("-Rating=\(rating)")
-            args.append("-XMP:Rating=\(rating)")
-        } else {
-            // Clear rating if 0
-            args.append("-Rating=")
-            args.append("-XMP:Rating=")
-        }
-
-        // Handle Label
-        if let label = label, !label.isEmpty {
-            args.append("-Label=\(label)")
-            args.append("-XMP:Label=\(label)")
-            args.append("-XMP-xmp:Label=\(label)")
-
-            // Map to Urgency for backward compatibility
-            var urgency: Int?
-            switch label.lowercased() {
-            case "red": urgency = 1
-            case "orange": urgency = 2
-            case "yellow": urgency = 3
-            case "green": urgency = 4
-            case "blue": urgency = 5
-            case "purple": urgency = 6
-            case "gray": urgency = 7
-            default: urgency = nil
-            }
-
-            if let u = urgency {
-                args.append("-Photoshop:Urgency=\(u)")
-            }
-        } else {
-            // Clear label if nil or empty
-            args.append("-Label=")
-            args.append("-XMP:Label=")
-            args.append("-XMP-xmp:Label=")
-            args.append("-XMP-xmp:Label=")
-            args.append("-Photoshop:Urgency=")
-        }
-
-        // Handle Favorite
-        if let isFavorite = isFavorite {
-            if isFavorite {
-                args.append("-Subject+=Favorite")
-                args.append("-Keywords+=Favorite")
-            } else {
-                args.append("-Subject-=Favorite")
-                args.append("-Keywords-=Favorite")
-            }
-        }
-
-        // Handle Flag
-        if let flagStatus = flagStatus {
-            // Remove old flags
-            args.append("-Subject-=Pick")
-            args.append("-Keywords-=Pick")
-            args.append("-Subject-=Reject")
-            args.append("-Keywords-=Reject")
-
-            if flagStatus == 1 {
-                args.append("-Subject+=Pick")
-                args.append("-Keywords+=Pick")
-            } else if flagStatus == -1 {
-                args.append("-Subject+=Reject")
-                args.append("-Keywords+=Reject")
-            }
-        }
-
-        Logger.shared.log("ExifTool Writing to \(url.lastPathComponent): \(args)")
-
-        args.append(url.path)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: exifToolPath)
-        process.arguments = args
-        process.environment = ProcessInfo.processInfo.environment
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe  // Capture stderr too
-
+        // ラベルが nil なら、ファイルのラベルは消す（Finder タグはそのまま）。
         do {
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            if let output = String(data: data, encoding: .utf8), !output.isEmpty {
-                Logger.shared.log("ExifTool Output: \(output)")
-            }
-
-            // Sync with Finder Tags (Modern replacement for Label)
-            if let label = label {
-                var tags: [String] = []
-                switch label.lowercased() {
-                case "red": tags = ["Red"]
-                case "orange": tags = ["Orange"]
-                case "yellow": tags = ["Yellow"]
-                case "green": tags = ["Green"]
-                case "blue": tags = ["Blue"]
-                case "purple": tags = ["Purple"]
-                case "gray": tags = ["Gray"]
-                case "none", "": tags = []
-                default: tags = []
-                }
-
-                var url = url
-                try? (url as NSURL).setResourceValue(tags, forKey: .tagNamesKey)
-            }
-
-            // Invalidate Cache
-            ExifReader.shared.invalidateCache(for: url)
-
+            try ExifToolWriter.write(
+                ExifToolWriter.arguments(rating: rating, label: label ?? "", isFavorite: isFavorite, flagStatus: flagStatus),
+                to: [url])
         } catch {
-            Logger.shared.log("ExifTool Failed: \(error)")
+            reportMetadataWriteError(error)
         }
+        // Finder タグは ExifTool の書き込みの後に合わせる（ExifTool が無くても色ラベルは付ける）。
+        ExifToolWriter.syncFinderColorTag(label: label, for: [url])
     }
 
     nonisolated func writeMetadataBatch(
         to urls: [URL], rating: Int?, label: String?, isFavorite: Bool? = nil,
         flagStatus: Int? = nil
     ) async {
-        guard !urls.isEmpty else { return }
+        // RAW には書き込まない（カタログにだけ保存する）。
+        let safeUrls = urls.filter { !FileConstants.rawExtensions.contains($0.pathExtension.lowercased()) }
+        guard !safeUrls.isEmpty else { return }
+        let args = ExifToolWriter.arguments(rating: rating, label: label, isFavorite: isFavorite, flagStatus: flagStatus)
+        guard !args.isEmpty else { return }
 
-        // Set flag to prevent reload
-        await MainActor.run {
-            self.isUpdatingMetadata = true
-        }
-
-        // Suspend FileSystemMonitor
-        FileSystemMonitor.shared.suspend()
-
-        defer {
-            Task {
-                // Resume after delay to ensure we catch the event
-                try? await Task.sleep(nanoseconds: 1_000_000_000)  // 1.0s
-                FileSystemMonitor.shared.resume()
-
-                await MainActor.run {
-                    self.isUpdatingMetadata = false
-                }
-            }
-        }
-
-        // Filter out RAW files
-        let safeUrls = urls.filter { url in
-            let ext = url.pathExtension.lowercased()
-            if FileConstants.rawExtensions.contains(ext) {
-                Logger.shared.log(
-                    "Skipping ExifTool batch write for RAW file: \(url.lastPathComponent)")
-                return false
-            }
-            return true
-        }
-
-        guard !safeUrls.isEmpty else {
-            Logger.shared.log("No safe files to write to in batch.")
-            return
-        }
-
-        // Find ExifTool
-        let paths = ["/usr/local/bin/exiftool", "/opt/homebrew/bin/exiftool", "/usr/bin/exiftool"]
-        var exifToolPath = "/usr/local/bin/exiftool"
-        for path in paths {
-            if FileManager.default.fileExists(atPath: path) {
-                exifToolPath = path
-                break
-            }
-        }
-
-        var args = ["-overwrite_original"]
-
-        // Handle Rating
-        if let rating = rating {
-            if rating > 0 {
-                args.append("-Rating=\(rating)")
-                args.append("-XMP:Rating=\(rating)")
-            } else {
-                args.append("-Rating=")
-                args.append("-XMP:Rating=")
-            }
-        }
-
-        // Handle Label
-        if let label = label {
-            if !label.isEmpty {
-                args.append("-Label=\(label)")
-                args.append("-XMP:Label=\(label)")
-                args.append("-XMP-xmp:Label=\(label)")
-
-                // Map to Urgency
-                var urgency: Int?
-                switch label.lowercased() {
-                case "red": urgency = 1
-                case "orange": urgency = 2
-                case "yellow": urgency = 3
-                case "green": urgency = 4
-                case "blue": urgency = 5
-                case "purple": urgency = 6
-                case "gray": urgency = 7
-                default: urgency = nil
-                }
-
-                if let u = urgency {
-                    args.append("-Photoshop:Urgency=\(u)")
-                }
-            } else {
-                args.append("-Label=")
-                args.append("-XMP:Label=")
-                args.append("-XMP-xmp:Label=")
-                args.append("-Photoshop:Urgency=")
-            }
-        }
-
-        // Handle Favorite
-        if let isFavorite = isFavorite {
-            if isFavorite {
-                args.append("-Subject+=Favorite")
-                args.append("-Keywords+=Favorite")
-            } else {
-                args.append("-Subject-=Favorite")
-                args.append("-Keywords-=Favorite")
-            }
-        }
-
-        // Handle Flag
-        if let flagStatus = flagStatus {
-            // Remove old flags
-            args.append("-Subject-=Pick")
-            args.append("-Keywords-=Pick")
-            args.append("-Subject-=Reject")
-            args.append("-Keywords-=Reject")
-
-            if flagStatus == 1 {
-                args.append("-Subject+=Pick")
-                args.append("-Keywords+=Pick")
-            } else if flagStatus == -1 {
-                args.append("-Subject+=Reject")
-                args.append("-Keywords+=Reject")
-            }
-        }
-
-        // Append all file paths
-        args.append(contentsOf: safeUrls.map { $0.path })
-
-        Logger.shared.log("ExifTool Batch Writing to \(safeUrls.count) files: \(args)")
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: exifToolPath)
-        process.arguments = args
-        process.environment = ProcessInfo.processInfo.environment
-
+        await beginMetadataWrite()
+        defer { endMetadataWrite() }
         do {
-            try process.run()
-            process.waitUntilExit()
-
-            // Sync Finder Labels
-            // Sync Finder Tags (Only for safeUrls i.e. non-RAW)
-            if let label = label {
-                var tags: [String] = []
-                switch label.lowercased() {
-                case "red": tags = ["Red"]
-                case "orange": tags = ["Orange"]
-                case "yellow": tags = ["Yellow"]
-                case "green": tags = ["Green"]
-                case "blue": tags = ["Blue"]
-                case "purple": tags = ["Purple"]
-                case "gray": tags = ["Gray"]
-                case "none", "": tags = []
-                default: tags = []
-                }
-                
-                let tagColors = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray"]
-                for url in safeUrls {
-                    do {
-                        var mutableURL = url
-                        var values = try mutableURL.resourceValues(forKeys: [.tagNamesKey])
-                        var currentTags = values.tagNames ?? []
-                        // Remove existing color tags
-                        currentTags.removeAll { tagColors.contains($0) }
-                        // Add new
-                        if !tags.isEmpty {
-                            currentTags.append(contentsOf: tags)
-                        }
-                        
-                        try (mutableURL as NSURL).setResourceValue(currentTags.isEmpty ? nil : currentTags, forKey: .tagNamesKey)
-                    } catch {
-                        Logger.shared.log("Failed to sync Finder tags for \(url.path): \(error)")
-                    }
-                }
-            }
-
-            // Invalidate Cache for ALL safe files, not just if label changed
-            for url in safeUrls {
-                ExifReader.shared.invalidateCache(for: url)
-            }
-
+            try await Task.detached(priority: .utility) { try ExifToolWriter.write(args, to: safeUrls) }.value
         } catch {
-            Logger.shared.log("ExifTool Batch failed to run: \(error)")
+            reportMetadataWriteError(error)
+        }
+        // Finder タグは ExifTool の書き込みの後に合わせる（ExifTool が無くても色ラベルは付ける）。
+        ExifToolWriter.syncFinderColorTag(label: label, for: safeUrls)
+    }
+
+    // MARK: - Metadata write bookkeeping
+
+    /// 書き込み中はフォルダの再読み込みとファイル監視を止める。書き込みが重なっても、
+    /// 最後の書き込みが終わるまで止めたままにする（以前は Bool で、先に終わった方が解除していた）。
+    nonisolated private func beginMetadataWrite() async {
+        await MainActor.run { self.metadataWriteCount += 1 }
+        FileSystemMonitor.shared.suspend()
+    }
+
+    nonisolated private func endMetadataWrite() {
+        Task {
+            // 書き込みで起きた変更通知を拾ってから再開する。
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            FileSystemMonitor.shared.resume()
+            await MainActor.run { self.metadataWriteCount = max(0, self.metadataWriteCount - 1) }
+        }
+    }
+
+    /// ファイルへの書き込みに失敗したことを知らせる。ExifTool が無い場合は一度だけ知らせる。
+    nonisolated private func reportMetadataWriteError(_ error: Error) {
+        Logger.shared.log("Metadata write failed: \(error)")
+        let missingTool: Bool
+        if case ExifToolWriter.WriteError.toolNotFound = error { missingTool = true } else { missingTool = false }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if missingTool {
+                guard !self.didReportMissingExifTool else { return }
+                self.didReportMissingExifTool = true
+            }
+            self.errorMessage = error.localizedDescription
+            self.showError = true
         }
     }
 

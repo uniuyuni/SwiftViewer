@@ -9,18 +9,20 @@ class FileSystemMonitor {
     
     private init() {}
     
-    private var isSuspended: Bool = false
+    /// 一時停止の回数。重なった一時停止は、すべて再開されるまで止めたままにする。
+    private var suspendCount = 0
+    private var isSuspended: Bool { suspendCount > 0 }
     private let lock = NSLock()
     
     func suspend() {
         lock.lock()
-        isSuspended = true
+        suspendCount += 1
         lock.unlock()
     }
     
     func resume() {
         lock.lock()
-        isSuspended = false
+        suspendCount = max(0, suspendCount - 1)
         lock.unlock()
     }
     

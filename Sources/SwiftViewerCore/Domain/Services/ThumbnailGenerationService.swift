@@ -23,7 +23,8 @@ public class ThumbnailGenerationService: ObservableObject {
     private var total = 0
     private var failed = 0
     private var forceRegeneration = Set<NSManagedObjectID>()
-    private var isSuspended = false
+    private var suspendCount = 0
+    private var isSuspended: Bool { suspendCount > 0 }
     private var lastUpdate = ContinuousClock.now
 
     init(persistence: PersistenceController = .shared, cache: ThumbnailCacheService = .shared) {
@@ -82,13 +83,14 @@ public class ThumbnailGenerationService: ObservableObject {
         }
     }
 
+    /// 一時停止は回数で数え、重なった一時停止がすべて再開されるまで止めたままにする。
     public func suspend() {
-        isSuspended = true
+        suspendCount += 1
     }
 
     public func resume() {
-        isSuspended = false
-        processQueue()
+        suspendCount = max(0, suspendCount - 1)
+        if suspendCount == 0 { processQueue() }
     }
 
     private func publishProgress() {
@@ -146,6 +148,9 @@ public class ThumbnailGenerationService: ObservableObject {
                 }
 
                 let offlinePreviews = items.isEmpty ? nil : cache.offlinePreviews(in: directory, createIfNeeded: true)
+                if !items.isEmpty, offlinePreviews == nil {
+                    Logger.shared.log("オフラインプレビューの保存先を開けません: \(directory.path)")
+                }
                 let incomplete = await withTaskGroup(of: NSManagedObjectID?.self) { group in
                     var remaining = items.makeIterator()
                     func submit(_ item: WorkItem) {
@@ -167,6 +172,8 @@ public class ThumbnailGenerationService: ObservableObject {
                             } catch is CancellationError {
                                 return nil
                             } catch {
+                                // 件数だけでは原因が分からないので、理由を記録する。
+                                Logger.shared.log("オフラインプレビューを保存できませんでした（\(item.url.lastPathComponent)）: \(error.localizedDescription)")
                                 return item.objectID
                             }
 

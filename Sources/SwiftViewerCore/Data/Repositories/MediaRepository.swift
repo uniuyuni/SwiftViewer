@@ -134,7 +134,9 @@ public class MediaRepository: MediaRepositoryProtocol {
             ) { progress?(0.8 + 0.19 * $0) }
         } catch {
             // メタデータは保存済み。同じ移行データを再指定すればプレビュー作成を再開できる。
-            return LightroomImportResult(itemIDs: ids, previews: .init(failed: 1, firstError: error.localizedDescription))
+            // 1 件ではなく、プレビューを作れなかった全件を失敗として数える。
+            return LightroomImportResult(
+                itemIDs: ids, previews: .init(failed: max(ids.count, 1), firstError: error.localizedDescription))
         }
         if !Task.isCancelled { progress?(1) }
         return LightroomImportResult(itemIDs: ids, previews: report)
