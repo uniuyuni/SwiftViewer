@@ -510,6 +510,7 @@ struct MainSplitContent: View {
                     GridView(viewModel: viewModel)
                 } content2: {
                     DetailView(viewModel: viewModel)
+                        .environment(\.isPreviewPaneHidden, showsOnlyFiles || !viewModel.isPreviewVisible)
                 }
             }
             

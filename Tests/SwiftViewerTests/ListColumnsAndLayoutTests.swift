@@ -145,7 +145,7 @@ final class ListColumnsAndLayoutTests: XCTestCase {
         XCTAssertTrue(clip.bounds.contains(try currentFrame()), "サムネイルを大きくしても見えている")
     }
 
-    func testDoubleClickHidesSidebarOnlyInFilesOnlyMode() throws {
+    func testDoubleClickTogglesSidebarOnlyInFilesOnlyMode() throws {
         preserveUserDefaults(selectionDefaultsKeys + ["filesOnlyWithSidebar"], in: self)
         let model = MainViewModel(persistenceController: PersistenceController(inMemory: true), inMemory: true)
         let item = FileItem(url: URL(fileURLWithPath: "/tmp/double-click.jpg"), isDirectory: false)
@@ -160,6 +160,13 @@ final class ListColumnsAndLayoutTests: XCTestCase {
         model.activateItem(item)
         XCTAssertEqual(model.columnVisibility, .detailOnly, "ファイル一覧のみの表示では、サイドバーを閉じてプレビューのある表示に移る")
         XCTAssertEqual(model.currentFile?.id, item.id)
+
+        model.activateItem(item)
+        XCTAssertEqual(model.columnVisibility, .all, "プレビューのある表示からはツリー表示に戻る")
+
+        model.isFullScreen = true
+        model.activateItem(item)
+        XCTAssertEqual(model.columnVisibility, .all, "全画面では切り替えない")
     }
 
     func testGridDoubleClickActivatesItem() throws {

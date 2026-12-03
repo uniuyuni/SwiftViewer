@@ -180,6 +180,18 @@ final class PreviewCursorReadout: ObservableObject {
     }
 }
 
+/// 詳細ペインが隠れているか（「ファイル一覧のみ」やプレビュー非表示）。隠れている間は画像を読まない。
+private struct PreviewPaneHiddenKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var isPreviewPaneHidden: Bool {
+        get { self[PreviewPaneHiddenKey.self] }
+        set { self[PreviewPaneHiddenKey.self] = newValue }
+    }
+}
+
 struct ZoomableImageView: View {
     let item: FileItem
     let viewModel: MainViewModel
@@ -203,6 +215,7 @@ struct ZoomableImageView: View {
     @State private var scrollMonitor: Any?
     @State private var pointer = Pointer()
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.isPreviewPaneHidden) private var paneHidden
 
     private var transform: PreviewZoomInteraction.Transform { zoom.transform }
 
@@ -223,6 +236,11 @@ struct ZoomableImageView: View {
         let edge = longest * min(viewport.width / size.width, viewport.height / size.height) * displayScale
         guard edge * 1.25 < longest else { return nil }
         return Int((edge / 64).rounded(.up)) * 64
+    }
+
+    private struct LoadRequest: Equatable {
+        let request: ImageRequest
+        let hidden: Bool
     }
 
     private struct FittedRequest: Equatable {
@@ -329,8 +347,8 @@ struct ZoomableImageView: View {
                 }
             }
         }
-        .task(id: request) { await loadImage() }
-        .task(id: FittedRequest(request: request, edge: fittedEdge)) { await loadFitted() }
+        .task(id: LoadRequest(request: request, hidden: paneHidden)) { await loadImage() }
+        .task(id: FittedRequest(request: request, edge: paneHidden ? nil : fittedEdge)) { await loadFitted() }
         .onAppear {
             guard !isSecondary, scrollMonitor == nil else { return }
             scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
@@ -361,6 +379,20 @@ struct ZoomableImageView: View {
     }
 
     private func loadImage() async {
+        if paneHidden {
+            // 隠れている間は読まない。選択が変わったら前の画像を捨て、表示したときに前の画像が出ないようにする。
+            if shownRequest != request {
+                withTransaction(Self.immediate) {
+                    full = nil
+                    fitted = nil
+                    shownRequest = nil
+                    pointer.bitmap = nil
+                    finishedLoading = false
+                    offline = false
+                }
+            }
+            return
+        }
         isLoading = true
         zoom.endDrag()
         if image == nil {
@@ -419,8 +451,13 @@ struct ZoomableImageView: View {
     /// 表示の大きさに縮めた版を作る。表示の大きさが変わったら作り直す。
     private func loadFitted() async {
         guard let edge = fittedEdge, let size = fittableSize else { return }
-        // ペインの大きさを変えている間は作り直しを待つ。
-        if fitted != nil, shownRequest == request {
+        if image == nil {
+            // 何も表示していないとき（隠れていたペインを表示した直後など）は、ペインが広がり終わるのを
+            // 少しだけ待ってから 1 回だけ作る。広がる途中の大きさごとに展開し直さない。
+            try? await Task.sleep(for: .milliseconds(40))
+            guard !Task.isCancelled else { return }
+        } else if fitted != nil, shownRequest == request {
+            // ペインの大きさを変えている間は作り直しを待つ。
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
         }
