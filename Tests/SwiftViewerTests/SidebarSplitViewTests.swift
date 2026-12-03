@@ -79,3 +79,60 @@ final class SidebarSplitViewTests: XCTestCase {
         XCTAssertNotEqual(model.columnVisibility, .detailOnly)
     }
 }
+
+/// サイドバーの幅を次の起動でも保つ（2.90〜2.104 は保存されても戻らず、常に最小幅で開いていた）。
+@MainActor
+final class SidebarWidthPersistenceTests: XCTestCase {
+    private struct Host: View {
+        @ObservedObject var viewModel: MainViewModel
+        var body: some View { MainSplitContent(viewModel: viewModel, pane: viewModel.paneState) }
+    }
+
+    private func splitViews(in view: NSView) -> [NSSplitView] {
+        ((view as? NSSplitView).map { [$0] } ?? []) + view.subviews.flatMap(splitViews)
+    }
+
+    private func make(collapsed: Bool) -> (MainViewModel, NSWindow, NSView, NSSplitView) {
+        let model = MainViewModel(persistenceController: PersistenceController(inMemory: true), inMemory: true)
+        model.columnVisibility = collapsed ? .detailOnly : .all
+        let host = NSHostingView(rootView: Host(viewModel: model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1300, height: 800),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFrontRegardless()
+        addTeardownBlock { window.orderOut(nil); window.contentView = nil }
+        waitForLayoutToSettle(host, minimum: 0.4)
+        return (model, window, host, splitViews(in: host).first!)
+    }
+
+    func testSidebarWidthIsRestoredOnNextLaunch() throws {
+        preserveUserDefaults(selectionDefaultsKeys + ["filesOnlyWithSidebar", "MainSplitView"], in: self)
+        UserDefaults.standard.set(false, forKey: "filesOnlyWithSidebar")
+        let (_, window, host, split) = make(collapsed: false)
+        split.setPosition(260, ofDividerAt: 0)
+        waitForLayoutToSettle(host)
+        XCTAssertEqual(UserDefaults.standard.double(forKey: "SidebarSplitView.sidebarWidth"), 260, accuracy: 0.5)
+        window.orderOut(nil); window.contentView = nil
+
+        let (_, _, _, reopened) = make(collapsed: false)
+        XCTAssertEqual(reopened.arrangedSubviews[0].frame.width, 260, accuracy: 0.5, "開いて起動したとき")
+
+        UserDefaults.standard.set(310.0, forKey: "SidebarSplitView.sidebarWidth")
+        let (model, _, host3, collapsed) = make(collapsed: true)
+        model.toggleSidebar()
+        waitForLayoutToSettle(host3, minimum: 0.4)
+        XCTAssertEqual(collapsed.arrangedSubviews[0].frame.width, 310, accuracy: 0.5, "閉じて起動した後に開いたとき")
+    }
+
+    func testLegacyAutosavedWidthIsUsedOnce() throws {
+        preserveUserDefaults(selectionDefaultsKeys + ["filesOnlyWithSidebar", "MainSplitView"], in: self)
+        UserDefaults.standard.set(false, forKey: "filesOnlyWithSidebar")
+        UserDefaults.standard.removeObject(forKey: "SidebarSplitView.sidebarWidth")
+        UserDefaults.standard.set(["0.000000, 0.000000, 333.000000, 811.000000, NO, NO",
+                                   "334.000000, 0.000000, 900.000000, 811.000000, NO, NO"],
+                                  forKey: "NSSplitView Subview Frames SidebarSplitView")
+        let (_, _, _, split) = make(collapsed: false)
+        XCTAssertEqual(split.arrangedSubviews[0].frame.width, 333, accuracy: 0.5, "以前の版が保存した幅を引き継ぐ")
+    }
+}

@@ -44,4 +44,4 @@ func preserveUserDefaults(_ keys: [String], in testCase: XCTestCase) {
 }
 
 /// 一覧・選択のテストが触る設定（カレントの記録と分割の幅）。
-let selectionDefaultsKeys = ["lastSelectedFile", "NSSplitView Subview Frames SidebarSplitView", "columnVisibility"]
+let selectionDefaultsKeys = ["lastSelectedFile", "NSSplitView Subview Frames SidebarSplitView", "SidebarSplitView.sidebarWidth", "columnVisibility"]

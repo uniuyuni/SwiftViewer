@@ -240,6 +240,15 @@ public class MainViewModel: ObservableObject {
         columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
     }
 
+    /// 一覧の項目をダブルクリックしたとき。「左ペイン表示中はファイル一覧のみ」の設定でサイドバーが
+    /// 出ている（プレビューを出さない表示）なら、サイドバーを閉じてプレビューのある表示に移る。
+    func activateItem(_ item: FileItem) {
+        guard UserDefaults.standard.bool(forKey: "filesOnlyWithSidebar"), !isFullScreen,
+              columnVisibility != .detailOnly else { return }
+        if currentFile?.id != item.id { select(item, modifier: .none, autoScroll: false) }
+        columnVisibility = .detailOnly
+    }
+
     func toggleInspector() {
         isInspectorVisible.toggle()
     }

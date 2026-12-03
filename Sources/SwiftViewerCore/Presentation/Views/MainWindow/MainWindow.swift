@@ -42,6 +42,7 @@ public struct MainWindow: View {
             .background(WindowAccessor { window in
                 window?.displaysWhenScreenProfileChanges = true
                 windowRef.window = window
+                if let window { MainWindowFrame.attach(window) }
             })
             // Global Quick Look Shortcut
             .background(
@@ -321,6 +322,29 @@ public struct MainWindow: View {
         Button("Toggle Inspector Local") { viewModel.toggleInspector() }
             .keyboardShortcut("i", modifiers: [])
             .hidden()
+    }
+}
+
+/// メインウインドウの位置と大きさを自分で保存・復元する。
+///
+/// SwiftUI の WindowGroup に任せた保存（"NSWindow Frame main-AppWindow-1"）では、起動時に
+/// 前回の大きさに戻らないことがあったため、名前を決めて AppKit の autosave で保存し、最初に一度だけ戻す。
+/// 同じ名前は1枚のウインドウしか使えないので、2枚目以降のウインドウは保存しない。
+enum MainWindowFrame {
+    static let autosaveName = "SwiftViewerMainWindow"
+    static var defaultsKey: String { "NSWindow Frame \(autosaveName)" }
+
+    @discardableResult
+    static func attach(_ window: NSWindow, defaults: UserDefaults = .standard) -> Bool {
+        guard window.frameAutosaveName != autosaveName else { return true }
+        // 名前を付けた時点で今の大きさが保存されるので、先に前回の値を読んでおく。
+        let saved = defaults.string(forKey: defaultsKey)
+        guard window.setFrameAutosaveName(autosaveName) else { return false }
+        if let saved {
+            window.setFrame(from: saved)
+            window.saveFrame(usingName: autosaveName)
+        }
+        return true
     }
 }
 

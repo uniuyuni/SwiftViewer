@@ -2,10 +2,11 @@ import Foundation
 
 /// 見えていない項目のサムネイルを、低い優先度で先に作っておく。
 ///
-/// - 見えている項目はセル自身が高い優先度（`.visible`）で読み込む。ここでは低い優先度
-///   （`.background`、`ImageWorkLimiter` が同時実行数を制限）と低い QoS で残りを作る。
-/// - 作る順番は、見えている範囲に近い項目から（前後交互）。スクロールで範囲が変わったら、
-///   次に選ぶ項目から新しい範囲を基準にする。
+/// - 見えている項目はセル自身が高い優先度（`.visible`）で読み込むので、ここでは作らない
+///   （同じ画像を二重に展開して、見えている所の表示を遅らせないため）。見えていない残りを
+///   低い優先度（`.background`、`ImageWorkLimiter` が同時実行数を制限）と低い QoS で作る。
+/// - 作る順番は、見えている範囲のすぐ外から（下を先に、その後は前後交互）。スクロールで範囲が
+///   変わったら、次に選ぶ項目から新しい範囲を基準にする。
 /// - 作った画像はディスクに置き、メモリキャッシュには入れない。
 /// - フォルダ（項目の並び）やサイズが変わったら、残りを取り消して作り直す。
 @MainActor
@@ -26,10 +27,11 @@ final class ThumbnailPrefetcher {
     var onFinished: (() -> Void)?
 
     /// 見えている範囲から前後それぞれ何件まで先に作るか。大きなカタログで全件を作り続け、
-    /// ディスクキャッシュから見えている項目を追い出さないための上限。
+    /// ディスクキャッシュ（2GB、1件 10KB 前後）から見えている項目を追い出さないための上限。
+    /// 2.97 で 1,500 件にしたところ、それより先が裏で作られなくなったため、通常のフォルダは全件に届く値にした。
     let window: Int
 
-    init(workerCount: Int = 2, window: Int = 1500, work: Work? = nil) {
+    init(workerCount: Int = 2, window: Int = 50_000, work: Work? = nil) {
         self.workerCount = workerCount
         self.window = window
         self.work = work ?? { item, size in
@@ -64,7 +66,8 @@ final class ThumbnailPrefetcher {
     func updateVisible(_ range: Range<Int>) {
         let clamped = range.clamped(to: 0..<max(0, items.count))
         visible = clamped
-        up = clamped.lowerBound
+        // 見えている項目はセルが読み込むので、その外側から始める。
+        up = clamped.upperBound
         down = clamped.lowerBound - 1
         preferUp = true
         if workers.isEmpty, !items.isEmpty { spawnWorkers() }
@@ -88,7 +91,7 @@ final class ThumbnailPrefetcher {
         }
     }
 
-    /// 表示範囲の先頭から、後ろと前を交互に、まだ作っていない項目を選ぶ。
+    /// 表示範囲のすぐ外から、後ろと前を交互に、まだ作っていない項目を選ぶ。
     private func nextIndex() -> Int? {
         let upperLimit = min(items.count, visible.upperBound + window)
         let lowerLimit = max(0, visible.lowerBound - window)
@@ -98,11 +101,11 @@ final class ThumbnailPrefetcher {
         let canDown = down >= lowerLimit
         guard canUp || canDown else { return nil }
         let index: Int
-        // 見えている範囲の中は先に、その外は前後交互に進む。
-        if canUp && (up < visible.upperBound || !canDown || preferUp) {
+        // 前後交互に進む（最初は下）。
+        if canUp && (!canDown || preferUp) {
             index = up
             up += 1
-            if up > visible.upperBound { preferUp = false }
+            preferUp = false
         } else {
             index = down
             down -= 1
@@ -116,7 +119,8 @@ final class ThumbnailPrefetcher {
         activeWorkers -= 1
         guard activeWorkers == 0 else { return }
         workers = []
-        // 全項目を作り終えたときだけ完了を知らせる（窓の端で止まっただけなら、範囲が動けば再開する）。
-        if !finished.contains(false) { onFinished?() }
+        // 見えている項目（セルが作る）以外を作り終えたときだけ完了を知らせる
+        // （窓の端で止まっただけなら、範囲が動けば再開する）。
+        if !finished.indices.contains(where: { !finished[$0] && !visible.contains($0) }) { onFinished?() }
     }
 }

@@ -16,7 +16,7 @@ final class ThumbnailPrefetchTests: XCTestCase {
         Int(item.url.deletingPathExtension().lastPathComponent.split(separator: "-").last!)!
     }
 
-    func testStartsFromVisibleRangeThenAlternatesOutward() async throws {
+    func testStartsNextToVisibleRangeThenAlternatesOutward() async throws {
         var order: [Int] = []
         let finished = expectation(description: "finished")
         let prefetcher = ThumbnailPrefetcher(workerCount: 1) { item, _ in
@@ -26,11 +26,11 @@ final class ThumbnailPrefetchTests: XCTestCase {
         prefetcher.onFinished = { finished.fulfill() }
         prefetcher.start(items: items(12), size: CGSize(width: 64, height: 64), visible: 5..<8)
         await fulfillment(of: [finished], timeout: 5)
-        XCTAssertEqual(Array(order.prefix(3)), [5, 6, 7], "見えている範囲から作る")
-        XCTAssertEqual(Array(order.dropFirst(3).prefix(4)), [8, 4, 9, 3], "その後は前後交互")
-        XCTAssertEqual(Set(order), Set(0..<12), "最後には全項目を作る")
-        XCTAssertEqual(order.count, 12)
-        XCTAssertEqual(prefetcher.completedCount, 12)
+        XCTAssertEqual(Array(order.prefix(4)), [8, 4, 9, 3], "見えている範囲のすぐ外から前後交互")
+        XCTAssertTrue(Set(order).isDisjoint(with: 5..<8), "見えている項目はセルが読むので作らない")
+        XCTAssertEqual(Set(order), Set(0..<12).subtracting(5..<8), "最後には見えていない全項目を作る")
+        XCTAssertEqual(order.count, 9)
+        XCTAssertEqual(prefetcher.completedCount, 9)
     }
 
     func testVisibleRangeChangeReprioritizesAndRestartCancelsOldFolder() async throws {
@@ -42,16 +42,16 @@ final class ThumbnailPrefetchTests: XCTestCase {
                 order.append(index)
                 return index
             }
-            if index == 0 { await withCheckedContinuation { continuation in Task { @MainActor in gate = continuation } } }
+            if index == 1 { await withCheckedContinuation { continuation in Task { @MainActor in gate = continuation } } }
             return true
         }
         prefetcher.start(items: items(100), size: CGSize(width: 64, height: 64), visible: 0..<1)
         while gate == nil { try await Task.sleep(for: .milliseconds(5)) }
-        // 1件目の作成中に表示範囲が 50 付近へ移ったら、次はそこから作る。
+        // 1件目（見えている 0 のすぐ下）の作成中に表示範囲が 50 付近へ移ったら、次はそのすぐ外から作る。
         prefetcher.updateVisible(50..<52)
         gate?.resume()
         while order.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertEqual(Array(order.prefix(3)), [0, 50, 51])
+        XCTAssertEqual(Array(order.prefix(3)), [1, 52, 49])
 
         // 別のフォルダに切り替えたら、前のフォルダの残りは作らない。
         prefetcher.start(items: [], size: CGSize(width: 64, height: 64), visible: 0..<0)
@@ -162,10 +162,10 @@ final class ThumbnailPrefetchTests: XCTestCase {
         prefetcher.start(items: items(30), size: CGSize(width: 64, height: 64), visible: 10..<12)
         let deadline = Date().addingTimeInterval(2)
         while prefetcher.isRunning, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertEqual(Set(order), Set(8..<14), "見えている範囲の前後 2 件まで")
+        XCTAssertEqual(Set(order), Set(8..<14).subtracting(10..<12), "見えている範囲の前後 2 件まで")
         prefetcher.updateVisible(20..<22)
-        while order.count < 12, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertEqual(Set(order.dropFirst(6)), Set(18..<24), "範囲が動けば、止まっていた作業を再開する")
+        while order.count < 8, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(Set(order.dropFirst(4)), Set(18..<24).subtracting(20..<22), "範囲が動けば、止まっていた作業を再開する")
     }
 
     func testDiskCacheSkipsHDRAndRemoveAllEmptiesDirectory() throws {
@@ -207,12 +207,12 @@ final class ThumbnailPrefetchTests: XCTestCase {
             return true
         }
         prefetcher.onFinished = { finishedCount += 1 }
-        prefetcher.start(items: items(20), size: CGSize(width: 64, height: 64), visible: 0..<1)
+        prefetcher.start(items: items(20), size: CGSize(width: 64, height: 64), visible: 0..<0)
         while gate == nil { try await Task.sleep(for: .milliseconds(5)) }
 
         // 1 件目の作成中に別のフォルダへ切り替える。
         let newItems = (0..<5).map { FileItem(url: URL(fileURLWithPath: "/tmp/new-\($0).jpg"), isDirectory: false) }
-        prefetcher.start(items: newItems, size: CGSize(width: 64, height: 64), visible: 0..<1)
+        prefetcher.start(items: newItems, size: CGSize(width: 64, height: 64), visible: 0..<0)
         gate?.resume()
         let deadline = Date().addingTimeInterval(2)
         while finishedCount == 0, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }

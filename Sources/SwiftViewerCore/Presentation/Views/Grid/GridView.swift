@@ -97,10 +97,7 @@ struct GridViewContent: View {
     var body: some View {
         VStack(spacing: 0) {
             FilterBarView(viewModel: viewModel)
-            if showsList {
-                MediaListHeader(viewModel: viewModel)
-                Divider()
-            }
+            // リストの見出しは一覧（MediaCollectionView）の中に置き、行と同じ幅・同じ横スクロールで動かす。
 
             if viewModel.fileItems.isEmpty {
                 ScrollView {
@@ -179,6 +176,7 @@ struct GridItemWrapper<Content: View>: View {
             if let window = NSApp.keyWindow, window.firstResponder is NSText { window.makeFirstResponder(nil) }
             // マウスでの選択では表示位置を動かさない。⇧と⌘が同時なら⇧を優先する。
             viewModel.select(item, modifier: .init(NSEvent.modifierFlags), autoScroll: false)
+            if NSApp.currentEvent?.clickCount == 2 { viewModel.activateItem(item) }
         }
         .background(viewModel.selectedFiles.contains(item) ? Color.accentColor.opacity(0.2) : Color.clear)
         .cornerRadius(8)

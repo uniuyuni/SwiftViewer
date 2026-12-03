@@ -1,7 +1,18 @@
 # SwiftViewer ステータス
 
-- バージョン **2.104**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.105**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## リスト表示の列・サイズ保持・サムネイル先行作成・ダブルクリック・カレント保持（2026-12-03、ブランチ `claude/project-thread-p5jih5`、2.105）
+
+- 報告 5 件をまとめて修正（1 回の修正として 2.105）。
+- リストの列：空の列が縮んで見出しとずれていたのが原因。列ごとに固定幅のセルにし、見出しを一覧（`NSCollectionView`）の中の固定ヘッダー（`MediaListLayout`・`MediaListHeaderView`）に移した。列幅は見出しの境目をドラッグで変更（`MediaListColumnLayout`、`UserDefaults` キー `mediaListColumnWidths`）。列の合計がペインより広いときは横スクロール。グリッドに戻したら横幅も元に戻る。
+- サイズの保持：サイドバー幅は `autosaveName` が保存だけして復元していなかった（保存 260 → 次回 150 を再現）。`SidebarSplitView.sidebarWidth` に自前で保存・復元（旧形式の値も読む）。ウインドウの位置・大きさは `MainWindowFrame`（`setFrameAutosaveName("SwiftViewerMainWindow")`）で保存・復元。
+- サムネイル：ThumbPrioBench（2,888 枚、リリース）で 2.92・2.97・2.104 を計測。開いてから表示 約 1.7 秒、裏の作成 約 16 枚/秒、遠くへ飛んだときの表示 約 1.2〜1.5 秒で、版による差は計測誤差の範囲。仕様の巻き戻りは 2.97（コミット aca972c、全体レビュー修正）で先行作成を見えている範囲の前後 1,500 件に制限したこと。そのため大きなフォルダでは離れた部分が裏で作られなかった。2.105 で上限を 50,000 件にし、見えている範囲はセル側に任せて先行作成は範囲のすぐ外から下・上の順に交互に進める。機械が他のアプリで高負荷だったため速度向上は主張しない。道具は `~/Prototype/thumb-regress-20261203`。
+- ダブルクリック：「ツリー表示中はプレビューを出さない」モードで、サムネイル・リスト行のダブルクリックでツリーを隠してプレビュー配置へ（`MainViewModel.activateItem`）。
+- カレント保持：一覧の幅やサムネイルの大きさが変わるとき、変わる前の位置を覚えて、カレントが見えていればそれを、見えていなければ先頭の見えている項目を同じ位置に戻す。
+- テスト：`ListColumnsAndLayoutTests`（新規）、`SidebarWidthPersistenceTests`、`ThumbnailPrefetchTests` を新しい順番に更新。全体テスト 1 回目は失敗 0 件。2 回目は `FileSystemMonitorTests.testMonitorEventFiltering` が高負荷時の FSEvents の時間依存で 1 件失敗（単独で 3 回成功、今回の変更とは無関係）。リリース構成で 2.105 のアプリと ZIP を作り直した。
+- 未確認（実機）：列幅ドラッグの操作感、実アプリでのウインドウ位置の復元、カタログ表示での先行作成（`ThumbnailGenerationService` は同じ裏の処理枠を使うが変更していない）。
 
 ## 全画素版を裏で読み始めるまでの時間を設定に（2026-12-02、ブランチ `claude/project-thread-r738vr`、2.104）
 

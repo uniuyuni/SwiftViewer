@@ -76,7 +76,11 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
         super.viewDidLoad()
         splitView.isVertical = true
         splitView.dividerStyle = .thin
-        splitView.autosaveName = autosaveName
+        // NSSplitView の autosaveName は保存はするが、この構成では起動時に幅を戻さない（2.90 以降、
+        // 常に最小幅 150pt で開いていた）。幅は自分で保存し、最初の配置で戻す。
+        if let width = savedSidebarWidth {
+            sidebarHost.view.frame = NSRect(x: 0, y: 0, width: width, height: 1)
+        }
         addSplitViewItem(sidebarItem)
         let content = NSSplitViewItem(viewController: detailHost)
         content.minimumThickness = 400
@@ -91,6 +95,45 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
 
     var isSidebarVisible: Bool { !sidebarItem.isCollapsed }
 
+    /// 利用者がドラッグで決めたサイドバーの幅を保存する UserDefaults のキー。
+    var sidebarWidthKey: String { autosaveName + ".sidebarWidth" }
+    private var didRestoreWidth = false
+
+    private var savedSidebarWidth: CGFloat? {
+        var width = UserDefaults.standard.double(forKey: sidebarWidthKey)
+        if width <= 0,
+           // 以前の版が NSSplitView の autosave で保存した幅（"x, y, 幅, 高さ, 閉じているか, …"）を引き継ぐ。
+           let frames = UserDefaults.standard.array(forKey: "NSSplitView Subview Frames \(autosaveName)") as? [String],
+           let first = frames.first?.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }),
+           first.count > 2, let legacy = Double(first[2]) {
+            width = legacy
+        }
+        guard width.isFinite, width > 0 else { return nil }
+        return min(Self.sidebarMaximumWidth, max(Self.sidebarMinimumWidth, CGFloat(width)))
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        restoreSidebarWidthIfNeeded()
+    }
+
+    /// 開いているサイドバーが実際の大きさで並んだ最初の1回だけ、保存した幅に合わせる。
+    private func restoreSidebarWidthIfNeeded() {
+        guard !didRestoreWidth, !sidebarItem.isCollapsed, splitView.bounds.width > 0 else { return }
+        didRestoreWidth = true
+        guard let width = savedSidebarWidth, abs(sidebarHost.view.frame.width - width) >= 0.5 else { return }
+        splitView.setPosition(width, ofDividerAt: 0)
+    }
+
+    override func splitViewDidResizeSubviews(_ notification: Notification) {
+        super.splitViewDidResizeSubviews(notification)
+        // 仕切りのドラッグで変わったときだけ保存する（ウインドウの大きさの変化や開閉では保存しない）。
+        guard notification.userInfo?["NSSplitViewDividerIndex"] != nil, !sidebarItem.isCollapsed else { return }
+        let width = sidebarHost.view.frame.width
+        guard width >= Self.sidebarMinimumWidth else { return }
+        UserDefaults.standard.set(Double(width), forKey: sidebarWidthKey)
+    }
+
     func update(sidebar: Sidebar, detail: Detail) {
         sidebarHost.rootView = sidebar
         detailHost.rootView = detail
@@ -98,6 +141,10 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
 
     func setSidebarVisible(_ visible: Bool, animated: Bool) {
         guard sidebarItem.isCollapsed == visible else { return }
+        // 閉じた状態で起動した後に初めて開くときも、保存した幅で開く。
+        if visible, !didRestoreWidth, let width = savedSidebarWidth {
+            sidebarHost.view.setFrameSize(NSSize(width: width, height: sidebarHost.view.frame.height))
+        }
         if animated {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = Self.toggleDuration

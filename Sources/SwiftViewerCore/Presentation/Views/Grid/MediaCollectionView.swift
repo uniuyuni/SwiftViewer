@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// ファイル一覧（グリッドとリスト）を `NSCollectionView` で表示する。
@@ -18,22 +19,25 @@ struct MediaCollectionView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let coordinator = context.coordinator
-        let layout = MediaCollectionLayout()
-        layout.metrics = coordinator
         let collectionView = MediaCollectionNSView()
-        collectionView.collectionViewLayout = layout
+        collectionView.collectionViewLayout = coordinator.layout(for: mode)
         collectionView.isSelectable = false
         collectionView.backgroundColors = [.clear]
         collectionView.dataSource = coordinator
         collectionView.delegate = coordinator
         collectionView.register(MediaCollectionItem.self, forItemWithIdentifier: MediaCollectionItem.identifier)
         collectionView.register(MediaGridItem.self, forItemWithIdentifier: MediaGridItem.identifier)
+        collectionView.register(MediaListHeaderView.self,
+                                forSupplementaryViewOfKind: NSCollectionView.elementKindSectionHeader,
+                                withIdentifier: MediaListHeaderView.identifier)
         collectionView.interaction = coordinator
         coordinator.collectionView = collectionView
 
         let scrollView = NSScrollView()
         scrollView.documentView = collectionView
         scrollView.hasVerticalScroller = true
+        // リストの列の合計がペインより広いときは横にスクロールする（グリッドは幅に収まるので出ない）。
+        scrollView.hasHorizontalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
         // スクロールで表示範囲が変わったら、先行作成の順番を入れ替える。
@@ -84,10 +88,32 @@ struct MediaCollectionView: NSViewRepresentable {
         /// 見えていない項目のサムネイルを先に作る。
         let prefetcher = ThumbnailPrefetcher()
         var boundsObserver: NSObjectProtocol?
+        private let gridLayout = MediaCollectionLayout()
+        private let listLayout = MediaListLayout()
+        private var columnWidthsObserver: AnyCancellable?
 
         init(viewModel: MainViewModel, mode: Mode) {
             self.viewModel = viewModel
             self.mode = mode
+            super.init()
+            gridLayout.metrics = self
+            listLayout.metrics = self
+            // 見出しで列の幅を変えたら、行の幅（横スクロールの範囲）を計算し直す。
+            columnWidthsObserver = MediaListColumnLayout.shared.$widths.dropFirst().sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.updateMinimumWidth()
+                    self?.listLayout.invalidateLayout()
+                }
+            }
+        }
+
+        func layout(for mode: Mode) -> NSCollectionViewLayout {
+            mode == .grid ? gridLayout : listLayout
+        }
+
+        func updateMinimumWidth() {
+            (collectionView as? MediaCollectionNSView)?.minimumWidth =
+                mode == .list ? MediaListColumnLayout.shared.contentWidth : 0
         }
 
         func apply(items newItems: [FileItem], mode newMode: Mode, thumbnailSize newSize: CGFloat, force: Bool) {
@@ -105,9 +131,15 @@ struct MediaCollectionView: NSViewRepresentable {
             }
             if itemsChanged || newMode != oldMode {
                 itemIDs = ids
+                if newMode != oldMode, let collectionView {
+                    collectionView.collectionViewLayout = layout(for: newMode)
+                }
+                updateMinimumWidth()
                 collectionView?.reloadData()
                 DispatchQueue.main.async { [weak self] in self?.visibleRangeDidChange() }
             } else if layoutChanged {
+                // サムネイルの大きさを変えても、カレント（または先頭に見えている項目）の位置を保つ。
+                (collectionView as? MediaCollectionNSView)?.rememberScrollAnchor()
                 collectionView?.collectionViewLayout?.invalidateLayout()
                 refreshVisibleCells()
             }
@@ -162,10 +194,77 @@ struct MediaCollectionView: NSViewRepresentable {
                   let index = items.firstIndex(where: { $0.id == file.id }) else { return }
             let indexPath = IndexPath(item: index, section: 0)
             collectionView.layoutSubtreeIfNeeded()
-            guard let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return }
-            let visible = collectionView.visibleRect
-            guard frame.minY < visible.minY || frame.maxY > visible.maxY else { return }
-            collectionView.scrollToItems(at: [indexPath], scrollPosition: .nearestHorizontalEdge)
+            guard let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame,
+                  let clip = collectionView.enclosingScrollView?.contentView else { return }
+            // リストの見出しは上に重なって見えるので、その下からを見えている範囲とする。
+            let top = clip.bounds.minY + topInset
+            let bottom = clip.bounds.maxY
+            let y: CGFloat
+            if frame.minY < top {
+                y = frame.minY - topInset
+            } else if frame.maxY > bottom {
+                y = frame.maxY - clip.bounds.height
+            } else {
+                return
+            }
+            scroll(clip, toY: y)
+        }
+
+        /// リストでは見出しの高さ分、上が隠れる。
+        private var topInset: CGFloat { mode == .list ? MediaListMetrics.headerHeight : 0 }
+
+        private func scroll(_ clip: NSClipView, toY y: CGFloat) {
+            guard let collectionView else { return }
+            let maxY = max(0, collectionView.frame.height - clip.bounds.height)
+            let target = min(maxY, max(0, y))
+            guard abs(target - clip.bounds.minY) >= 0.5 else { return }
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: target))
+            collectionView.enclosingScrollView?.reflectScrolledClipView(clip)
+        }
+
+        // MARK: 幅や大きさが変わっても表示位置を保つ
+
+        /// 並べ直しの前に、カレント（見えていなければ先頭に見えている項目）の画面上の位置を覚える。
+        struct ScrollAnchor {
+            let index: Int
+            let offset: CGFloat
+            let isCurrent: Bool
+        }
+
+        func captureAnchor() -> ScrollAnchor? {
+            guard let collectionView, collectionView.window != nil, !items.isEmpty,
+                  let clip = collectionView.enclosingScrollView?.contentView else { return nil }
+            // セルの今の枠は、まだ前の配置のまま。
+            let visible = clip.bounds
+            var cells: [(index: Int, frame: NSRect)] = []
+            for indexPath in collectionView.indexPathsForVisibleItems() {
+                guard let view = collectionView.item(at: indexPath)?.view else { continue }
+                cells.append((indexPath.item, view.frame))
+            }
+            if let file = viewModel.currentFile, let index = items.firstIndex(where: { $0.id == file.id }),
+               let cell = cells.first(where: { $0.index == index }),
+               // 縦の位置だけで見る（幅が変わる途中は、見える範囲の幅が先に変わっている）。
+               cell.frame.maxY > visible.minY + topInset, cell.frame.minY < visible.maxY {
+                return ScrollAnchor(index: index, offset: cell.frame.minY - visible.minY, isCurrent: true)
+            }
+            guard let first = cells.filter({ $0.frame.maxY > visible.minY + topInset })
+                .min(by: { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }) else { return nil }
+            return ScrollAnchor(index: first.index, offset: first.frame.minY - visible.minY, isCurrent: false)
+        }
+
+        /// 並べ直した後、覚えた項目が同じ高さに来るようにスクロールする。カレントは必ず全部見えるようにする。
+        func restore(_ anchor: ScrollAnchor) {
+            guard let collectionView, let clip = collectionView.enclosingScrollView?.contentView,
+                  anchor.index < items.count,
+                  let frame = collectionView.layoutAttributesForItem(at: IndexPath(item: anchor.index, section: 0))?.frame
+            else { return }
+            var y = frame.minY - anchor.offset
+            if anchor.isCurrent {
+                let height = clip.bounds.height
+                if frame.maxY > y + height { y = frame.maxY - height }
+                if frame.minY < y + topInset { y = frame.minY - topInset }
+            }
+            scroll(clip, toY: y)
         }
 
         private func configure(_ cell: NSCollectionViewItem, item: FileItem) {
@@ -272,19 +371,14 @@ struct MediaCollectionView: NSViewRepresentable {
 
         var gridCellHeight: CGFloat { thumbnailSize + 10 + GridCellMetrics.labelHeight }
 
+        /// グリッドの寸法（リストは `MediaListLayout` が並べる）。
         func layoutAttributes(for width: CGFloat, contentWidth: CGFloat) -> MediaCollectionLayout.Attributes {
-            switch mode {
-            case .grid:
-                // セルの大きさは幅に関係なく一定にし、余りは列の間隔に回す（フローレイアウトが行を均等に配る）。
-                // 幅が変わってもセルは位置が動くだけで、中身の SwiftUI を組み直さない。
-                return .init(itemSize: NSSize(width: ceil(thumbnailSize + 10), height: gridCellHeight),
-                             spacing: GridViewContent.columnSpacing,
-                             insets: NSEdgeInsets(top: 16, left: GridViewContent.horizontalPadding,
-                                                  bottom: 16, right: GridViewContent.horizontalPadding))
-            case .list:
-                return .init(itemSize: NSSize(width: max(1, contentWidth), height: MediaListMetrics.rowHeight),
-                             spacing: 0, insets: NSEdgeInsetsZero)
-            }
+            // セルの大きさは幅に関係なく一定にし、余りは列の間隔に回す（フローレイアウトが行を均等に配る）。
+            // 幅が変わってもセルは位置が動くだけで、中身の SwiftUI を組み直さない。
+            .init(itemSize: NSSize(width: ceil(thumbnailSize + 10), height: gridCellHeight),
+                  spacing: GridViewContent.columnSpacing,
+                  insets: NSEdgeInsets(top: 16, left: GridViewContent.horizontalPadding,
+                                       bottom: 16, right: GridViewContent.horizontalPadding))
         }
 
         /// 実際に並んだ列数を、上下キーで移動する列数として使う（レイアウトが唯一の情報源）。
@@ -307,6 +401,20 @@ struct MediaCollectionView: NSViewRepresentable {
                 configure(cell, item: items[indexPath.item])
             }
             return cell
+        }
+
+        func collectionView(_ collectionView: NSCollectionView,
+                            viewForSupplementaryElementOfKind kind: NSCollectionView.SupplementaryElementKind,
+                            at indexPath: IndexPath) -> NSView {
+            let view = collectionView.makeSupplementaryView(
+                ofKind: kind, withIdentifier: MediaListHeaderView.identifier, for: indexPath)
+            (view as? MediaListHeaderView)?.show(viewModel: viewModel)
+            return view
+        }
+
+        func activate(index: Int) {
+            guard let item = item(at: index) else { return }
+            viewModel.activateItem(item)
         }
     }
 }
@@ -353,6 +461,9 @@ final class MediaCollectionItem: NSCollectionViewItem {
 protocol MediaCollectionInteraction: AnyObject {
     var mode: MediaCollectionView.Mode { get }
     func select(index: Int, modifiers: NSEvent.ModifierFlags)
+    func activate(index: Int)
+    func captureAnchor() -> MediaCollectionView.Coordinator.ScrollAnchor?
+    func restore(_ anchor: MediaCollectionView.Coordinator.ScrollAnchor)
     func dragURLs(startingAt index: Int) -> [URL]
     func dragImage(at index: Int) -> NSImage?
     func menu(at index: Int) -> NSMenu?
@@ -368,6 +479,40 @@ final class MediaCollectionNSView: NSCollectionView {
     private var didDrag = false
 
     override var acceptsFirstResponder: Bool { false }
+
+    /// この幅より狭くしない（リストの列の合計がペインより広いとき、横にスクロールできるように）。
+    /// コレクションビューは自分の幅をスクロールビューの見える幅に合わせるので、ここで下限を付ける。
+    var minimumWidth: CGFloat = 0 {
+        didSet { if minimumWidth != oldValue { setFrameSize(frame.size) } }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if newSize.width != frame.width { rememberScrollAnchor() }
+        var size = newSize
+        if let clip = enclosingScrollView?.contentView {
+            // 見える幅か下限の広い方（ペインを広げたら見える幅に合わせ、狭めたら下限で止めて横にスクロール）。
+            // 下限が 0（グリッド）に戻ったときは、リストで広げた幅も見える幅に戻す。
+            size.width = max(clip.bounds.width, minimumWidth)
+        }
+        super.setFrameSize(size)
+    }
+
+    /// 幅が変わって並べ直す前に覚えた位置。並べ直した後（`layout()`）で戻す。
+    private var pendingAnchor: MediaCollectionView.Coordinator.ScrollAnchor?
+
+    /// 並べ直しの前に呼ぶ（セルの枠がまだ前の配置のうちに位置を覚える）。
+    func rememberScrollAnchor() {
+        guard pendingAnchor == nil else { return }
+        pendingAnchor = MainActor.assumeIsolated { interaction?.captureAnchor() }
+        if pendingAnchor != nil { needsLayout = true }
+    }
+
+    override func layout() {
+        super.layout()
+        guard let anchor = pendingAnchor else { return }
+        pendingAnchor = nil
+        MainActor.assumeIsolated { interaction?.restore(anchor) }
+    }
 
     private var isGrid: Bool { MainActor.assumeIsolated { interaction?.mode == .grid } }
 
@@ -419,7 +564,11 @@ final class MediaCollectionNSView: NSCollectionView {
         defer { pressedIndex = nil }
         guard !didDrag, let index = pressedIndex, index == self.index(for: event) else { return }
         let modifiers = event.modifierFlags
-        MainActor.assumeIsolated { interaction?.select(index: index, modifiers: modifiers) }
+        let isDoubleClick = event.clickCount == 2
+        MainActor.assumeIsolated {
+            interaction?.select(index: index, modifiers: modifiers)
+            if isDoubleClick { interaction?.activate(index: index) }
+        }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -495,5 +644,88 @@ final class MediaCollectionLayout: NSCollectionViewFlowLayout {
     override func shouldInvalidateLayout(forBoundsChange newBounds: NSRect) -> Bool {
         let width = collectionView?.enclosingScrollView?.frame.width ?? newBounds.width
         return width != preparedWidth || super.shouldInvalidateLayout(forBoundsChange: newBounds)
+    }
+}
+
+/// リストの行を縦に並べ、見出しを上に固定する。列の合計がペインより広ければ、その幅で横にスクロールする。
+final class MediaListLayout: NSCollectionViewLayout {
+    weak var metrics: MediaCollectionMetrics?
+    private var count = 0
+    private var width: CGFloat = 0
+
+    private var rowHeight: CGFloat { MediaListMetrics.rowHeight }
+    private var headerHeight: CGFloat { MediaListMetrics.headerHeight }
+
+    override func prepare() {
+        super.prepare()
+        guard let collectionView else { return }
+        count = collectionView.numberOfSections > 0 ? collectionView.numberOfItems(inSection: 0) : 0
+        let visibleWidth = collectionView.enclosingScrollView?.contentView.bounds.width ?? collectionView.bounds.width
+        let contentWidth = MainActor.assumeIsolated { MediaListColumnLayout.shared.contentWidth }
+        width = max(visibleWidth, contentWidth)
+        MainActor.assumeIsolated { metrics?.layoutDidPrepare(columns: 1) }
+    }
+
+    override var collectionViewContentSize: NSSize {
+        NSSize(width: width, height: headerHeight + CGFloat(count) * rowHeight)
+    }
+
+    private func itemAttributes(_ index: Int) -> NSCollectionViewLayoutAttributes {
+        let attributes = NSCollectionViewLayoutAttributes(forItemWith: IndexPath(item: index, section: 0))
+        attributes.frame = NSRect(x: 0, y: headerHeight + CGFloat(index) * rowHeight, width: width, height: rowHeight)
+        return attributes
+    }
+
+    private func headerAttributes() -> NSCollectionViewLayoutAttributes {
+        let attributes = NSCollectionViewLayoutAttributes(
+            forSupplementaryViewOfKind: NSCollectionView.elementKindSectionHeader, with: IndexPath(item: 0, section: 0))
+        // 縦にスクロールしても見えている範囲の上端に留まる（横には行と一緒に動く）。
+        let top = max(0, collectionView?.enclosingScrollView?.contentView.bounds.minY ?? 0)
+        attributes.frame = NSRect(x: 0, y: top, width: width, height: headerHeight)
+        attributes.zIndex = 1
+        return attributes
+    }
+
+    override func layoutAttributesForElements(in rect: NSRect) -> [NSCollectionViewLayoutAttributes] {
+        guard collectionView?.numberOfSections ?? 0 > 0 else { return [] }
+        var result = [headerAttributes()]
+        guard count > 0 else { return result }
+        let first = max(0, Int(floor((rect.minY - headerHeight) / rowHeight)))
+        let last = min(count - 1, Int(floor((rect.maxY - headerHeight) / rowHeight)))
+        if first <= last { result += (first...last).map(itemAttributes) }
+        return result
+    }
+
+    override func layoutAttributesForItem(at indexPath: IndexPath) -> NSCollectionViewLayoutAttributes? {
+        indexPath.item < count ? itemAttributes(indexPath.item) : nil
+    }
+
+    override func layoutAttributesForSupplementaryView(
+        ofKind elementKind: NSCollectionView.SupplementaryElementKind, at indexPath: IndexPath
+    ) -> NSCollectionViewLayoutAttributes? {
+        elementKind == NSCollectionView.elementKindSectionHeader ? headerAttributes() : nil
+    }
+
+    /// 見出しを上端に留めるため、スクロールのたびに並べ直す（行の位置は計算だけで決まるので軽い）。
+    override func shouldInvalidateLayout(forBoundsChange newBounds: NSRect) -> Bool { true }
+}
+
+/// リストの見出し（並べ替えボタンと列幅の変更）。一覧の中に置き、行と同じ幅で横にスクロールする。
+final class MediaListHeaderView: NSView, NSCollectionViewElement {
+    static let identifier = NSUserInterfaceItemIdentifier("MediaListHeaderView")
+    private var host: NSHostingView<MediaListHeader>?
+
+    @MainActor
+    func show(viewModel: MainViewModel) {
+        if let host {
+            host.rootView = MediaListHeader(viewModel: viewModel)
+        } else {
+            let host = NSHostingView(rootView: MediaListHeader(viewModel: viewModel))
+            host.sizingOptions = []
+            host.frame = bounds
+            host.autoresizingMask = [.width, .height]
+            addSubview(host)
+            self.host = host
+        }
     }
 }
