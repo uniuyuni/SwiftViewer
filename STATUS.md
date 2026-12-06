@@ -1,7 +1,19 @@
 # SwiftViewer ステータス
 
-- バージョン **2.107**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.108**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## 詳細コピーの一覧を本体と揃える（2026-12-07、ブランチ `claude/project-thread-0t0d4u`、2.108）
+
+- 依頼：コピー先の日付フォルダのチェックの左にコピー予定ファイル数、ファイル一覧の下に選択数と総数のステータスバー、サムネイル読み込みと選択の規則を本体と同じに。
+- 変更：
+  - 一覧を SwiftUI の `LazyVGrid`＋`AsyncThumbnailView` から、本体と同じ部品（`MediaCollectionNSView`・`MediaGridItem`・`ThumbnailPrefetcher`）を使う `AdvancedCopyFileGrid` に置き換えた。見えているセルは高い優先度、見えていない残りは表示範囲のすぐ外から低い優先度で先に作る。コピー中は先行作成を止め、終わったら再開する。
+  - 選択の規則を `ListSelection`（新規）に切り出し、`MainViewModel.select` と詳細コピーで共通にした。クリック＝その1件だけ、⌘＝足す／外す、⇧＝起点からの範囲、矢印キー（⇧・⌘付き含む）も本体と同じ。カレントは枠線で示す。読み込み直後は従来どおり全件選択。フォルダ単位のチェックや全選択など外からの変更は確定済みの選択になる。
+  - `SimpleFolderTreeView` に `virtualFolderCopyCounts` を追加し、チェックの左に件数を出す。一覧の下に「n of m selected」。
+  - `AdvancedCopyViewModel(loadsFolders:)` を追加（テストでフォルダを読まずに一覧だけ使うため。既定は従来どおり読む）。
+- テスト：`ListSelectionTests`（4件）、`AdvancedCopyFileGridTests`（2件、選択規則・列数・サムネイルの読み込み・件数表示のスナップショット）を追加。全体テスト 433 件で失敗 2 件、21 件スキップ。失敗は `CatalogMixedDurabilityTests.test120MixedCatalogCycles`（単独で成功）と `ThumbnailGenerationServiceTests.testNormalImportStoresOneHEICAtConfiguredSizeForOfflineDetailAndList`（HEIC 生成が 60 秒の待ちを超える。並行スレッドのビルドで負荷平均 20 前後のとき。今回の変更は触れていない）。リリース構成で 2.108 のアプリと ZIP を作り直した。
+- 未確認：インストール版での実操作（ユーザーの SwiftViewer が起動中だったため、同じカタログを開く2つ目の起動は避けた）。
+- 既知：`create_copy_app.sh` は存在しない製品 `AdvancedCopyApp` を作ろうとして失敗する（今回は触れていない）。
 
 ## インストール済みアプリの起動時クラッシュ（Core のリソースバンドル）（2026-12-06、ブランチ `fix/resource-bundle-lookup`、2.107）
 

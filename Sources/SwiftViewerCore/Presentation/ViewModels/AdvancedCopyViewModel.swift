@@ -32,9 +32,53 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     }
 
     // Files
-    @Published var files: [FileItem] = []
-    @Published var selectedFileIDs: Set<String> = []
+    @Published var files: [FileItem] = [] {
+        didSet { fileIDs = files.map(\.id) }
+    }
+    /// `files` の ID を同じ順に並べたもの（範囲選択で使う）。
+    private(set) var fileIDs: [String] = []
+    /// コピーするファイル（一覧で選択中のファイル）。
+    @Published var selectedFileIDs: Set<String> = [] {
+        didSet {
+            // 一覧での選択操作以外（全選択・フォルダ単位のチェック・読み込み直しなど）で変わったら、
+            // それを確定済みの選択とし、範囲選択の起点をカレントに合わせる（本体の一覧と同じ）。
+            guard !isApplyingSelection else { return }
+            selection.reset(to: selectedFileIDs, anchor: currentFileID)
+        }
+    }
+    /// カレント（キー操作と範囲選択の基準）。
+    @Published var currentFileID: String?
     @Published var isLoading: Bool = false
+
+    // 選択の規則は本体の一覧と同じ（`ListSelection`）。
+    private var selection = ListSelection<String>()
+    private var isApplyingSelection = false
+    /// 上下キーで移動する列数（一覧のレイアウトが実際に並べた列数）。
+    var gridColumnsCount: Int = 1
+    /// キー操作で選択が動いたときだけ、カレントが見えるようにスクロールする。
+    private(set) var isAutoScrollEnabled = false
+
+    func select(id: String, modifier: ListSelectionModifier, autoScroll: Bool = false) {
+        isAutoScrollEnabled = autoScroll
+        isApplyingSelection = true
+        defer { isApplyingSelection = false }
+        selection.selected = selectedFileIDs
+        selection.select(id, modifier: modifier, in: fileIDs, current: currentFileID)
+        selectedFileIDs = selection.selected
+        currentFileID = id
+    }
+
+    /// 矢印キーでカレントを動かす。⇧・⌘付きは移動先を⇧クリック・⌘クリックしたのと同じ。
+    func moveSelection(offset: Int, modifier: ListSelectionModifier = .none) {
+        guard !fileIDs.isEmpty else { return }
+        let index: Int
+        if let current = currentFileID, let i = fileIDs.firstIndex(of: current) {
+            index = i + offset
+        } else {
+            index = offset > 0 ? 0 : fileIDs.count - 1
+        }
+        select(id: fileIDs[max(0, min(index, fileIDs.count - 1))], modifier: modifier, autoScroll: true)
+    }
 
     // Destination
     @Published var selectedDestinationFolder: URL? {
@@ -276,9 +320,10 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     // Catalogs (Round 34 Fix: Fetch manually to avoid View crash)
     @Published var catalogs: [Catalog] = []
 
-    override init() {
+    /// `loadsFolders` が false なら、カタログとフォルダを読み込まない（テストで一覧だけを使うため）。
+    init(loadsFolders: Bool = true) {
         super.init()
-        refresh()
+        if loadsFolders { refresh() }
     }
 
     func refresh() {
@@ -663,6 +708,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         self.isLoading = true
         self.processingStage = "Listing Files..."
         self.files = []
+        self.currentFileID = nil
 
         // Capture values to avoid accessing MainActor properties from detached task
         let recursive = self.includeSubfolders
@@ -723,6 +769,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                     guard self.selectedSourceFolder == url else { return }
 
                     self.files = sortedFiles
+                    self.currentFileID = nil
                     self.filesSignature &+= 1
                     // Auto-select all files by default
                     self.selectedFileIDs = Set(sortedFiles.map { $0.id })

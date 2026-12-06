@@ -8,6 +8,8 @@ struct SimpleFolderTreeView: View {
     var isLoading: Bool = false // Added loading state
     var viewModel: AdvancedCopyViewModel? = nil
     var virtualFolderEnabledStates: [URL: Bool] = [:]
+    /// コピー先の日付フォルダへコピーするファイル数（チェックの左に出す）。
+    var virtualFolderCopyCounts: [URL: Int] = [:]
     var onToggleVirtualFolder: ((FileItem) -> Void)? = nil
 
     var body: some View {
@@ -22,6 +24,7 @@ struct SimpleFolderTreeView: View {
                         isLoading: isLoading,
                         viewModel: viewModel,
                         virtualFolderEnabledStates: virtualFolderEnabledStates,
+                        virtualFolderCopyCounts: virtualFolderCopyCounts,
                         onToggleVirtualFolder: onToggleVirtualFolder
                     )
                 }
@@ -40,6 +43,8 @@ struct SimpleFolderNodeView: View {
     var isLoading: Bool
     var viewModel: AdvancedCopyViewModel? = nil
     var virtualFolderEnabledStates: [URL: Bool] = [:]
+    /// コピー先の日付フォルダへコピーするファイル数（チェックの左に出す）。
+    var virtualFolderCopyCounts: [URL: Int] = [:]
     var onToggleVirtualFolder: ((FileItem) -> Void)? = nil
 
     @State private var subfolders: [FileItem]? = nil
@@ -64,6 +69,7 @@ struct SimpleFolderNodeView: View {
                             isLoading: isLoading,
                             viewModel: viewModel,
                             virtualFolderEnabledStates: virtualFolderEnabledStates,
+                            virtualFolderCopyCounts: virtualFolderCopyCounts,
                             onToggleVirtualFolder: onToggleVirtualFolder
                         )
                     }
@@ -108,6 +114,13 @@ struct SimpleFolderNodeView: View {
             folderContent
             if let isOn = virtualFolderEnabledStates[folder.url.standardizedFileURL],
                let onToggle = onToggleVirtualFolder {
+                if let count = virtualFolderCopyCounts[folder.url.standardizedFileURL] {
+                    Text("\(count)")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .help("Files to copy into this folder")
+                }
                 Toggle("", isOn: Binding(
                     get: { isOn },
                     set: { _ in onToggle(folder) }

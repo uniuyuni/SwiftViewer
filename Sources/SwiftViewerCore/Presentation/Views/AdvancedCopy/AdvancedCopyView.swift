@@ -42,8 +42,44 @@ public struct AdvancedCopyView: View {
         .background(WindowAccessor { window in
             if let window = window {
                 viewModel.setWindow(window)
+                windowRef.window = window
             }
         })
+        .onAppear {
+            // 矢印キーで一覧のカーソルを動かす（本体の一覧と同じ。⇧・⌘付きは⇧クリック・⌘クリックと同じ）。
+            guard keyMonitor == nil else { return }
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [windowRef, viewModel] event in
+                guard let window = windowRef.window, event.window === window,
+                      MainActor.assumeIsolated({ Self.handleArrowKey(event, viewModel: viewModel) })
+                else { return event }
+                return nil
+            }
+        }
+        .onDisappear {
+            if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+            keyMonitor = nil
+        }
+    }
+
+    private final class WindowRef { weak var window: NSWindow? }
+    @State private var windowRef = WindowRef()
+    @State private var keyMonitor: Any?
+
+    /// 矢印キーを扱ったら true。⌥・⌃付きと、文字を入力中の欄があるときは扱わない。
+    @MainActor
+    static func handleArrowKey(_ event: NSEvent, viewModel: AdvancedCopyViewModel) -> Bool {
+        guard event.modifierFlags.intersection([.option, .control]).isEmpty,
+              !(event.window?.firstResponder is NSText) else { return false }
+        let modifier = ListSelectionModifier(event.modifierFlags)
+        let columns = max(1, viewModel.gridColumnsCount)
+        switch event.keyCode {
+        case 123: viewModel.moveSelection(offset: -1, modifier: modifier)
+        case 124: viewModel.moveSelection(offset: 1, modifier: modifier)
+        case 125: viewModel.moveSelection(offset: columns, modifier: modifier)
+        case 126: viewModel.moveSelection(offset: -columns, modifier: modifier)
+        default: return false
+        }
+        return true
     }
     
     private var headerView: some View {
@@ -89,35 +125,11 @@ public struct AdvancedCopyView: View {
             .padding(.top)
             .padding(.horizontal)
             
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: viewModel.thumbnailSize), spacing: 10)], spacing: 10) {
-                    ForEach(viewModel.files) { file in
-                        VStack {
-                            AsyncThumbnailView(url: file.url, size: CGSize(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize), id: file.uuid)
-                                .frame(width: viewModel.thumbnailSize, height: viewModel.thumbnailSize)
-                                .clipped()
-                                .cornerRadius(8)
-                                .opacity(file.isAvailable ? 1.0 : 0.5)
-                            
-                            Text(file.name)
-                                .font(.caption)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        .padding(5)
-                        .background(viewModel.selectedFileIDs.contains(file.id) ? Color.accentColor.opacity(0.2) : Color.clear)
-                        .cornerRadius(8)
-                        .onTapGesture {
-                            if viewModel.selectedFileIDs.contains(file.id) {
-                                viewModel.selectedFileIDs.remove(file.id)
-                            } else {
-                                viewModel.selectedFileIDs.insert(file.id)
-                            }
-                        }
-                    }
-                }
-                .padding()
-            }
+            // 本体のグリッドと同じ部品で並べる（サムネイルの読み込み・選択の規則を揃える）。
+            AdvancedCopyFileGrid(viewModel: viewModel)
+
+            Divider()
+            fileStatusBar
         }
         .overlay {
             if viewModel.isLoading {
@@ -138,8 +150,27 @@ public struct AdvancedCopyView: View {
         }
     }
     
+    /// ファイル一覧の下のステータスバー（選択中＝コピーするファイル数と、一覧の総数）。
+    private var fileStatusBar: some View {
+        HStack {
+            Text("\(viewModel.selectedFileIDs.count) of \(viewModel.files.count) selected")
+                .monospacedDigit()
+            Spacer()
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 10)
+        .frame(height: 22)
+    }
+
     private var virtualFolderEnabledStates: [URL: Bool] {
         viewModel.virtualFolderFileMapping.mapValues { !$0.isDisjoint(with: viewModel.selectedFileIDs) }
+    }
+
+    /// コピー先の日付フォルダごとに、そこへコピーする（選択中の）ファイル数。
+    private var virtualFolderCopyCounts: [URL: Int] {
+        let selected = viewModel.selectedFileIDs
+        return viewModel.virtualFolderFileMapping.mapValues { $0.intersection(selected).count }
     }
 
     private var rightPane: some View {
@@ -166,6 +197,7 @@ public struct AdvancedCopyView: View {
                 isLoading: viewModel.isLoading,
                 viewModel: viewModel,
                 virtualFolderEnabledStates: virtualFolderEnabledStates,
+                virtualFolderCopyCounts: virtualFolderCopyCounts,
                 onToggleVirtualFolder: { viewModel.toggleVirtualFolder($0) }
             )
             
