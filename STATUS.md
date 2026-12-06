@@ -1,12 +1,13 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.114**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.115**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
 
-## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113〜2.114）
+## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113〜2.115）
 
 - 2.114（ユーザーの試用での指摘 3 点）：(1) ドロップ先の表示を面から枠に（`FolderRowView.drawDraggingDestinationFeedback` で角丸の線だけ描く）。(2) 移動の確認をキャンセルした後に枠が二度と出ない → 確認のダイアログをドロップの処理中に出していたため、`acceptDrop` は true を返してから次の周回で確認を出すようにした（原因は推定、実機で再現・確認はまだ）。(3) 「Include Subfolders」をメインのツールバーから、サイドバーの真上のタイトルバー右端へ移した。SwiftUI の `.toolbar` はサイドバー側に置けない（`sceneBridgingOptions = [.toolbars]` も試したが本体側に出た）ため、`SidebarSplitView(sidebarTitlebar:)` でタイトルバーに直接載せ、サイドバーの右端に合わせて置き直し、閉じている間は隠す。使わなくなった `DisabledWhileSidebarHidden` を削除。
+- 2.115（ユーザー確認後の指摘）：2.114 の枠は標準の塗りつぶしと 2 重に出た（source list ではドロップ先の行を塗る）。標準のドロップ表示を止め（`draggingDestinationFeedbackStyle = .none`）、ドロップ先の行（`FolderRowView.showsDropFrame`）に枠だけを描く。枠はドラッグが離れた・終わった・落とせない位置・ドロップ後に消す（spring-loading の取り消しと同じ場所）。キャンセル後に枠が出ない問題は 2.114 で解消とユーザーが確認。サイドバー上のスイッチは、ツールバーの表示設定（`toolbarDisplayMode`）に合わせ、アイコンのみ以外では文字も出す。確認：両方の表示設定でアプリの見た目を確認、関連テスト 20 件成功。枠だけになったかは実機のドラッグで未確認。
 - 確認（2.114）：ビルド成功。アプリでスイッチがサイドバーの上の右端に出て、押すと切り替わり、サイドバーを閉じると消え、開くと戻ることを確認。関連テスト（`FolderDropOperationTests`・`FolderTreeModelTests`・`IncludeSubfoldersTests`・`SidebarSplitViewTests`・`RangeSelectionTests`）20 件成功。全体テストはユーザーの指示で省略。枠の見た目とキャンセル後の挙動は、背景操作ではツリーへドラッグできず未確認。
 
 - 設計書：[docs/folder-tree-quadfinder.md](docs/folder-tree-quadfinder.md)（EGM レビュー：[docs/folder-tree-egm-review.md](docs/folder-tree-egm-review.md)、採否は §11、実装との差は §12）。作業記録：[status/folder-tree-design.md](status/folder-tree-design.md)。
