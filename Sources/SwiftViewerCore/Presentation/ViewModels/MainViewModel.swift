@@ -1126,6 +1126,7 @@ public class MainViewModel: ObservableObject {
             applyCatalogFilter(to: items)
         } else {
             fileItems = sortItems(isFilterDisabled ? allFiles : filterFileItems(allFiles))
+            loadSortKeysIfNeeded()
         }
 
         reconcileCatalogSelection()
@@ -2006,6 +2007,8 @@ public class MainViewModel: ObservableObject {
         loadingTask = nil
         isLoading = false
         cancelMetadataLoad()
+        cancelSortKeyLoad()
+        sortKeyCache = [:]
         folderRefreshTask?.cancel()
         FileSystemMonitor.shared.stopMonitoring()
     }
@@ -2016,10 +2019,12 @@ public class MainViewModel: ObservableObject {
     func loadFiles(in folder: FileItem) {
         loadingTask?.cancel()
         cancelMetadataLoad()
+        cancelSortKeyLoad()
         isLoading = true
         let folderURL = folder.url
         let oldFiles = allFiles
         let previousCache = metadataCache
+        let previousSortKeys = sortKeyCache
         let order = sortOption
         let ascending = isSortAscending
         let persistence = persistenceController
@@ -2042,7 +2047,9 @@ public class MainViewModel: ObservableObject {
                 return nil
             })
             let cache = previousCache.filter { unchanged.contains($0.key) }
-            let sorted = FileSortService.sortFiles(items, by: order, ascending: ascending, metadataCache: cache)
+            let sortKeys = previousSortKeys.filter { unchanged.contains($0.key) }
+            let sorted = FileSortService.sortFiles(
+                items, by: order, ascending: ascending, metadataCache: cache, quickKeys: sortKeys)
 
             await MainActor.run {
                 guard !Task.isCancelled, self.currentFolder?.url == folderURL else { return }
@@ -2050,9 +2057,11 @@ public class MainViewModel: ObservableObject {
                 self.isLoadingMetadata = !sorted.isEmpty
                 self.allFiles = sorted
                 self.metadataCache = cache
+                self.sortKeyCache = sortKeys
                 if self.sortOption == order, self.isSortAscending == ascending {
                     self.fileItems = self.isFilterDisabled ? sorted : self.filterFileItems(sorted)
                     self.reconcileCatalogSelection()
+                    self.loadSortKeysIfNeeded()
                 } else {
                     self.applyFilter()
                 }
@@ -2094,19 +2103,31 @@ public class MainViewModel: ObservableObject {
         FileSystemMonitor.shared.startMonitoring(url: folderURL) { [weak self] in
             Task { @MainActor in
                 guard let self, !self.isUpdatingMetadata, self.currentFolder?.url == folderURL else { return }
-                self.folderRefreshTask?.cancel()
-                self.folderRefreshTask = Task {
-                    do {
-                        try await Task.sleep(for: .milliseconds(500))
-                    } catch {
-                        return
-                    }
-                    guard !self.isUpdatingMetadata, let current = self.currentFolder,
-                          current.url == folderURL else { return }
-                    self.loadFiles(in: current)
-                    self.fileSystemRefreshID = UUID()
-                }
+                self.scheduleFolderRefresh(folderURL)
             }
+        }
+    }
+
+    /// 変更通知が落ち着いてから（500 ms）フォルダを読み直す。移動中は読み直さず、移動の後にまとめる。
+    private func scheduleFolderRefresh(_ folderURL: URL) {
+        if fileMoveCount > 0 {
+            needsFolderRefreshAfterMove = true
+            return
+        }
+        folderRefreshTask?.cancel()
+        folderRefreshTask = Task {
+            do {
+                try await Task.sleep(for: .milliseconds(500))
+            } catch {
+                return
+            }
+            guard !isUpdatingMetadata, let current = currentFolder, current.url == folderURL else { return }
+            if fileMoveCount > 0 {
+                needsFolderRefreshAfterMove = true
+                return
+            }
+            loadFiles(in: current)
+            fileSystemRefreshID = UUID()
         }
     }
 
@@ -2317,13 +2338,44 @@ public class MainViewModel: ObservableObject {
 
     func applySort() {
         allFiles = FileSortService.sortFiles(
-            allFiles, by: sortOption, ascending: isSortAscending, metadataCache: metadataCache)
+            allFiles, by: sortOption, ascending: isSortAscending, metadataCache: metadataCache,
+            quickKeys: sortKeyCache)
         applyFilter()
     }
 
     private func sortItems(_ items: [FileItem]) -> [FileItem] {
         return FileSortService.sortFiles(
-            items, by: sortOption, ascending: isSortAscending, metadataCache: metadataCache)
+            items, by: sortOption, ascending: isSortAscending, metadataCache: metadataCache,
+            quickKeys: sortKeyCache)
+    }
+
+    /// フォルダ表示で、ExifTool の読み込みを待たずに並べ替えるための撮影日時・評価（`ExifReader.readSortKeys`）。
+    private var sortKeyCache: [URL: ExifMetadata] = [:]
+    private var sortKeyTask: Task<Void, Never>?
+
+    /// 撮影日時・評価で並べているのに全項目のメタデータがまだ無いファイルがあれば、
+    /// その並べ替え用の値だけを先に読み、読めたら並べ直す。
+    private func loadSortKeysIfNeeded() {
+        guard sortKeyTask == nil, isLoadingMetadata, let folderURL = currentFolder?.url,
+              [.date, .exifDate, .rating].contains(sortOption) else { return }
+        let missing = allFiles.compactMap { file -> URL? in
+            metadataCache[file.url] == nil && sortKeyCache[file.url] == nil ? file.url : nil
+        }
+        guard !missing.isEmpty else { return }
+        sortKeyTask = Task { [weak self] in
+            let keys = await ExifReader.shared.readSortKeys(from: missing)
+            guard let self, !Task.isCancelled else { return }
+            self.sortKeyTask = nil
+            guard self.currentFolder?.url == folderURL else { return }
+            // 読めなかったファイルも空の値で記録し、同じファイルを読み直し続けないようにする。
+            for url in missing { self.sortKeyCache[url] = keys[url] ?? ExifMetadata() }
+            self.applyFilter()
+        }
+    }
+
+    private func cancelSortKeyLoad() {
+        sortKeyTask?.cancel()
+        sortKeyTask = nil
     }
 
     // Blocking Operation State
@@ -2353,28 +2405,90 @@ public class MainViewModel: ObservableObject {
         }
     }
 
-    /// 1 件移動する。カタログのパスは移動が成功してから書き換える。失敗したらそのエラーを返す。
+    /// 1 件移動する。成功したら移動先を返す。カタログのパスと一覧の更新は `finishMoves` でまとめて行う。
     private func performMoveFile(
         _ item: FileItem, to folderURL: URL, progressHandler: ((Double) -> Void)? = nil
-    ) async -> Error? {
+    ) async -> Result<URL, Error> {
         let source = item.url
         do {
             let destination = try await Task.detached(priority: .userInitiated) {
                 try FileTransfer.move(source, into: folderURL, progress: progressHandler)
             }.value
             Logger.shared.log("Moved \(item.name) to \(destination.path)")
-            await updateCatalogPaths(from: source, to: destination)
-
-            if let current = self.currentFolder,
-                current.url.standardizedFileURL == source.deletingLastPathComponent().standardizedFileURL
-            {
-                self.loadFiles(in: current)
-            }
-            return nil
+            return .success(destination)
         } catch {
             Logger.shared.log("Failed to move \(item.name): \(error)")
-            return error
+            return .failure(error)
         }
+    }
+
+    /// 複数のファイルを続けて移動する。ファイル操作は UI の外でまとめて行い、進捗の表示は 0.1 秒に 1 回までにする。
+    /// 以前は 1 件ごとにメインスレッドへ戻って表示を更新しており、そのたびに画面全体が描き直されて、
+    /// 同じボリューム内の移動（名前の付け替えだけ）でも 1 件あたり約 0.1 秒かかっていた。
+    private func moveFiles(
+        _ items: [FileItem], to folderURL: URL
+    ) async -> (moves: [(from: URL, to: URL)], failures: [Error]) {
+        let report: @Sendable (String, Double) -> Void = { [weak self] message, progress in
+            Task { @MainActor in
+                self?.blockingOperationMessage = message
+                self?.blockingOperationProgress = progress
+            }
+        }
+        return await Task.detached(priority: .userInitiated) {
+            let throttle = ProgressThrottle(interval: 0.1)
+            var moves: [(from: URL, to: URL)] = []
+            var failures: [Error] = []
+            let total = Double(max(items.count, 1))
+            for (index, item) in items.enumerated() {
+                let message = "Moving \(item.name)..."
+                if throttle.shouldReport() { report(message, Double(index) / total) }
+                do {
+                    let destination = try FileTransfer.move(item.url, into: folderURL) { fraction in
+                        if throttle.shouldReport() { report(message, (Double(index) + fraction) / total) }
+                    }
+                    Logger.shared.log("Moved \(item.name) to \(destination.path)")
+                    moves.append((item.url, destination))
+                } catch {
+                    Logger.shared.log("Failed to move \(item.name): \(error)")
+                    failures.append(error)
+                }
+            }
+            return (moves, failures)
+        }.value
+    }
+
+    /// 移動中（`fileMoveCount > 0`）はフォルダの変更通知で一覧を読み直さず、終わってから一度だけ読み直す。
+    /// 以前は 1 件移動するたびにフォルダ全体を読み直し（ファイル一覧・カタログ照合・メタデータ読み込みのやり直し）、
+    /// 移動が遅く、サムネイルにも読み込み中の印が出続けていた。
+    private var fileMoveCount = 0
+    private var needsFolderRefreshAfterMove = false
+
+    /// 移動を始める。終わったら必ず `finishMoves` を呼ぶ。
+    private func beginMoves() {
+        fileMoveCount += 1
+    }
+
+    /// 移動の後始末をまとめて行う。移したファイルを一覧から外し、カタログのパスを一度に書き換え、
+    /// 移動中に変更通知があったら最後に一度だけ読み直す。
+    private func finishMoves(_ moves: [(from: URL, to: URL)]) async {
+        if !moves.isEmpty {
+            // フォルダ表示のときだけ一覧から外す。カタログ表示ではパスを書き換えた後に読み直す（`updateCatalogPaths`）。
+            if appMode == .folders, currentFolder != nil {
+                let moved = Set(moves.map { $0.from.standardizedFileURL })
+                let isMoved: (FileItem) -> Bool = { moved.contains($0.url.standardizedFileURL) }
+                if allFiles.contains(where: isMoved) || fileItems.contains(where: isMoved) {
+                    allFiles.removeAll(where: isMoved)
+                    fileItems.removeAll(where: isMoved)
+                    reconcileCatalogSelection()
+                }
+            }
+            await updateCatalogPaths(moves)
+        }
+        fileMoveCount = max(0, fileMoveCount - 1)
+        guard fileMoveCount == 0, needsFolderRefreshAfterMove else { return }
+        needsFolderRefreshAfterMove = false
+        // 移動の最後の変更通知がこの後に届いても、同じ待ち合わせにまとめて 1 回だけ読み直す。
+        if let current = currentFolder { scheduleFolderRefresh(current.url) }
     }
 
     /// 失敗した項目をまとめてエラー表示する。
@@ -2479,8 +2593,11 @@ public class MainViewModel: ObservableObject {
     }
 
     func moveFile(_ item: FileItem, to folderURL: URL) {
+        beginMoves()
         Task {
-            if let error = await performMoveFile(item, to: folderURL) {
+            let result = await performMoveFile(item, to: folderURL)
+            await finishMoves((try? result.get()).map { [(item.url, $0)] } ?? [])
+            if case .failure(let error) = result {
                 reportFileOperationFailures([error], action: "移動", total: 1)
             }
         }
@@ -2505,18 +2622,10 @@ public class MainViewModel: ObservableObject {
         blockingOperationMessage = "Moving \(items.count) items..."
         blockingOperationProgress = 0
 
+        beginMoves()
         Task { @MainActor in
-            var failures: [Error] = []
-            for (index, item) in items.enumerated() {
-                self.blockingOperationMessage = "Moving \(item.name)..."
-                if let error = await performMoveFile(
-                    item, to: dest,
-                    progressHandler: blockingProgressHandler(index: index, total: items.count))
-                {
-                    failures.append(error)
-                }
-                self.blockingOperationProgress = Double(index + 1) / Double(items.count)
-            }
+            let (moves, failures) = await self.moveFiles(items, to: dest)
+            await self.finishMoves(moves)
 
             self.isBlockingOperation = false
             self.fileSystemRefreshID = UUID()
@@ -2542,13 +2651,17 @@ public class MainViewModel: ObservableObject {
         blockingOperationMessage = "Moving \(item.name)..."
         blockingOperationProgress = 0
 
+        beginMoves()
         Task {
-            let error = await performMoveFile(
+            let result = await performMoveFile(
                 item, to: dest, progressHandler: blockingProgressHandler(index: 0, total: 1))
+            await finishMoves((try? result.get()).map { [(item.url, $0)] } ?? [])
             self.isBlockingOperation = false
             self.fileSystemRefreshID = UUID()
             NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
-            if let error { reportFileOperationFailures([error], action: "移動", total: 1) }
+            if case .failure(let error) = result {
+                reportFileOperationFailures([error], action: "移動", total: 1)
+            }
         }
     }
 
@@ -3940,37 +4053,44 @@ public class MainViewModel: ObservableObject {
     // MARK: - Catalog Helpers
 
     private func updateCatalogPaths(from srcURL: URL, to destURL: URL) async {
-        let srcPath = srcURL.standardizedFileURL.path
+        await updateCatalogPaths([(srcURL, destURL)])
+    }
+
+    /// 移動・名前変更したパスを、カタログでまとめて書き換える（1 回の保存、表示の読み直しも 1 回）。
+    private func updateCatalogPaths(_ moves: [(from: URL, to: URL)]) async {
+        guard !moves.isEmpty else { return }
+        let renames = moves.map { (from: $0.from.standardizedFileURL.path, to: $0.to.path) }
         let controller = self.persistenceController
         let context = controller.newBackgroundContext()
 
         await context.perform {
-            let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-            let predicate = NSPredicate(
-                format: "originalPath == %@ OR originalPath BEGINSWITH %@", srcPath, srcPath + "/")
-            request.predicate = predicate
+            // ファイルはパスの一致でまとめて引く。フォルダの中身は前方一致で引く。
+            let exact = NSPredicate(format: "originalPath IN %@", renames.map(\.from))
+            let nested = renames.map { NSPredicate(format: "originalPath BEGINSWITH %@", $0.from + "/") }
+            var items: [MediaItem] = []
+            for predicates in ([exact] + nested).chunked(into: 200) {
+                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+                request.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
+                items += (try? context.fetch(request)) ?? []
+            }
+            guard !items.isEmpty else { return }
+            Logger.shared.log("Catalog Update: Found \(items.count) items for \(renames.count) moved paths")
 
-            if let items = try? context.fetch(request), !items.isEmpty {
-                Logger.shared.log("Catalog Update: Found \(items.count) items for path: \(srcPath)")
-
-                for mediaItem in items {
-                    if let oldPath = mediaItem.originalPath {
-                        if oldPath == srcPath {
-                            mediaItem.originalPath = destURL.path
-                        } else if oldPath.hasPrefix(srcPath) {
-                            let suffix = oldPath.dropFirst(srcPath.count)
-                            let newPath = destURL.path + suffix
-                            mediaItem.originalPath = newPath
-                        }
-                    }
+            let destinations = Dictionary(renames.map { ($0.from, $0.to) }, uniquingKeysWith: { first, _ in first })
+            for mediaItem in items {
+                guard let oldPath = mediaItem.originalPath else { continue }
+                if let newPath = destinations[oldPath] {
+                    mediaItem.originalPath = newPath
+                } else if let rename = renames.first(where: { oldPath.hasPrefix($0.from + "/") }) {
+                    mediaItem.originalPath = rename.to + oldPath.dropFirst(rename.from.count)
                 }
+            }
 
-                do {
-                    try context.save()
-                    Logger.shared.log("Catalog Update: Successfully saved new paths.")
-                } catch {
-                    Logger.shared.log("Catalog Update: Failed to save context: \(error)")
-                }
+            do {
+                try context.save()
+                Logger.shared.log("Catalog Update: Successfully saved new paths.")
+            } catch {
+                Logger.shared.log("Catalog Update: Failed to save context: \(error)")
             }
         }
 
@@ -3997,5 +4117,23 @@ final class PaneLayoutState: ObservableObject {
                 UserDefaults.standard.set(data, forKey: "columnVisibility")
             }
         }
+    }
+}
+
+/// 進捗の表示を一定の間隔より細かく更新しないための時計。どのスレッドから呼んでもよい。
+private final class ProgressThrottle: @unchecked Sendable {
+    private let interval: CFTimeInterval
+    private let lock = NSLock()
+    private var last: CFTimeInterval = 0
+
+    init(interval: CFTimeInterval) { self.interval = interval }
+
+    func shouldReport() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = CACurrentMediaTime()
+        guard now - last >= interval else { return false }
+        last = now
+        return true
     }
 }

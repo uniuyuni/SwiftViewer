@@ -3,21 +3,24 @@ import Foundation
 struct FileSortService {
     static func sortFiles(
         _ files: [FileItem], by option: MainViewModel.SortOption, ascending: Bool,
-        metadataCache: [URL: ExifMetadata] = [:]
+        metadataCache: [URL: ExifMetadata] = [:], quickKeys: [URL: ExifMetadata] = [:]
     ) -> [FileItem] {
         let keys = files.map { file -> SortKey in
             let filename = file.url.lastPathComponent as NSString
             let ext = filename.pathExtension.lowercased()
             let metadata = metadataCache[file.url] ?? metadataCache[file.url.standardizedFileURL]
+            // 全項目のメタデータがまだ無い間は、素早く読んだ撮影日時・評価（`ExifReader.readSortKeys`）で並べる。
+            let quick = quickKeys[file.url]
+            let capturedAt = metadata?.dateTimeOriginal ?? quick?.dateTimeOriginal
             let name = file.displayName ?? (filename as String)
             return SortKey(
                 file: file, name: name,
                 stem: option == .name ? (name as NSString).deletingPathExtension : "",
                 fileExtension: ext, isRaw: rgbExtensions.contains(ext) == false && imageExtensions.contains(ext),
                 date: option == .date
-                    ? metadata?.dateTimeOriginal ?? file.creationDate ?? file.modificationDate ?? .distantPast
-                    : metadata?.dateTimeOriginal,
-                attributeValue: attributeValue(for: file, metadata: metadata, option: option),
+                    ? capturedAt ?? file.creationDate ?? file.modificationDate ?? .distantPast
+                    : capturedAt,
+                attributeValue: attributeValue(for: file, metadata: metadata, quick: quick, option: option),
                 colorLabel: option == .colorLabel ? metadata?.colorLabel ?? file.colorLabel ?? "" : ""
             )
         }
@@ -58,11 +61,11 @@ struct FileSortService {
     }
 
     private static func attributeValue(
-        for file: FileItem, metadata: ExifMetadata?, option: MainViewModel.SortOption
+        for file: FileItem, metadata: ExifMetadata?, quick: ExifMetadata?, option: MainViewModel.SortOption
     ) -> Int64 {
         switch option {
         case .size: return file.fileSize ?? 0
-        case .rating: return Int64(metadata?.rating ?? file.rating ?? 0)
+        case .rating: return Int64(metadata?.rating ?? file.rating ?? quick?.rating ?? 0)
         case .favorite: return metadata?.isFavorite ?? file.isFavorite ?? false ? 1 : 0
         case .flag: return Int64(metadata?.flagStatus ?? Int(file.flagStatus ?? 0))
         default: return 0
