@@ -1,3 +1,4 @@
+import Quartz
 import SwiftUI
 
 public struct MainWindow: View {
@@ -91,7 +92,9 @@ public struct MainWindow: View {
                         return nil
                     }
 
-                    if event.keyCode == 49 { // Space
+                    // スペースはこのウインドウ（と開いたクイックルック）のときだけ扱う。
+                    // 詳細コピーなど別ウインドウのスペースは取らない。
+                    if event.keyCode == 49, event.window === windowRef.window || event.window is QLPreviewPanel { // Space
                         // Avoid interfering with text editing
                         if let _ = NSApp.keyWindow?.firstResponder as? NSTextView {
                             return event
