@@ -58,15 +58,19 @@ public struct AdvancedCopyView: View {
     
     private var leftPane: some View {
         VStack {
-            Text("Source")
-                .font(.subheadline)
-                .padding(.top, 8)
+            // 「下位フォルダを含める」はツリーの上、見出しの右端に置く（ツリーの高さを削らない）。
+            HStack {
+                Text("Source")
+                    .font(.subheadline)
+                Spacer()
+                Toggle("Include Subfolders", isOn: $viewModel.includeSubfolders)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .help("Include files in subfolders")
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 8)
             SimpleFolderTreeView(rootFolders: viewModel.sourceRootFolders, selectedFolder: $viewModel.selectedSourceFolder, expandedFolders: $viewModel.expandedSourceFolders, viewModel: viewModel)
-            
-            Divider()
-            
-            Toggle("Include Subfolders", isOn: $viewModel.includeSubfolders)
-                .padding()
         }
     }
     
