@@ -24,11 +24,14 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 # copy binary
 cp "$BINARY" "$APP_BUNDLE/Contents/MacOS/"
 
-# copy resources (if any)
-# SwiftPM bundle naming can vary, checking for likely candidates
-if [ -d "$BUILD_DIR/${APP_NAME}_SwiftViewerCore.bundle" ]; then
-    cp -r "$BUILD_DIR/${APP_NAME}_SwiftViewerCore.bundle" "$APP_BUNDLE/Contents/Resources/"
+# SwiftViewerCore のリソース（Core Data モデル）。
+# 署名が通るよう Contents/Resources に置き、アプリ側は CoreResourceBundle でここを探す。
+CORE_BUNDLE="$BUILD_DIR/${APP_NAME}_SwiftViewerCore.bundle"
+if [ ! -d "$CORE_BUNDLE" ]; then
+    echo "Error: $CORE_BUNDLE が見つかりません。"
+    exit 1
 fi
+cp -R "$CORE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
 
 # Lightroom から移行するためのプラグインをアプリと一緒に配布する。
 cp -R "Lightroom/SwiftViewer.lrplugin" "$APP_BUNDLE/Contents/Resources/"

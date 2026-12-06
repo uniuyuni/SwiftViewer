@@ -24,11 +24,12 @@ public class PersistenceController {
         } else {
             // We need to load the model from the package bundle
             // Try .momd first (model bundle)
-            var modelURL = Bundle.module.url(forResource: "SwiftViewer", withExtension: "momd")
+            // Bundle.module は見つからないと起動時に落ちるので使わない（CoreResourceBundle 参照）。
+            var modelURL = CoreResourceBundle.bundle?.url(forResource: "SwiftViewer", withExtension: "momd")
             
             // Try .mom (single model file)
             if modelURL == nil {
-                modelURL = Bundle.module.url(forResource: "SwiftViewer", withExtension: "mom")
+                modelURL = CoreResourceBundle.bundle?.url(forResource: "SwiftViewer", withExtension: "mom")
             }
             
             if modelURL == nil {
