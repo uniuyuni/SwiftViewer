@@ -1,7 +1,16 @@
 # SwiftViewer ステータス
 
-- バージョン **2.106**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.107**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## インストール済みアプリの起動時クラッシュ（Core のリソースバンドル）（2026-12-06、ブランチ `fix/resource-bundle-lookup`、2.107）
+
+- 報告：インストールしたアプリが起動時に SwiftPM の `Bundle.module` の中で落ちる。
+- 原因：SwiftPM が生成する `Bundle.module` は「.app の直下」と「ビルド時の絶対パス（開発フォルダの `.build/.../release`）」しか探さず、見つからないと `fatalError` する。`create_app.sh` はバンドルを署名が通る `Contents/Resources` に置くので、これまでは開発フォルダのバンドルが残っていたから動いていただけだった。
+- 変更：`CoreResourceBundle` を追加し、`Contents/Resources`、.app 直下、実行ファイルの隣、テスト時の .xctest の隣を順に探す（見つからなければ nil、クラッシュしない）。`PersistenceController` は `Bundle.module` の代わりにこれを使う。`create_app.sh` は Core のバンドルが無ければ失敗する。
+- 確認：`.build/release/SwiftViewer_SwiftViewerCore.bundle` を一時的に退避した状態で .app を起動し、5 秒以上落ちず、プログラムで作るモデルへの切り替えも起きないことを確認した。署名検証（`codesign --verify --deep --strict`）も通る。
+- テスト：全体テスト 429 件で失敗 1 件、21 件スキップ。失敗は `ChaosTests.testConcurrentCatalogModifications`（並行処理の時間依存、単独で 3 回成功、今回の変更とは無関係）。リリース構成で 2.107 のアプリと ZIP を作り直した。
+- 決定：`.app` 直下へのバンドル配置は署名が通らないため採らない。
 
 ## ダブルクリックでプレビューを出したときの表示と往復切り替え（2026-12-03、ブランチ `claude/project-thread-p5jih5`、2.106）
 
