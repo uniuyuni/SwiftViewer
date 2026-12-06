@@ -1,7 +1,16 @@
 # SwiftViewer ステータス
 
-- バージョン **2.107**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.108**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## インスペクター：複数選択の共通項目と読み込み中の表示（2026-12-07、ブランチ `claude/project-thread-3iib9y`、2.108）
+
+- 要望：複数選択時、全ファイルで同じ値の項目も表示（並びは単一選択となるべく同じ）。選択しているのに "No selection or no metadata" と出るのをやめ、読み込み中は英語で表示。
+- 変更：読み取り専用の行の定義を `InspectorFields`（`InspectorFields.swift`）にまとめ、単一選択と複数選択で同じ並び・書式を使う。単一選択の表示（値が無いときの "-" や "0 mm" など）は従来どおり。複数選択は General → Camera（レンズ一括編集を含む）→ Shooting → Description → Location → Metadata (Batch) の順。共通の行は「全ファイルに値があり表示が同じ」もののみ。値の無いファイルが混じる項目、共通の行が無い区分は出さない。メタデータが未読込のファイルが混じる間は共通行を出さず "Loading metadata…" を出す。
+- 空の表示：選択があり `isLoadingMetadata` 中なら "Loading metadata…"、それ以外（本当に選択もメタデータも無いとき）は元の文のまま（`InspectorPlaceholder`）。
+- 決定：ICC プロファイル・色空間は 1 枚ごとにファイルを読むので複数選択では出さない。ファイル名は共通にならないので出さない。
+- テスト：`InspectorCommonFieldsTests`（5 件）。全体テスト 434 件で失敗 0 件、21 件スキップ。一時テストで複数選択・読み込み中の表示を画像にして確認（コミットしていない）。リリース構成で 2.108 のアプリと ZIP を作り直した。
+- 未確認：実機での表示。並行スレッドも 2.108 に上げる可能性があり、マージ時にバージョンの調整が要る。
 
 ## インストール済みアプリの起動時クラッシュ（Core のリソースバンドル）（2026-12-06、ブランチ `fix/resource-bundle-lookup`、2.107）
 

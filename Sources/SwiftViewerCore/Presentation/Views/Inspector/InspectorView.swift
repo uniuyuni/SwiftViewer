@@ -34,7 +34,11 @@ struct InspectorView: View {
                     singleSelectionView(item: item, exif: exif)
                         .id(item.id)
                 } else {
-                    Text("No selection or no metadata")
+                    Text(
+                        InspectorPlaceholder.message(
+                            hasSelection: viewModel.currentFile != nil || !selection.isEmpty,
+                            isLoadingMetadata: viewModel.isLoadingMetadata)
+                    )
                         .foregroundStyle(.secondary)
                         .padding()
                 }
@@ -137,12 +141,41 @@ struct InspectorView: View {
     private func multiSelectionView(selection: [FileItem]) -> some View {
         // Check if at least one item is editable
         let anyEditable = selection.contains { !isRAW($0) }
+        let metadata = selection.map { viewModel.metadataCache[$0.url.standardizedFileURL] }
 
         return VStack(alignment: .leading, spacing: 16) {
             Text("Multiple items selected")
                 .font(.headline)
             Text("\(selection.count) items")
                 .foregroundStyle(.secondary)
+
+            if metadata.contains(where: { $0 == nil }), viewModel.isLoadingMetadata {
+                Text(InspectorPlaceholder.loading)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // 全ファイルで同じ値の項目（単一選択と同じ並び）
+            commonSection("General", [InspectorFields.dimensions, InspectorFields.date], metadata)
+
+            Divider()
+
+            Group {
+                Text("Camera").font(.subheadline).bold()
+                fieldRows(InspectorFields.commonRows(
+                    [InspectorFields.cameraMake, InspectorFields.cameraModel], in: metadata))
+                MultiLensBatchSection(
+                    selection: selection,
+                    viewModel: viewModel,
+                    isEditableItem: { isEditable($0) },
+                    pendingLensBatch: $pendingLensBatch
+                )
+                fieldRows(InspectorFields.commonRows(InspectorFields.cameraAfterLens, in: metadata))
+            }
+
+            commonSection("Shooting", InspectorFields.shooting, metadata)
+            commonSection("Description", InspectorFields.description, metadata)
+            commonSection("Location", InspectorFields.location, metadata)
 
             Divider()
 
@@ -219,15 +252,6 @@ struct InspectorView: View {
                 .disabled(!anyEditable)
             }
 
-            Divider()
-
-            MultiLensBatchSection(
-                selection: selection,
-                viewModel: viewModel,
-                isEditableItem: { isEditable($0) },
-                pendingLensBatch: $pendingLensBatch
-            )
-
             if !anyEditable {
                 Text("Editing disabled for RAW files.")
                     .font(.caption)
@@ -235,6 +259,46 @@ struct InspectorView: View {
             }
         }
         .padding()
+    }
+
+    /// 共通の値が 1 つも無い区分は見出しごと出さない。
+    @ViewBuilder
+    private func commonSection(_ title: String, _ fields: [InspectorField], _ metadata: [ExifMetadata?]) -> some View {
+        let rows = InspectorFields.commonRows(fields, in: metadata)
+        if !rows.isEmpty {
+            Divider()
+            Group {
+                Text(title).font(.subheadline).bold()
+                fieldRows(rows)
+            }
+        }
+    }
+
+    private func singleRows(_ fields: [InspectorField], _ exif: ExifMetadata) -> some View {
+        fieldRows(fields.compactMap { f in f.singleValue(exif).map { (f.label, $0, f.lineLimit) } })
+    }
+
+    private func fieldRows(_ rows: [(label: String, value: String, lineLimit: Int?)]) -> some View {
+        ForEach(rows, id: \.label) { row in
+            if let limit = row.lineLimit, limit > 1 {
+                HStack(alignment: .top) {
+                    Text(row.label)
+                    Spacer()
+                    Text(row.value)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(limit)
+                        .multilineTextAlignment(.trailing)
+                }
+            } else {
+                HStack {
+                    Text(row.label)
+                    Spacer()
+                    Text(row.value)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(row.lineLimit)
+                }
+            }
+        }
     }
 
     private func isEditable(_ item: FileItem) -> Bool {
@@ -257,21 +321,9 @@ struct InspectorView: View {
                         .contextMenu { FilePathMenuItems(url: item.url) }
                         .foregroundStyle(.secondary)
                 }
-                HStack {
-                    Text("Dimensions")
-                    Spacer()
-                    Text("\(exif.width ?? 0) x \(exif.height ?? 0)")
-                        .foregroundStyle(.secondary)
-                }
+                singleRows([InspectorFields.dimensions], exif)
                 InspectorColorInformation(item: item)
-                if let date = exif.dateTimeOriginal {
-                    HStack {
-                        Text("Date")
-                        Spacer()
-                        Text(date.formatted())
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                singleRows([InspectorFields.date], exif)
             }
 
             Divider()
@@ -279,18 +331,7 @@ struct InspectorView: View {
             // Camera Info
             Group {
                 Text("Camera").font(.subheadline).bold()
-                HStack {
-                    Text("Make")
-                    Spacer()
-                    Text(exif.cameraMake ?? "-")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Model")
-                    Spacer()
-                    Text(exif.cameraModel ?? "-")
-                        .foregroundStyle(.secondary)
-                }
+                singleRows([InspectorFields.cameraMake, InspectorFields.cameraModel], exif)
                 SingleLensMetadataEditor(
                     viewModel: viewModel,
                     item: item,
@@ -298,18 +339,7 @@ struct InspectorView: View {
                     enabled: isEditable(item),
                     isRAW: isRAW(item)
                 )
-                HStack {
-                    Text("Software")
-                    Spacer()
-                    Text(exif.software ?? "-")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Serial")
-                    Spacer()
-                    Text(exif.serialNumber ?? "-")
-                        .foregroundStyle(.secondary)
-                }
+                singleRows(InspectorFields.cameraAfterLens, exif)
             }
 
             Divider()
@@ -317,72 +347,7 @@ struct InspectorView: View {
             // Shooting Info
             Group {
                 Text("Shooting").font(.subheadline).bold()
-                HStack {
-                    Text("Focal Length")
-                    Spacer()
-                    Text(String(format: "%.0f mm", exif.focalLength ?? 0))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Aperture")
-                    Spacer()
-                    Text(String(format: "f/%.1f", exif.aperture ?? 0))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Shutter")
-                    Spacer()
-                    Text(exif.shutterSpeed ?? "-")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("ISO")
-                    Spacer()
-                    Text("\(exif.iso ?? 0)")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Exposure Comp.")
-                    Spacer()
-                    Text(String(format: "%.1f EV", exif.exposureCompensation ?? 0.0))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Metering")
-                    Spacer()
-                    Text(exif.meteringMode ?? "-")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Flash")
-                    Spacer()
-                    Text(exif.flash ?? "-")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("White Balance")
-                    Spacer()
-                    Text(exif.whiteBalance ?? "-")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Program")
-                    Spacer()
-                    Text(exif.exposureProgram ?? "-")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Brightness")
-                    Spacer()
-                    Text(String(format: "%.2f", exif.brightnessValue ?? 0.0))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Exp. Bias")
-                    Spacer()
-                    Text(String(format: "%.2f EV", exif.exposureBias ?? 0.0))
-                        .foregroundStyle(.secondary)
-                }
+                singleRows(InspectorFields.shooting, exif)
             }
 
             Divider()
@@ -390,21 +355,7 @@ struct InspectorView: View {
             // Description Info
             Group {
                 Text("Description").font(.subheadline).bold()
-                HStack {
-                    Text("Title")
-                    Spacer()
-                    Text(exif.title ?? "-")
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                HStack(alignment: .top) {
-                    Text("Caption")
-                    Spacer()
-                    Text(exif.caption ?? "-")
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                        .multilineTextAlignment(.trailing)
-                }
+                singleRows(InspectorFields.description, exif)
             }
 
             Divider()
@@ -412,30 +363,7 @@ struct InspectorView: View {
             // Location Info
             Group {
                 Text("Location").font(.subheadline).bold()
-                HStack {
-                    Text("Latitude")
-                    Spacer()
-                    Text(String(format: "%.6f", exif.latitude ?? 0.0))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Longitude")
-                    Spacer()
-                    Text(String(format: "%.6f", exif.longitude ?? 0.0))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Altitude")
-                    Spacer()
-                    Text(String(format: "%.1f m", exif.altitude ?? 0.0))
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Direction")
-                    Spacer()
-                    Text(String(format: "%.1f°", exif.imageDirection ?? 0.0))
-                        .foregroundStyle(.secondary)
-                }
+                singleRows(InspectorFields.location, exif)
             }
 
             Divider()
