@@ -13,9 +13,13 @@ struct SidebarSplitView<Sidebar: View, Detail: View>: NSViewControllerRepresenta
     var autosaveName = "SidebarSplitView"
     let sidebar: Sidebar
     let detail: Detail
+    /// ウインドウのタイトルバーのうち、サイドバーの真上の右端に置くビュー。サイドバーを閉じると消える。
+    var sidebarTitlebar: AnyView?
 
     init(isSidebarVisible: Binding<Bool>, animatesToggle: Bool = true, autosaveName: String = "SidebarSplitView",
+         sidebarTitlebar: AnyView? = nil,
          @ViewBuilder sidebar: () -> Sidebar, @ViewBuilder detail: () -> Detail) {
+        self.sidebarTitlebar = sidebarTitlebar
         _isSidebarVisible = isSidebarVisible
         self.animatesToggle = animatesToggle
         self.autosaveName = autosaveName
@@ -29,6 +33,7 @@ struct SidebarSplitView<Sidebar: View, Detail: View>: NSViewControllerRepresenta
         controller.onSidebarVisibilityChange = { visible in
             if isSidebarVisible != visible { isSidebarVisible = visible }
         }
+        controller.update(sidebar: sidebar, detail: detail, titlebar: sidebarTitlebar)
         return controller
     }
 
@@ -36,7 +41,7 @@ struct SidebarSplitView<Sidebar: View, Detail: View>: NSViewControllerRepresenta
         controller.onSidebarVisibilityChange = { visible in
             if isSidebarVisible != visible { isSidebarVisible = visible }
         }
-        controller.update(sidebar: sidebar, detail: detail)
+        controller.update(sidebar: sidebar, detail: detail, titlebar: sidebarTitlebar)
         controller.setSidebarVisible(isSidebarVisible, animated: animatesToggle && !context.transaction.disablesAnimations)
     }
 }
@@ -52,6 +57,9 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
     private let sidebarItem: NSSplitViewItem
     private let autosaveName: String
     private var collapseObservation: NSKeyValueObservation?
+    /// サイドバーの上のタイトルバーに重ねるビュー。SwiftUI の `.toolbar` はウインドウ全体の
+    /// ツールバーにしか置けず、サイドバー側に置けないため、タイトルバーへ直接載せる。
+    private var titlebarHost: NSHostingView<AnyView>?
     var onSidebarVisibilityChange: ((Bool) -> Void)?
 
     init(sidebar: Sidebar, detail: Detail, autosaveName: String, isSidebarVisible: Bool) {
@@ -89,7 +97,10 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
         // メニューやドラッグで開閉したときも、表示状態を SwiftUI 側へ伝える。
         collapseObservation = sidebarItem.observe(\.isCollapsed, options: [.new]) { [weak self] item, _ in
             let visible = !item.isCollapsed
-            DispatchQueue.main.async { self?.onSidebarVisibilityChange?(visible) }
+            DispatchQueue.main.async {
+                self?.onSidebarVisibilityChange?(visible)
+                self?.layoutTitlebarAccessory()
+            }
         }
     }
 
@@ -115,6 +126,33 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
     override func viewDidLayout() {
         super.viewDidLayout()
         restoreSidebarWidthIfNeeded()
+        layoutTitlebarAccessory()
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        titlebarHost?.removeFromSuperview()
+    }
+
+    /// タイトルバーのビューを、サイドバーの右端に合わせて置き直す。サイドバーが閉じている間は隠す。
+    /// macOS のフルスクリーンではタイトルバーが別のウインドウに移るため、毎回つなぎ先を確かめる。
+    private func layoutTitlebarAccessory() {
+        guard let host = titlebarHost else { return }
+        guard let window = view.window,
+              let titlebar = window.standardWindowButton(.closeButton)?.superview,
+              !sidebarItem.isCollapsed else {
+            host.isHidden = true
+            return
+        }
+        if host.superview !== titlebar { titlebar.addSubview(host) }
+        let size = host.fittingSize
+        let sidebarFrame = sidebarHost.view.convert(sidebarHost.view.bounds, to: nil)
+        let trailing = titlebar.convert(NSPoint(x: sidebarFrame.maxX, y: 0), from: nil).x
+        host.frame = NSRect(x: (trailing - 10 - size.width).rounded(), y: ((titlebar.bounds.height - size.height) / 2).rounded(),
+                            width: size.width, height: size.height)
+        // 狭いサイドバーでウインドウのボタンに重なるときは出さない。
+        let buttonsEnd = window.standardWindowButton(.zoomButton).map { $0.frame.maxX } ?? 0
+        host.isHidden = host.frame.minX < buttonsEnd + 8
     }
 
     /// 開いているサイドバーが実際の大きさで並んだ最初の1回だけ、保存した幅に合わせる。
@@ -127,6 +165,7 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
 
     override func splitViewDidResizeSubviews(_ notification: Notification) {
         super.splitViewDidResizeSubviews(notification)
+        layoutTitlebarAccessory()
         // 仕切りのドラッグで変わったときだけ保存する（ウインドウの大きさの変化や開閉では保存しない）。
         guard notification.userInfo?["NSSplitViewDividerIndex"] != nil, !sidebarItem.isCollapsed else { return }
         let width = sidebarHost.view.frame.width
@@ -134,9 +173,16 @@ final class SidebarSplitViewController<Sidebar: View, Detail: View>: NSSplitView
         UserDefaults.standard.set(Double(width), forKey: sidebarWidthKey)
     }
 
-    func update(sidebar: Sidebar, detail: Detail) {
+    func update(sidebar: Sidebar, detail: Detail, titlebar: AnyView?) {
         sidebarHost.rootView = sidebar
         detailHost.rootView = detail
+        if let titlebar {
+            if let host = titlebarHost { host.rootView = titlebar } else { titlebarHost = NSHostingView(rootView: titlebar) }
+            layoutTitlebarAccessory()
+        } else {
+            titlebarHost?.removeFromSuperview()
+            titlebarHost = nil
+        }
     }
 
     func setSidebarVisible(_ visible: Bool, animated: Bool) {

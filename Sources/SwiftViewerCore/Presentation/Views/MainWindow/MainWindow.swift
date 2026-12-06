@@ -151,17 +151,6 @@ public struct MainWindow: View {
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
-                        // 開いたフォルダの下位フォルダの画像も一覧に含める（フォルダ表示のとき）。
-                        Toggle(isOn: $viewModel.includeSubfolders) {
-                            ToolbarActionLabel("Include Subfolders", systemImage: "square.stack.3d.down.right", mode: mode)
-                        }
-                        .toggleStyle(.button)
-                        .help("Include Subfolders")
-                        .modifier(DisabledWhileSidebarHidden(viewModel: viewModel, pane: viewModel.paneState))
-                    }
-                }
-                ToolbarItem(placement: .navigation) {
-                    ToolbarControl { mode in
                         // 以前は NavigationSplitView が自動で置いていたサイドバーの切り替えボタン。
                         Button(action: { viewModel.toggleSidebar() }) {
                             ToolbarActionLabel("Sidebar", systemImage: "sidebar.left", mode: mode)
@@ -489,7 +478,8 @@ struct MainSplitContent: View {
             } else {
                 // サイドバーの開閉は AppKit の分割ビューで行い、SwiftUI のアニメーションで
                 // 一覧や詳細を毎フレーム組み直さない。
-                SidebarSplitView(isSidebarVisible: sidebarVisibility, animatesToggle: animatesSidebarToggle) {
+                SidebarSplitView(isSidebarVisible: sidebarVisibility, animatesToggle: animatesSidebarToggle,
+                                 sidebarTitlebar: AnyView(IncludeSubfoldersToggle(viewModel: viewModel))) {
                     SidebarView(viewModel: viewModel)
                 } detail: {
                     detailContent
@@ -542,13 +532,19 @@ struct MainSplitContent: View {
     
 }
 
-/// サイドバーを隠している間・フルスクリーンの間は無効にするツールバー項目用。
-struct DisabledWhileSidebarHidden: ViewModifier {
+/// 開いたフォルダの下位フォルダの画像も一覧に含めるスイッチ。サイドバーの上のタイトルバーに置く。
+struct IncludeSubfoldersToggle: View {
     @ObservedObject var viewModel: MainViewModel
-    @ObservedObject var pane: PaneLayoutState
 
-    func body(content: Content) -> some View {
-        content.disabled(viewModel.isFullScreen || pane.columnVisibility == .detailOnly)
+    var body: some View {
+        Toggle(isOn: $viewModel.includeSubfolders) {
+            Label("Include Subfolders", systemImage: "square.stack.3d.down.right")
+                .labelStyle(.iconOnly)
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.borderless)
+        .controlSize(.large)
+        .help("Include Subfolders")
     }
 }
 
