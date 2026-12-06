@@ -4,8 +4,8 @@
 - 設計書（第 2 版、2.108 基準）：[docs/folder-tree-quadfinder.md](../docs/folder-tree-quadfinder.md)
 - EGM レビュー報告：[docs/folder-tree-egm-review.md](../docs/folder-tree-egm-review.md)（Blocker 5・Major 14・Nit 8。採否は設計書 §11）
 - 結論：0 段目（SwiftUI のまま、枚数を数えずにすぐ開く・寸法を QuadFinder にそろえる・スクロール・ドロップ規則の一本化）を先に出し、1 段目（縦分割した下側を NSOutlineView にする）はその後で判断。よく使う項目・デバイス・履歴は別の依頼。
-- 未決（ユーザー判断待ち）：設計書 §9 の 3 点。
+- 決定（2026-12-07、ユーザー）：0 段目を飛ばして 1 段目から（0 段目の中身は 1 段目に含める）、枚数は後から表示、ドロップは Finder と同じ規則。設計は承認済み。
 - 未実施：実装、ビルド・テスト（文書のみのため）、第 2 版の再レビュー。
 - テストの進め方は 2026-12-07 改定の CLAUDE.md（test-fast／test-full、キャッシュ）に合わせた（設計書 §8）。SwiftViewer に pixi の test-fast／test-full はまだなく、0 段目の前に定義が要る。
 - 「下位フォルダの内容を含める」（メインウインドウの新オプション、再帰の一覧）を 0 段目に追加（設計書 §5.8）。
-- 次の手順：§9 の回答を受けて、pixi のテストタスクを用意してから 0 段目を実装。
+- 次の手順：作業用 worktree `.worktrees/foldertree` の可否をユーザーに確認中。可なら main から作り、pixi のテストタスクを用意して 1 段目を実装。
