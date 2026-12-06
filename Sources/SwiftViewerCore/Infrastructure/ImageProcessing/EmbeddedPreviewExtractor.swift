@@ -33,6 +33,22 @@ class EmbeddedPreviewExtractor {
     }
 
     func fujifilmPreviewSource(from url: URL) -> CGImageSource? {
+        guard let jpeg = fujifilmPreviewData(from: url, maxLength: nil),
+              let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              CGImageSourceGetCount(source) == 1 else { return nil }
+        return source
+    }
+
+    /// RAF の埋め込み JPEG の先頭（EXIF・XMP を含む部分）だけを読んだ CGImageSource。
+    /// 撮影日時や評価を読むためのもので、画像は展開できない。
+    /// この macOS の Image I/O は X-T5 などの新しい RAF のメタデータを返さないため、ここから読む。
+    func fujifilmMetadataSource(from url: URL) -> CGImageSource? {
+        guard let head = fujifilmPreviewData(from: url, maxLength: 128 * 1024) else { return nil }
+        return CGImageSourceCreateWithData(head as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+    }
+
+    /// RAF のヘッダーが指す埋め込み JPEG を読む。`maxLength` を渡すと先頭のその長さまでにとどめる。
+    private func fujifilmPreviewData(from url: URL, maxLength: Int?) -> Data? {
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
 
@@ -43,12 +59,11 @@ class EmbeddedPreviewExtractor {
             let offset = header[84..<88].reduce(0) { ($0 << 8) | Int($1) }
             let length = header[88..<92].reduce(0) { ($0 << 8) | Int($1) }
             guard offset >= 92, (3...32_000_000).contains(length) else { return nil }
+            let readLength = min(length, maxLength ?? length)
             try file.seek(toOffset: UInt64(offset))
-            guard let jpeg = try file.read(upToCount: length), jpeg.count == length,
-                  jpeg.starts(with: jpegStart),
-                  let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-                  CGImageSourceGetCount(source) == 1 else { return nil }
-            return source
+            guard let jpeg = try file.read(upToCount: readLength), jpeg.count == readLength,
+                  jpeg.starts(with: jpegStart) else { return nil }
+            return jpeg
         } catch {
             return nil
         }

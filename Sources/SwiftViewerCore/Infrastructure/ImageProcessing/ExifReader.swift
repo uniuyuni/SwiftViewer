@@ -363,6 +363,50 @@ class ExifReader {
         return results
     }
 
+    /// 並べ替えに使う撮影日時と評価だけを、ExifTool を使わずに Image I/O で素早く読む。
+    /// ExifTool の一括読み込みは実写の RAF・JPEG で 200 枚あたり 3〜5 秒かかり、
+    /// それを待つとフォルダを開いてから並べ替えが反映されるまで数十秒かかる。
+    /// どちらも読めなかったファイルは結果に含めない。中身は `dateTimeOriginal` と `rating` だけ。
+    func readSortKeys(from urls: [URL]) async -> [URL: ExifMetadata] {
+        var results: [URL: ExifMetadata] = [:]
+        for chunk in urls.chunked(into: 64) {
+            guard !Task.isCancelled else { break }
+            let keys = await Task.detached(priority: .userInitiated) { Self.sortKeys(for: chunk) }.value
+            results.merge(keys) { _, new in new }
+        }
+        return results
+    }
+
+    private static func sortKeys(for urls: [URL]) -> [URL: ExifMetadata] {
+        let lock = NSLock()
+        var results: [URL: ExifMetadata] = [:]
+        DispatchQueue.concurrentPerform(iterations: urls.count) { index in
+            guard let key = sortKey(for: urls[index]) else { return }
+            lock.lock()
+            results[urls[index]] = key
+            lock.unlock()
+        }
+        return results
+    }
+
+    private static func sortKey(for url: URL) -> ExifMetadata? {
+        let source = (url.pathExtension.lowercased() == "raf"
+            ? EmbeddedPreviewExtractor.shared.fujifilmMetadataSource(from: url) : nil)
+            ?? CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        guard let source else { return nil }
+        let properties = extractMetadata(from: source)
+        var key = ExifMetadata()
+        key.dateTimeOriginal = properties?.dateTimeOriginal
+        // ExifTool の読み込み（`parseExifToolOutput`）と同じく、XMP の評価を優先する。
+        if let xmp = CGImageSourceCopyMetadataAtIndex(source, 0, nil),
+           let tag = CGImageMetadataCopyTagWithPath(xmp, nil, "xmp:Rating" as CFString),
+           let value = CGImageMetadataTagCopyValue(tag) {
+            key.rating = intFromPropertyValue(value)
+        }
+        key.rating = key.rating ?? properties?.rating
+        return key.dateTimeOriginal == nil && key.rating == nil ? nil : key
+    }
+
     private func getExifToolPath() -> String? {
         let standardPaths = [
             "/usr/local/bin/exiftool", "/opt/homebrew/bin/exiftool", "/usr/bin/exiftool", "/opt/local/bin/exiftool"
