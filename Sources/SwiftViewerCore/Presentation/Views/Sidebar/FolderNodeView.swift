@@ -54,40 +54,20 @@ struct FolderNodeView: View {
                         let folderURL = folder.url
                         let currentName = folder.name
                         DispatchQueue.main.async {
-                            let alert = NSAlert()
-                            alert.messageText = "Rename Folder"
-                            let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-                            tf.stringValue = currentName
-                            alert.accessoryView = tf
-                            alert.addButton(withTitle: "Rename")
-                            alert.addButton(withTitle: "Cancel")
-                            alert.window.initialFirstResponder = tf
-                            if alert.runModal() == .alertFirstButtonReturn {
-                                let newName = tf.stringValue.trimmingCharacters(in: .whitespaces)
-                                if !newName.isEmpty {
-                                    viewModel.renameFolder(url: folderURL, newName: newName)
-                                }
+                            if let newName = TextInputAlert.run(
+                                title: "Rename Folder", text: currentName, confirmTitle: "Rename") {
+                                viewModel.renameFolder(url: folderURL, newName: newName)
                             }
                         }
                     },
                     onNewFolder: {
                         let folderURL = folder.url
                         DispatchQueue.main.async {
-                            let alert = NSAlert()
-                            alert.messageText = "New Folder"
-                            let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-                            tf.placeholderString = "Folder Name"
-                            alert.accessoryView = tf
-                            alert.addButton(withTitle: "Create")
-                            alert.addButton(withTitle: "Cancel")
-                            alert.window.initialFirstResponder = tf
-                            if alert.runModal() == .alertFirstButtonReturn {
-                                let name = tf.stringValue.trimmingCharacters(in: .whitespaces)
-                                if !name.isEmpty {
-                                    viewModel.createFolder(at: folderURL, name: name)
-                                    isExpanded = true
-                                    loadSubfolders()
-                                }
+                            if let name = TextInputAlert.run(
+                                title: "New Folder", placeholder: "Folder Name", confirmTitle: "Create") {
+                                viewModel.createFolder(at: folderURL, name: name)
+                                isExpanded = true
+                                loadSubfolders()
                             }
                         }
                     },
@@ -165,6 +145,31 @@ struct FolderNodeView: View {
     }
 }
 
+/// 1 行の文字入力つきダイアログ。空白だけの入力やキャンセルは nil。
+enum TextInputAlert {
+    @MainActor
+    static func run(title: String, text: String = "", placeholder: String = "", confirmTitle: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = text
+        field.placeholderString = placeholder
+        alert.accessoryView = field
+        alert.addButton(withTitle: confirmTitle)
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        // runModal はボタンへフォーカスを戻すことがあり、そのままでは入力欄にカーソルが出ない。
+        // モーダルが始まってから入力欄を選び直す。
+        RunLoop.main.perform(inModes: [.modalPanel, .default]) {
+            alert.window.makeFirstResponder(field)
+            field.currentEditor()?.selectAll(nil)
+        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let value = field.stringValue.trimmingCharacters(in: .whitespaces)
+        return value.isEmpty ? nil : value
+    }
+}
+
 // MARK: - Folder Context Menu (NSViewRepresentable)
 // SwiftUI .contextMenu fires on the outermost List row in nested DisclosureGroups,
 // always capturing the root folder. This NSView-based approach ensures right-click
@@ -228,113 +233,73 @@ struct FolderContextMenu: NSViewRepresentable {
 struct FolderDropDelegate: DropDelegate {
     let targetFolder: FileItem
     let viewModel: MainViewModel
-    
+
     func validateDrop(info: DropInfo) -> Bool {
         return info.hasItemsConforming(to: [.fileURL])
     }
-    
-    func dropEntered(info: DropInfo) {
-    }
-    
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        // Check for internal drag using DragState
-        if DragState.shared.isValid, let source = DragState.shared.currentDragSource {
-            let sourcePath = source.standardizedFileURL.path
-            let targetPath = targetFolder.url.standardizedFileURL.path
-            
-            // Case 1: Dragging a Folder onto itself
-            if sourcePath == targetPath {
-                return DropProposal(operation: .forbidden)
-            }
-            // Case 2: Dragging a Folder into its own child (Recursive)
-            // Ensure we match directory boundary by adding slash
-            let sourcePathWithSlash = sourcePath.hasSuffix("/") ? sourcePath : sourcePath + "/"
-            if targetPath.hasPrefix(sourcePathWithSlash) {
-                 return DropProposal(operation: .forbidden)
-            }
-            // Case 3: Dragging into parent (No-op)
-            if source.deletingLastPathComponent().standardizedFileURL.path == targetPath {
-                return DropProposal(operation: .forbidden)
-            }
-            
-            // Volume Check for Internal Drag
-            if let sourceVol = try? source.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject,
-               let targetVol = try? targetFolder.url.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject {
-                
-                let isDifferentVolume = (sourceVol != targetVol)
-                let modifiers = NSEvent.modifierFlags
-                let isCommandPressed = modifiers.contains(.command)
-                let isOptionPressed = modifiers.contains(.option)
-                
-                if isDifferentVolume {
-                    // Different volume: Default to Copy
-                    if isCommandPressed { return DropProposal(operation: .move) }
-                    return DropProposal(operation: .copy)
-                } else {
-                    // Same volume: Default to Move
-                    if isOptionPressed { return DropProposal(operation: .copy) }
-                    return DropProposal(operation: .move)
-                }
-            } else {
-                 // Fallback: Path Prefix Check
-                 let sourcePath = source.standardizedFileURL.path
-                 let targetPath = targetFolder.url.standardizedFileURL.path
-                 
-                 var isDifferentVolume = true
-                 if sourcePath.hasPrefix("/Users") && targetPath.hasPrefix("/Users") {
-                     isDifferentVolume = false
-                 } else if sourcePath.hasPrefix("/Volumes") && targetPath.hasPrefix("/Volumes") {
-                     let sourceComponents = source.pathComponents
-                     let targetComponents = targetFolder.url.pathComponents
-                     if sourceComponents.count > 2 && targetComponents.count > 2 {
-                         isDifferentVolume = (sourceComponents[2] != targetComponents[2])
-                     }
-                 }
-                 
-                 let modifiers = NSEvent.modifierFlags
-                 let isCommandPressed = modifiers.contains(.command)
-                 let isOptionPressed = modifiers.contains(.option)
-                 
-                 if isDifferentVolume {
-                     if isCommandPressed { return DropProposal(operation: .move) }
-                     return DropProposal(operation: .copy)
-                 } else {
-                     if isOptionPressed { return DropProposal(operation: .copy) }
-                     return DropProposal(operation: .move)
-                 }
-            }
-            }
 
-        
-        // External Drag or Internal File Drag (DragState might be nil or file)
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        // 落とせないフォルダでは .forbidden（performDrop は呼ばれない）。
+        // フォルダ行の枠表示はフォルダツリーの作り直し（NSOutlineView 化）で入れる。
+        DropProposal(operation: proposedOperation())
+    }
+
+    /// 自分自身・自分の下位・今いる親フォルダへのドロップは .forbidden。
+    /// 選択中のファイルをドラッグしているときは選択全体で判定する（performDrop と同じ規則）。
+    private func proposedOperation() -> DropOperation {
         let modifiers = NSEvent.modifierFlags
         let isOptionPressed = modifiers.contains(.option)
         let isCommandPressed = modifiers.contains(.command)
-        
-        if isOptionPressed {
-            return DropProposal(operation: .copy)
+
+        guard DragState.shared.isValid, let source = DragState.shared.currentDragSource else {
+            // 外部からのドラッグ：元の場所が分からないのでコピーを既定にする。
+            if isOptionPressed { return .copy }
+            if isCommandPressed { return .move }
+            return .copy
         }
-        
-        if isCommandPressed {
-             return DropProposal(operation: .move)
+
+        let selected = viewModel.selectedFiles.map(\.url)
+        let sources = selected.contains(source) ? selected : [source]
+        let targetPath = targetFolder.url.standardizedFileURL.path
+        for url in sources {
+            let sourcePath = url.standardizedFileURL.path
+            if sourcePath == targetPath { return .forbidden }
+            let sourcePathWithSlash = sourcePath.hasSuffix("/") ? sourcePath : sourcePath + "/"
+            if targetPath.hasPrefix(sourcePathWithSlash) { return .forbidden }
+            if url.deletingLastPathComponent().standardizedFileURL.path == targetPath { return .forbidden }
         }
-        
-        // Default for external drag is usually Copy if different volume, but we can't easily check volume of external items synchronously here without potentially blocking.
-        // However, standard macOS behavior for external file drag is usually Copy.
-        // Let's default to Copy for safety if we don't know?
-        // Or stick to Move as requested before?
-        // Actually, Finder defaults to Copy for external drives, Move for same.
-        // Without source URL, we can't know.
-        // But if it's an internal file drag (which we might track via DragState if we updated it for files too), we could know.
-        // For now, let's stick to Move as default if no modifiers, but maybe Copy is safer?
-        // User complaint was about "Different Device" drag cursor.
-        // If it's internal drag, the block above handles it.
-        // If it's external drag, we might need to assume Copy?
-        
-        return DropProposal(operation: .copy) // Changed default to Copy for safety/standard behavior when unknown
+
+        let isDifferentVolume: Bool
+        if let sourceVol = try? source.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject,
+           let targetVol = try? targetFolder.url.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier as? NSObject {
+            isDifferentVolume = sourceVol != targetVol
+        } else {
+            // 取得できないときはパスの先頭で推定する。
+            let sourcePath = source.standardizedFileURL.path
+            var different = true
+            if sourcePath.hasPrefix("/Users") && targetPath.hasPrefix("/Users") {
+                different = false
+            } else if sourcePath.hasPrefix("/Volumes") && targetPath.hasPrefix("/Volumes") {
+                let sourceComponents = source.pathComponents
+                let targetComponents = targetFolder.url.pathComponents
+                if sourceComponents.count > 2 && targetComponents.count > 2 {
+                    different = sourceComponents[2] != targetComponents[2]
+                }
+            }
+            isDifferentVolume = different
+        }
+
+        if isDifferentVolume {
+            return isCommandPressed ? .move : .copy
+        }
+        return isOptionPressed ? .copy : .move
     }
-    
+
     func performDrop(info: DropInfo) -> Bool {
+        guard proposedOperation() != .forbidden else {
+            DragState.shared.clear()
+            return false
+        }
         // Clear drag source
         Task { @MainActor in
             DragState.shared.clear()

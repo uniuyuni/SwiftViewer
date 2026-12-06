@@ -1,7 +1,16 @@
 # SwiftViewer ステータス
 
-- バージョン **2.108**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.109**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## ドロップ禁止判定とフォルダ作成ダイアログのカーソル（2026-12-07、ブランチ `claude/project-thread-0d4j2p`、2.109）
+
+- 報告：画像をフォルダツリーへドラッグしても表示が変わらない（落とせるフォルダに枠を出し、枠が出ないところでは何もしない）。フォルダ作成ダイアログの入力欄にカーソルが出ない。
+- 変更：`FolderDropDelegate` の判定を `proposedOperation()` にまとめた。選択中のファイルをドラッグしているときは選択全体で「自分自身・自分の下位・今いる親フォルダ」を .forbidden にし、performDrop も同じ判定で false を返す（以前は performDrop の中で何も言わずに終わっていた）。
+- 変更：名前変更／フォルダ作成の NSAlert を `TextInputAlert.run` に共通化し、モーダル開始後に入力欄を first responder にし直す。単体の NSAlert 試験では修正前から入力欄が first responder だったため、アプリ内での効果は**未確認**。
+- 決定：フォルダ行の枠表示はフォルダツリーの作り直し（ブランチ `claude/project-thread-x9lo6s`、`docs/folder-tree-quadfinder.md` §6、NSOutlineView 化）で入れる。SwiftUI 版の枠（`DropTargetFrame`）はローカルブランチ `claude/drop-frame-reference` に残した。「枠が出ないところでは落とさない」はその作業でも守る。「下位フォルダの内容を含める」オプションも同じ作業に回す（ユーザーの別指示がない限り）。
+- 確認：ビルド成功。全体テスト 434 件で失敗 3 件。`ChaosTests.testConcurrentCatalogModifications` と `CatalogMixedDurabilityTests.test120MixedCatalogCycles` は単独で成功（並行処理の時間依存）。`ThumbnailGenerationServiceTests.testNormalImportStoresOneHEIC...` は今回の変更を外した main（ce35e15）でも単独で失敗するので既存の問題。
+- 注意：プロジェクトフォルダ移動後は `.build` の ModuleCache が古いパスを指すため `swift package clean` が必要だった。リポジトリに pixi の `test-fast`／`test-full` タスクはまだ無く、`run_tests.sh` を全体テストとして使った。
 
 ## 撮影日・評価ソートの反映とファイル移動の高速化（2026-12-07、ブランチ `claude/project-thread-ly0hz3`、2.108）
 
