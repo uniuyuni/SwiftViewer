@@ -16,12 +16,20 @@ else
   SWIFT_TEST_ARGS=()
 fi
 
+# 変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）を外すとき: SKIP_SLOW=1 ./run_tests.sh
+# 変更がこれらの領域に触れるときは外さないこと。
+SLOW_SUITES="CatalogMixedDurabilityTests|ChaosTests|LargeLibraryRegressionTests|PerformanceTests|CachingStrategyTests|OfflinePreviewStoreTests|ThumbnailGenerationServiceTests|[A-Za-z]*BenchmarkTests"
+if [[ "${SKIP_SLOW:-0}" == "1" ]]; then
+  SWIFT_TEST_ARGS+=(--skip "SwiftViewerTests\.(${SLOW_SUITES})")
+  echo "重いテストを除外: ${SLOW_SUITES}"
+fi
+
 echo ""
 echo "========== Swift test (logging to ${LOG}) =========="
 echo ""
 
 set +e
-xcrun swift test "${SWIFT_TEST_ARGS[@]}" 2>&1 | tee "$LOG"
+xcrun swift test ${SWIFT_TEST_ARGS[@]+"${SWIFT_TEST_ARGS[@]}"} 2>&1 | tee "$LOG"
 CODE=$?
 set -e
 
