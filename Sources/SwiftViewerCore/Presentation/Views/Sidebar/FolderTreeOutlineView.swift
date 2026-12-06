@@ -42,6 +42,15 @@ final class FolderRowView: NSTableRowView {
     }
 
     deinit { NotificationCenter.default.removeObserver(self) }
+
+    /// ドロップ先の行は塗りつぶさず、枠だけを描く（選択中の行の色と見分けられるように）。
+    override func drawDraggingDestinationFeedback(in dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 3, dy: 1.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+        path.lineWidth = 2
+        NSColor.controlAccentColor.setStroke()
+        path.stroke()
+    }
 }
 
 final class FolderCellView: NSTableCellView {
@@ -461,10 +470,15 @@ struct FolderTreeOutlineView: NSViewRepresentable {
                   let operation = dropOperation(for: info, target: target), operation != .forbidden else { return false }
             let items = dropItems(for: info)
             guard !items.isEmpty else { return false }
-            switch operation {
-            case .copy: viewModel.requestCopyFiles(items, to: target.url)
-            case .move: viewModel.requestMoveFiles(items, to: target.url)
-            case .forbidden: return false
+            let destination = target.url
+            // 確認のダイアログは、ドラッグの処理が終わってから出す。ドロップの処理中に出すと、
+            // ダイアログを閉じた後もウインドウがドラッグ中のままになり、次のドロップで表示が出なくなる。
+            DispatchQueue.main.async { [viewModel] in
+                switch operation {
+                case .copy: viewModel.requestCopyFiles(items, to: destination)
+                case .move: viewModel.requestMoveFiles(items, to: destination)
+                case .forbidden: break
+                }
             }
             return true
         }
