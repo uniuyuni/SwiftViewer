@@ -77,6 +77,22 @@ final class AdvancedCopyFileGridTests: XCTestCase {
         model.moveSelection(offset: model.gridColumnsCount, modifier: .extend)
         XCTAssertEqual(excluded(), [9, 11], "⌘＋矢印で戻した後の⇧＋矢印は範囲を戻す")
 
+        // スペースはカーソルの画像をクリックしたのと同じ（矢印キーで動かしてから外す）。
+        func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags = []) -> Bool {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                         windowNumber: window.windowNumber, context: nil, characters: " ",
+                                         charactersIgnoringModifiers: " ", isARepeat: false, keyCode: code)!
+            return AdvancedCopyView.handleListKey(event, viewModel: model)
+        }
+        let before = excluded()
+        let cursor = try XCTUnwrap(model.currentFileID.flatMap { id in model.files.firstIndex { $0.id == id } })
+        XCTAssertTrue(key(124), "右キー")
+        XCTAssertEqual(excluded(), before, "矢印だけでは変わらない")
+        XCTAssertTrue(key(49), "スペース")
+        XCTAssertEqual(Set(excluded()), Set(before).symmetricDifference([cursor + 1]), "スペースでカーソルの画像を切り替える")
+        XCTAssertTrue(key(49))
+        XCTAssertEqual(excluded(), before, "もう一度押すと戻る")
+
         // ⌘A：1件でも外れていれば全件をコピー対象に、全件対象なら全件外す。
         model.selectAllFiles()
         XCTAssertEqual(model.selectedFileIDs, all)

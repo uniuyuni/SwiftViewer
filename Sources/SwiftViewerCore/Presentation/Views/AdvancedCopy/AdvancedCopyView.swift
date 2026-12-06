@@ -46,11 +46,11 @@ public struct AdvancedCopyView: View {
             }
         })
         .onAppear {
-            // 矢印キーで一覧のカーソルを動かす（本体の一覧と同じ。⇧・⌘付きは⇧クリック・⌘クリックと同じ）。
+            // 矢印キーでカーソルを動かし、スペースでカーソルの画像を外す／戻す（ほかの画面のキーには触れない）。
             guard keyMonitor == nil else { return }
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [windowRef, viewModel] event in
                 guard let window = windowRef.window, event.window === window,
-                      MainActor.assumeIsolated({ Self.handleArrowKey(event, viewModel: viewModel) })
+                      MainActor.assumeIsolated({ Self.handleListKey(event, viewModel: viewModel) })
                 else { return event }
                 return nil
             }
@@ -65,9 +65,9 @@ public struct AdvancedCopyView: View {
     @State private var windowRef = WindowRef()
     @State private var keyMonitor: Any?
 
-    /// 矢印キーを扱ったら true。⌥・⌃付きと、文字を入力中の欄があるときは扱わない。
+    /// 矢印キー・スペースを扱ったら true。⌥・⌃付きと、文字を入力中の欄があるときは扱わない。
     @MainActor
-    static func handleArrowKey(_ event: NSEvent, viewModel: AdvancedCopyViewModel) -> Bool {
+    static func handleListKey(_ event: NSEvent, viewModel: AdvancedCopyViewModel) -> Bool {
         guard event.modifierFlags.intersection([.option, .control]).isEmpty,
               !(event.window?.firstResponder is NSText) else { return false }
         let modifier = ListSelectionModifier(event.modifierFlags)
@@ -77,6 +77,10 @@ public struct AdvancedCopyView: View {
         case 124: viewModel.moveSelection(offset: 1, modifier: modifier)
         case 125: viewModel.moveSelection(offset: columns, modifier: modifier)
         case 126: viewModel.moveSelection(offset: -columns, modifier: modifier)
+        case 49:
+            // スペースはカーソルの画像をクリックしたのと同じ（⇧・⌘付きも）。本体のスペース（クイックルック）とは別。
+            guard let id = viewModel.currentFileID else { return false }
+            viewModel.select(id: id, modifier: modifier)
         default: return false
         }
         return true
