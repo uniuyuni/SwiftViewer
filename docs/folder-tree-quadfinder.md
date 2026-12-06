@@ -1,192 +1,194 @@
-# フォルダツリーを QuadFinder 並みにする設計
+# フォルダツリーを QuadFinder 並みにする設計（第 2 版）
 
-- 状態：設計案（未実装・未レビュー）。2026-12-07、基準は SwiftViewer 2.107（`cc518b2`）と QuadFinder 1.11.0。
+- 状態：設計案（未実装）。第 1 版を EGM レビューにかけ、指摘を反映した版（§11 に採否）。
+- 基準：SwiftViewer 2.108（`main` の `ce35e15`）、QuadFinder 1.11.0。
 - 依頼：「フォルダツリーの表示を QuadFinder 並みに使いやすく、見た目も揃えたい。設計だけして」
-- 解釈：QuadFinder には「フォルダだけのツリー」はない。使いやすさと見た目の手本は、(1) サイドバー（`PersistentFinderSidebarView`・`SidebarStore`・`SidebarMetrics`）と、(2) ペインのツリー表示（`NativeTreeOutlineView`・`TreeBrowserModel`）の二つ。SwiftViewer の「Locations」以下のフォルダツリーを、この二つを合わせた形に作り替える案として書く。
+- 解釈：QuadFinder に「フォルダだけのツリー」はない。見た目の手本はサイドバー（`SidebarMetrics`・`PersistentFinderSidebarView`）、操作の手本はサイドバーとペインのツリー表示（`NativeTreeOutlineView`）。この設計の範囲は、サイドバーの「Locations」にあるフォルダツリーだけ。よく使う項目・デバイス・履歴の追加は別の依頼にする（§10）。
 
-## 1. いまのフォルダツリー（事実）
+## 1. いまのフォルダツリー（2.108 の事実）
 
-対象：`Sidebar/SidebarView.swift`（`LocationsSection`・`CatalogFolderNodeView`・`CustomSidebarDisclosureStyle`）、`Sidebar/FolderNodeView.swift`。
+対象：`Sidebar/FolderNodeView.swift`、`Sidebar/SidebarView.swift`（`LocationsSection`、`CustomSidebarDisclosureStyle`）。
 
-| 項目 | いまの作り | 起きていること |
+| 項目 | いまの作り | 困っていること |
 |---|---|---|
-| 構造 | SwiftUI `List(.sidebar)` の中に `DisclosureGroup` を入れ子。ノードごとに `@State subNodes` | 深い階層ほどビューが重くなる。一覧の行が「最上位フォルダ 1 行」扱いのため、SwiftUI の `.contextMenu` が根のフォルダを拾う（`FolderMenuNSView` で回避中） |
-| 子フォルダ読み込み | 開いたときに `getSubfolders(calculateCounts: true)` | 子フォルダごとに中身を列挙して枚数を数えるので、子が多いフォルダは開くまで遅い |
-| 開閉の印 | 閉じ `chevron.right.square`、開き `chevron.down` | 開閉で形が変わり不揃い |
-| 選択の色 | 行ごとに `accentColor` の背景を自前で塗る | カタログ表示中でも、開いているフォルダの文字だけ白になる（背景は塗らない）。`FolderNodeView.swift` の `foregroundStyle` が `appMode` を見ていない |
-| キーボード | なし（↑↓←→ で移動・開閉できない） | |
-| ドロップ | `FolderDropDelegate`。行の強調表示なし | 別スレッドで「枠」を追加中（後述） |
-| 更新 | `fileSystemRefreshID` が変わると、開いている全ノードが読み直す | 外部でのフォルダ追加・削除は自動では反映されない |
-| 根の並び | `getRootFolders()`＝マウント中の全ボリューム＋ピクチャ・デスクトップ・書類・ダウンロード | 並びの変更・追加・取り出しができない。履歴もない |
-| 開いた状態の保存 | `expandedFolders`（パス文字列）を `UserDefaults` | これは引き継ぐ |
+| 構造 | SwiftUI `List(.sidebar)` の中に `DisclosureGroup` を入れ子。ノードごとに `@State subNodes` | 深い階層ほど重い。SwiftUI の `.contextMenu` が根の行を拾うので、`FolderMenuNSView` で回避している |
+| 子フォルダの読み込み | 開いたときに `getSubfolders(calculateCounts: true)` | 子フォルダ一つひとつの中身を数え終わるまで子の行が出ない。子が多いと遅い |
+| 開閉の印 | 閉じ `chevron.right.square`、開き `chevron.down` | 開閉で形が変わる |
+| 寸法 | 行の上下に 4pt、文字は標準 | QuadFinder（行 24pt・文字 13pt・アイコン 16pt）と揃っていない |
 | 今のフォルダの表示 | 祖先を開くだけ（`checkExpansion`） | 見える位置までスクロールしない |
+| ドロップ | `FolderDropDelegate`。2.108 でフォルダ上の枠（`DropTargetFrame`）と、自分自身・子・親への拒否が入った | 枠の判定（`proposedOperation`）と実行（`performDrop`）でコピー／移動の決め方が違う。Finder から同じボリュームへ落とすと、カーソルはコピーなのに移動になる。テストはない |
+| 変更の反映 | `FileSystemMonitor` が今のフォルダだけを見て、一覧を読み直す（メタデータ書き込み中と移動中は止める）。ツリーは `fileSystemRefreshID` が変わると、開いている全ノードが読み直す | 今のフォルダの子フォルダが増減しても、ツリーは `fileSystemRefreshID` が変わるまで反映されない |
+| 根の並び | `getRootFolders()`＝マウント中の全ボリューム＋ピクチャ・デスクトップ・書類・ダウンロード。同じフォルダが 2 か所に出る（`/` の下と `~/Pictures`）。区別は `nodePath`（`root:…`） | 並びはこのまま残す |
+| 開いた状態の保存 | `expandedFolders`（パス文字列）を `UserDefaults` | 引き継ぐ |
 
-## 2. QuadFinder から持ってくるもの
+## 2. 守る今の機能（後退させない一覧）
 
-| QuadFinder | 取り入れ方 |
+- クリックでそのフォルダを開く（`MainViewModel.openFolder`）。
+- 右クリック：Rename、New Folder...、Move to Trash（いまの `NSAlert` の確認つき）。
+- 行からのドラッグ：`DragState.shared.startDrag(url:)` と `NSURL` の書き出し（カタログへの取り込みのドロップがこれに依存）。
+- 行へのドロップ：枠の表示、自分自身・子・親の拒否、枠が出ていない位置では何もしない、複数選択していればまとめて、移動・コピーの確認（`requestMoveFiles`／`requestCopyFiles`）。
+- Locations 見出しの更新ボタン（`loadRootFolders`）、`fileSystemRefreshID` での読み直し。
+- 開いた状態の保存と復元（`expandedFolders`）、今のフォルダの祖先を開く。
+- ウインドウ全体の矢印キー（`MainWindow.handleArrowKey`）は、どこにフォーカスがあってもグリッドを動かす。ツリーはこれを奪わない（§5.4）。
+- `CustomSidebarDisclosureStyle` はカタログ・Photos・`SimpleFolderTreeView` も使うので消さない。フォルダツリーで使うのをやめるだけ。
+
+## 3. 目標
+
+1. 見た目：行の高さ・文字・アイコン・開閉印を QuadFinder のサイドバーと揃える。
+2. 速さ：子フォルダの多いフォルダでも、開いたらすぐ子の行が出る。
+3. 今のフォルダが、ツリー上で常に選ばれて見える位置にある。
+4. 今のフォルダの子フォルダの増減が、ツリーにすぐ出る。
+
+## 4. 段階
+
+0 段目で体感の多くが変わるので、0 段目を先に出して、1 段目に進むかはその後で決める。各段でマイナーバージョンを 1 上げる。
+
+### 0 段目：今の SwiftUI のまま直す（小さい変更）
+
+- 子フォルダは `getSubfolders(calculateCounts: false)` で読み、すぐ行を出す。枚数は後から（§5.3）。
+- 開閉印を `chevron.right`／`chevron.down` にそろえる（フォルダツリーだけ。共用の `CustomSidebarDisclosureStyle` は変えず、フォルダツリー用の書き方を別に持つ）。
+- 行を 24pt、文字 13pt、アイコン 16pt（`SidebarMetrics` の値）にする。
+- 今のフォルダの行を `ScrollViewReader` で見える位置へスクロールする。
+- ドロップのコピー／移動の決め方を一つの純関数（`FolderDropOperation.resolve`）にまとめ、枠の判定と実行の両方から使う（§5.5）。この関数にテストをつける。
+
+完了の条件：子フォルダ 2,000 個のフォルダを開いて子の行が出るまで 100ms 以内（今は枚数を数え終わるまで出ない）。§2 の一覧がすべて動く。
+
+### 1 段目：フォルダツリーを NSOutlineView にする
+
+- サイドバーを縦に二つに分ける。上は今の SwiftUI `List`（コレクション・カタログ・Photos）、下はフォルダツリー専用の `NSScrollView`＋`NSOutlineView`。Locations はもともと一番下のセクションなので、並びは変わらない。境目は `NSSplitView`（縦並び）で、高さを保存する。
+  - `List` に高さ固定で埋め込む方法は採らない。開閉で高さが変わるたびに作り直しになり、スクロールも二重になる（QuadFinder が埋め込んでいるのは高さが変わらない「よく使う項目」だけ）。
+  - 上の `List(selection:)` の選択と下のツリーの選択は別に持つ。上で選択が外れたときに `closeFolder()` が呼ばれる今の結びつき（`SidebarView` の `selectionBinding`）を、フォルダツリー側の操作で起こさないようにする。
+- 根の並びは今と同じ（ボリューム＋4 フォルダ）。
+- 得られるもの：右クリックが押した行に届く（`FolderMenuNSView` が不要）、標準のドロップ枠、ドラッグ中に止めると開く（spring-loading）、行の再利用で深い階層も軽い。
+
+完了の条件：§2 の一覧がすべて動く。0 段目の計測値を保つ。上のセクションの操作が変わらない。
+
+## 5. 作り（1 段目）
+
+### 5.1 データ
+
+| 部品（新規） | 役割 |
 |---|---|
-| `SidebarMetrics`（行 24pt、文字 13pt、アイコン 16pt、間隔 6pt、左右 6pt） | サイドバー全体の寸法をこれに揃える |
-| セクション「よく使う項目」「デバイス」「履歴」 | Locations をこの 3 つ＋「フォルダ」ツリーに分ける |
-| `SidebarStore`（項目・幅・表示を JSON 1 個で保存、マウント通知でデバイス更新、取り出し） | `FolderSidebarStore` として同じ形で作る。幅は SwiftViewer の `SidebarSplitView` が持っているので持たない |
-| `TreeBrowserModel`（展開集合・子の辞書・世代番号で古い読み込みを捨てる・60ms まとめて再読込） | `FolderTreeModel` の手本。ファイルは扱わずフォルダだけ |
-| `NativeTreeOutlineView`（NSOutlineView、開閉印の 2 度押し無視、名前に当たったときだけ開く） | 開閉印とダブルクリックの当たり判定を移植 |
-| `SidebarDropResolver`／`SidebarFavoriteDropPlacement`（行の中央＝フォルダへ転送、上下 1/4＝よく使う項目への挿入） | よく使う項目へのドロップ規則をそのまま使う |
-| デバイス行の取り出しボタン、右クリック | 取り出しは追加。ディスク使用量は SwiftViewer にないので入れない |
+| `FolderTreeModel`（`@MainActor`、`ObservableObject` ではなく、変更を Coordinator に直接知らせる） | 根の一覧、開いているノード、子の一覧、読み込み中の印、世代番号 |
+| `FolderNode`（class） | `NSOutlineView` の item。同じノードは同じオブジェクトである必要があるので参照型。識別は「根の番号＋パス」（同じフォルダが 2 か所に出るため） |
+| `FolderTreeOutlineView`（`NSViewRepresentable`）＋ Coordinator | data source／delegate、メニュー、ドラッグ元、ドロップ先 |
 
-QuadFinder はペインが 4 つあり「アクティブペインで開く」。SwiftViewer は表示先が一つなので、クリック＝`MainViewModel.openFolder` のまま。
+- 表示は NSOutlineView の標準の階層（`isItemExpandable` が子の有無を返す）を使う。QuadFinder のペインのツリーは平らな行と自前の開閉ボタン（18pt）で、手本にするのは「開閉ボタンの 2 度押しを無視する」「世代番号で古い読み込みを捨てる」の二点だけ。
+- `updateNSView` では `reloadData` しない。`FolderTreeModel` の変更通知を Coordinator が受け、変わったノードだけ `reloadItem(_:reloadChildren:)` する。選択とスクロール位置はそのまま残る。
 
-## 3. 目標と範囲
+### 5.2 `MainViewModel` の変更
 
-目標
+- `folderTree: FolderTreeModel` を持つ。根は `loadRootFolders()` の結果をそのまま渡す。
+- `openFolder` の最後で `folderTree.reveal(folder.url)` を呼ぶ。`reveal` は、そのパスを含む根のうち一番深い（パスが長い）根の下で祖先を開き、行を選んでスクロールする（`~/Pictures/x` は `/` ではなく `~/Pictures` の下に出す）。どの根にも入らないパスでは何もしない。
+- 起動時に最後のフォルダを開いたときも同じ経路なので、`reveal` が呼ばれる。
+- カタログ・Photos・コレクションを選んだときはツリーの選択を外す（今の `appMode == .folders` のときだけ強調する動きと同じ）。
+- `expandedFolders`：今と同じキー・同じ形式（パス文字列）で `FolderTreeModel` が読み書きする。移行は要らない。
 
-1. 見た目：行の高さ・文字・アイコン・開閉印・選択色を QuadFinder のサイドバーと揃える（Finder 標準のソースリストの見た目）。
-2. 操作：キーボードで移動・開閉、右クリックは押した行、ドラッグ中の行の枠、ドラッグ中に置いたままのフォルダが自動で開く。
-3. 速さ：大きいフォルダを開いても待たされない。外部での追加・削除が自動で反映される。
-4. 場所：よく使う項目の追加・並べ替え・削除、デバイスの取り出し、最近開いたフォルダ。
+### 5.3 読み込みと枚数
 
-範囲外
+- 開いたら裏で `getSubfolders(calculateCounts: false)`。結果が来るまでは「読み込み中」の子行を 1 つ出す。開く→閉じる→開くの間に古い結果が来たら世代番号で捨てる。閉じたらその読み込みを取り消す。
+- 子があるかどうかは、読むまでは「ある」として開閉印を出し、読んで空なら消す（Finder と同じ）。
+- 枚数：表示中の行だけ、優先度 `.utility` で `getFileCount` を呼んで右寄せ・二次色で出す。結果はパスごとにキャッシュし、そのフォルダが読み直されたら捨てる。0 段目から入れる（枚数が一時的に消える段を作らない）。
 
-- カタログ・コレクション・Photos ライブラリの中身や動作（並べ方は変えるが機能は変えない）。
-- AdvancedCopy の `SimpleFolderTreeView`（別スレッドで作業中。後で同じ部品に置き換えられるよう、部品は単独で使える形にする）。
-- フォルダ以外（ファイル）をツリーに出すこと。
+### 5.4 キーボード
 
-## 4. 画面
+- ツリーはクリックでフォーカスを取らない（`refusesFirstResponder = true`）。矢印キーは今までどおりウインドウ全体でグリッドを動かす。
+- ツリーをキーボードで動かす操作は、この設計では入れない。入れる場合は、明示的にフォーカスを移す操作（キー割り当て）とセットで別に決める。
 
-```
-┌ サイドバー ───────────────────────┐
-│ [見出し帯 28pt]        [下位を含む] │ ← 別スレッドの「下位フォルダを含める」をここに置ける
-├────────────────────────────────┤
-│ コレクション                        │ ← カタログ表示時のみ（今と同じ条件）
-│ カタログ ▸ 名前 / フォルダのツリー     │
-│ Photos ライブラリ                    │
-│ よく使う項目                        │
-│   🏠 ホーム                        │
-│   🖼 ピクチャ                       │
-│ デバイス                            │
-│   💽 Macintosh HD                  │
-│   💾 SD_CARD                   ⏏   │
-│ 履歴（空なら出さない）                │
-│ フォルダ                            │
-│   ▾ 📁 Pictures              1,204 │
-│      ▸ 📁 2026                  88 │
-│      ▾ 📁 Trip                   0 │
-│         📁 Day1                312 │
-└────────────────────────────────┘
-│ サムネイル作成の状況（今の thumbnailStatusView）│
-```
+### 5.5 ドロップ
 
-- 「フォルダ」の根：既定はホーム。右クリック「ここをツリーの根にする」で変更、「根を元に戻す」で戻す。今の「全ボリューム＋4 フォルダを根にする」並びは、よく使う項目とデバイスに移るので、ツリーは一本にできる。
-- デバイスやよく使う項目をクリックすると、そのフォルダを開き、ツリーでも祖先を開いて行を選び、見える位置までスクロールする（今のフォルダとツリーの選択を常に一致させる）。
-- ツリーの根に入っていないフォルダ（例：外付けディスク）を開いたときは、そのボリュームを一時的に根として出す（よく使う項目と同じ扱いで、閉じれば消える）。案 B として決めたい点（§9）。
-- 枚数：右寄せ・二次色・小さめの数字。表示中の行だけ裏で数え、結果を行に流し込む（行を開く処理は待たない）。設定で非表示にできる。
+- 判定と実行は `FolderDropOperation.resolve(sourceVolume:targetVolume:modifiers:) -> .copy / .move` 一つで決める（0 段目で作ったもの）。
+- 規則（Finder と同じ）：同じボリュームは移動、別ボリュームはコピー。⌥ でコピー、⌘ で移動。ボリュームが分からない外部からのドラッグはコピー。今の `performDrop` の結果を正とし、カーソルの表示をこれに合わせる。
+- 1 段目では `validateDrop` で `setDropItem(node, dropChildIndex: NSOutlineViewDropOnItemIndex)` を指定し、標準の枠を出す。自分自身・子・親は `[]` を返して枠を出さない。枠が出ていない位置で離したら何もしない。2.108 の `DropTargetFrame` の約束と同じ。
 
-## 5. 作り
+### 5.6 変更の反映
 
-### 5.1 一つの NSOutlineView にする（推奨）
+- 新しい FSEvents の監視は作らない。今の `FileSystemMonitor` の通知（メタデータ書き込み中と移動中は止まる）で一覧を読み直すときに、ツリーの今のフォルダのノードだけ `FolderTreeModel.reload(url)` する。
+- `fileSystemRefreshID` の全部読み直しは、今の呼び出し元（作成・名前変更・ゴミ箱など）のために残す。
 
-サイドバー全体を一つの `NSOutlineView`（`style = .sourceList`、グループ行＝各セクション見出し）にする。
+### 5.7 見た目
 
-- 理由：開閉・↑↓←→・入力した文字での移動・ドロップ先の枠・置いたままで開く（spring-loading）・右クリック行の特定が AppKit の標準で手に入る。今の `FolderMenuNSView` の回避策が要らなくなる。
-- QuadFinder はよく使う項目だけ NSTableView を SwiftUI の `List` に高さ固定で埋め込んでいる。SwiftViewer のツリーは高さが開閉で変わるので、同じ埋め込みは高さの再計算とスクロールの二重化が起きやすい。だから全部を一つにする。
-- `SidebarSplitView`（AppKit）の左側に入るのは今と同じく `NSHostingController` なので、`NSViewRepresentable` 一つで置き換えられる。周りの SwiftUI（シート・アラート・サムネイル状況）は残す。
-
-### 5.2 部品
-
-| 部品（新規） | 置き場所 | 役割 |
-|---|---|---|
-| `SidebarItem` | Core/Presentation | 行の種類：`section`、`collection`、`catalog`、`catalogFolder`、`photosLibrary`、`photosGroup`、`favorite`、`device`、`recent`、`folder`、`placeholder`（読み込み中） |
-| `FolderTreeModel` | Core/Presentation/ViewModels | フォルダツリーのデータ。`expanded: Set<URL>`、`children: [URL: [FolderNode]]`、URL ごとの世代番号、`reveal(_ url:)`、`reload(changed:)` |
-| `FolderNode`（class） | 同上 | NSOutlineView の item は同じオブジェクトである必要があるので参照型。URL をキーに `FolderTreeModel` が持ち回す |
-| `FolderSidebarStore` | Core | よく使う項目・履歴・デバイス・ツリーの根。`UserDefaults` キー `SwiftViewer.FolderSidebar.v1` に JSON 1 個 |
-| `SidebarOutlineView`（NSViewRepresentable）＋ Coordinator | Views/Sidebar | data source／delegate、メニュー、ドラッグ元・ドロップ先 |
-| `FolderTreeWatcher` | Infrastructure/FileSystem | FSEvents（`FSEventStreamCreate`）で、開いているフォルダとその親だけを見て変更を `FolderTreeModel.reload(changed:)` に送る |
-
-`MainViewModel` に足すのは、`FolderTreeModel` と `FolderSidebarStore` を持つことと、`openFolder` の最後で `folderTree.reveal(folder.url)` と `sidebarStore.recordRecent` を呼ぶことだけ。`expandedFolders` は `FolderTreeModel` に移し、最初の起動で古いキー `expandedFolders` を読み込む。
-
-### 5.3 子フォルダの読み込み
-
-- 開いたら `FileSystemService.getSubfolders(at:calculateCounts: false)` を裏で実行（今の `true` をやめる）。結果が来るまでは「読み込み中」の子行を 1 つ出す。
-- 世代番号：開く→閉じる→開くの間に古い結果が来たら捨てる（`TreeBrowserModel.load` と同じ）。閉じたら、その URL の読み込みを取り消す。
-- 子があるかどうか（開閉印を出すか）：子を読むまでは「ありそう」として印を出し、読んで空なら印を消す。Finder と同じ。先読みで全子フォルダを数える処理はしない。
-- 再読込：FSEvents の変更を 60ms まとめ、開いているフォルダのうち変わったものだけ読み直す。差分で `insertItems`／`removeItems` を呼び、選択とスクロール位置を保つ。`fileSystemRefreshID` は今の呼び出し元（作成・名前変更・ゴミ箱など）のために残し、受け取ったら開いている全フォルダを読み直す（今と同じ挙動の安全網）。
-- 枚数：見えている行（`rows(in: visibleRect)`）だけ、優先度 `.utility` で `getFileCount` を呼ぶ。結果はキャッシュし、FSEvents でそのフォルダが変わったら捨てる。
-
-### 5.4 見た目（QuadFinder と揃える値）
-
-| 値 | 採用 | 出どころ |
-|---|---|---|
-| 行の高さ | 24pt | `SidebarMetrics.rowHeight` |
-| 文字 | システム 13pt。見出しは標準のグループ行 | `SidebarMetrics.fontSize` |
-| アイコン | 16pt。よく使う項目・デバイス・履歴は SF Symbols（色はアクセント）、フォルダは `folder` の SF Symbol（アクセント） | `PersistentFinderSidebarView.sidebarLabel` |
-| 字下げ | NSOutlineView 標準（`indentationPerLevel = 14`） | `NativeTreeOutlineView` の `depth * 14` |
-| 開閉印 | NSOutlineView 標準の三角（`chevron.right`／`chevron.down` と同じ形）。2 度押しは無視 | `NativeTreeOutlineView.toggleRow` |
-| 選択 | ソースリスト標準の選択色（ウインドウが前面でないときは灰色） | AppKit 標準 |
-| ドロップ先 | 標準のドロップ枠（角丸の枠）。行のどこでもそのフォルダが対象 | `setDropItem(_:dropChildIndex: NSOutlineViewDropOnItemIndex)` |
-| 取り出し | 右端に `eject.fill`、取り出し中は小さいくるくる | `deviceRow` |
-
-既存の `CustomSidebarDisclosureStyle` と、行ごとの `accentColor` 背景は消す（§1 の文字色の不具合もこれで消える）。
-
-### 5.5 操作
-
-| 操作 | 動き |
+| 値 | 採用 |
 |---|---|
-| クリック | そのフォルダを開く（今と同じ）。開閉印のクリックは開閉だけ |
-| ダブルクリック | 開閉。開閉印の上では何もしない（2 度押し防止） |
-| ↑↓ | 選択を移動。止まって 150ms たったら開く（通過するフォルダは読み込まない。`openFolder` は前の読み込みを取り消すので、止めておけば無駄が出ない） |
-| →／← | 開く／閉じる（閉じた行で ← は親へ）。⌥ 付きで下位もまとめて |
-| 文字入力 | その名前の行へ移動（標準） |
-| ⌘↑ | 今のフォルダの親を開く |
-| 右クリック | 押した行のメニュー：新規フォルダ…、名前を変更…、ゴミ箱に入れる、Finder で表示、よく使う項目に追加／から削除、ここをツリーの根にする。デバイスなら取り出す |
-| ドラッグ（行から） | フォルダを移動・コピー（今の `DragState` 経由のまま） |
-| ドロップ（画像・フォルダ） | 枠の出ている行のフォルダへ。同じボリュームは移動、⌥ でコピー、別ボリュームはコピー、⌘ で移動（今の `FolderDropDelegate` の規則を `validateDrop` に移す）。枠が出ない位置で離したら何もしない |
-| ドラッグ中に止める | 閉じたフォルダが開く（spring-loading） |
-| よく使う項目の行の上下 1/4 にフォルダを落とす | その位置に追加。項目同士はドラッグで並べ替え（`SidebarFavoriteDropPlacement` と同じ） |
+| 行の高さ | 24pt（`SidebarMetrics.rowHeight`） |
+| 文字 | システム 13pt（`SidebarMetrics.fontSize`） |
+| アイコン | SF Symbol `folder`、16pt、アクセント色（`PersistentFinderSidebarView.sidebarLabel` と同じ） |
+| 字下げ | 1 段 14pt |
+| 開閉印 | 標準の三角 |
+| 選択 | 標準の選択色 |
+| ドロップ | 標準のドロップ枠 |
 
-## 6. 別スレッドの変更との関係
+## 6. 端のケース
 
-- ドロップの枠（「フォルダ上にあるときは枠を表示、枠がないときは何もしない」）：今の SwiftUI ツリーに先に入る想定。この設計では NSOutlineView 標準のドロップ枠に置き換わる。守る約束は同じ：(a) 枠はフォルダ行の上だけ、(b) 枠が出ていない位置でのドロップは `false` を返して何もしない、(c) 自分自身・自分の子・今の親への移動は枠を出さない。別スレッドのテストがあれば、それを新しい `validateDrop` に通す。
-- 「下位フォルダの内容を含める」：別スレッドがサイドバーの上（Sidebar ボタンの左）か下の帯に置く。この設計ではサイドバー上端に 28pt の見出し帯を設け、そこに置ける。設定値（名前は別スレッドの決定に従う）とトグルの動きは変えない。下に置いた場合も、サムネイル状況の帯の上に並べるだけで済む。
-- AdvancedCopy の `SimpleFolderTreeView`：`FolderTreeModel` は `MainViewModel` に依存しない形で作るので、後で AdvancedCopy のツリーも同じ部品にできる（この設計の範囲外）。
+- 読めないフォルダ（権限なし）：子は空として印を消す。エラーは今と同じくログだけ。
+- 開いているフォルダが消えた・名前が変わった：親を読み直し、選択は外す。今のフォルダだった場合の一覧側の動きは変えない。
+- ボリュームの取り外し：更新ボタンと今の `loadRootFolders` の経路のまま（自動の取り外し検知は入れない）。
+- シンボリックリンク：今の `getSubfolders` と同じ扱い（追わない）。
 
-## 7. 段階
+## 7. 別の作業との関係
 
-1 回で入れると戻りが大きいので 3 段に分ける。各段でバージョンのマイナーを 1 上げる（AGENTS.md）。
-
-1. **フォルダツリーだけ置き換え**：「Locations」セクションを、NSOutlineView のフォルダツリー（今と同じ根）に置き換える。上のセクションは SwiftUI のまま。高さは QuadFinder のよく使う項目と同じく行数×24pt で `List` に埋め込む。`FolderTreeModel`、読み込み、キーボード、右クリック、ドロップ、選択の同期、見た目の値。ここで体感の大半が変わる。
-2. **場所のセクション**：`FolderSidebarStore`、よく使う項目・デバイス（取り出し）・履歴、ツリーの根の変更、FSEvents での自動反映、枚数の遅延表示。
-3. **サイドバーを一つの NSOutlineView に**：コレクション・カタログ（カタログのフォルダツリーも `FolderTreeModel` 相当で表示）・Photos を移し、SwiftUI の `List` を消す。1 段目の埋め込みはここで消える。
-
-1 段目で埋め込みが不安定なら（開閉の高さ変化でちらつく等）、1 段目と 3 段目をまとめて行う。
+- ドロップの枠（2.108 で入った）：0 段目で判定を純関数にまとめ、1 段目で標準の枠に置き換える。約束は §5.5 のとおり変えない。
+- 「下位フォルダの内容を含める」の置き場所（フォルダツリーの上端右か下端）：別の作業で決める。1 段目の縦分割では、ツリーの上端か下端にその帯を置ける。
+- AdvancedCopy の `SimpleFolderTreeView`：範囲外。`FolderTreeModel` は `MainViewModel` に依存しない形にして、後で使えるようにしておく。
 
 ## 8. 確認方法
 
 単体テスト（`Tests/SwiftViewerTests`）
 
-- `FolderTreeModel`：開く→閉じる→開くで古い結果を捨てる、`reveal` が祖先をすべて開く、差分更新で選択が残る、`expandedFolders` の旧キーを読み込む。
-- ドロップの判定：自分自身・子・親への拒否、同じ／別ボリュームと ⌥／⌘ の組み合わせ（今の `FolderDropDelegate` の規則と同じ結果になること）。
-- よく使う項目の挿入位置（上下 1/4、中央は転送）。
-- `FolderSidebarStore` の保存と読み込み、マウント・アンマウントでのデバイス更新。
+- `FolderDropOperation.resolve`：同じ／別ボリューム × 修飾キーなし／⌥／⌘ × 外部ドラッグ、自分自身・子・親の拒否。
+- `FolderTreeModel`：開く→閉じる→開くで古い結果を捨てる、`reveal` が一番深い根の下で祖先を開く、どの根にも入らないパスで何もしない、`expandedFolders` の読み書き。
+- 矢印キー：ツリーをクリックした後も `handleArrowKey` がグリッドを動かす。
 
-計測（2.105 の ThumbPrioBench と同じやり方）
+計測
 
-- 子フォルダ 2,000 個のフォルダを開いてから子の行が出るまで（今：枚数を数え終わるまで出ない → 目標 100ms 以内）。
-- ↑↓ を押し続けたときに `openFolder` が呼ばれる回数（止まったときの 1 回だけ）。
+- 子フォルダ 2,000 個のフォルダを開いてから子の行が出るまで（0 段目の前と後）。
 
 手動
 
-- 見た目を QuadFinder と並べたスクリーンショットで比べる（行の高さ・字・アイコン・選択色・ドロップ枠）。
-- 外付けディスクの取り出し、Finder でフォルダを作る・消す → 自動反映。
+- QuadFinder と並べたスクリーンショット（行の高さ・字・アイコン・選択・ドロップ枠）。
+- §2 の一覧を一つずつ。
 
 ## 9. 決めてほしいこと
 
-1. **サイドバーを最終的に一つの NSOutlineView にするか（推奨：する、§7 の 3 段目）**。しない場合は 1・2 段目で止め、上のセクションは SwiftUI のまま残す。
-2. **ツリーの根（推奨：ホーム 1 本＋右クリックで変更）**。今のように「全ボリューム＋4 フォルダ」を根に並べ続ける案もある。その場合、デバイスとよく使う項目がツリーの根と重複する。
-3. **枚数の表示（推奨：右寄せで遅延表示、設定で消せる）**。QuadFinder には枚数表示はない。
-4. **↑↓ で選んだフォルダを自動で開くか（推奨：150ms 止まったら開く）**。Finder のサイドバーは開かない。開かない場合は Return で開く。
+1. **0 段目の後に 1 段目（NSOutlineView 化）へ進むか**（推奨：0 段目を試してから決める）。
+2. **枚数を出すか**（推奨：出す。表示中の行だけ後から数える）。QuadFinder には枚数はない。
+3. **ドロップの正の動き**（推奨：Finder と同じ。同じボリュームは移動、別はコピー、⌥ コピー、⌘ 移動。カーソルを実行に合わせる）。
 
-## 10. 未確認・前提
+## 10. 範囲外にしたもの（別の依頼にする）
 
-- QuadFinder の画面は実機で見ておらず、コード上の値から書いている。
-- NSOutlineView のソースリストで 24pt 行にしたときの見え方（macOS のバージョン差）は未確認。1 段目で確認する。
-- FSEvents はサンドボックスなしの現状で動く前提（SwiftViewer はサンドボックスなし）。
-- このドキュメントは EGM レビュー（`/egm:egm-review`）をまだ通していない。
+- よく使う項目（追加・並べ替え・削除）、デバイスの取り出し、履歴。QuadFinder の `SidebarStore` と `SidebarDropResolver` が手本になる。
+- サイドバー全体を一つの NSOutlineView にすること。
+- ツリーの根をホーム 1 本にすること（今の並びが消えるので後退になる）。
+- ツリーのキーボード操作、FSEvents でのツリー全体の監視。
+
+## 11. EGM レビューの採否
+
+レビュー：Blocker 5、Major 14、Nit 8（報告書 `folder-tree-egm-review.md`）。
+
+採用
+
+- 矢印キーがツリーに届かない → ツリーはフォーカスを取らない（§5.4）。キーボード操作は範囲外へ。
+- `List` への高さ固定の埋め込み → 縦分割にした（§4 の 1 段目）。
+- 同じフォルダが 2 か所に出る → 「根の番号＋パス」で識別し、`reveal` は一番深い根を選ぶ（§5.1、§5.2）。
+- 基準が古い → 2.108 に合わせて §1・§7 を書き直した。ドロップのテストは新しく書く。
+- 「外部の変更が反映されない」は不正確 → §1 を直し、新しい監視はやめて今の経路を使う（§5.6）。
+- 範囲が依頼より大きい → よく使う項目・デバイス・履歴・全体の統合・根の変更を §10 へ。
+- 最小で効く段がない → 0 段目を追加。
+- 1 段目で枚数が消える → 枚数は 0 段目から（§5.3）。
+- ドロップ規則が 2 通り → 純関数にまとめ、正の動きを §9-3 で決める。
+- QuadFinder の読み違い → 標準の階層を使い、手本は 2 点だけと明記（§5.1）。
+- `updateNSView` での再読込 → 変わったノードだけ読み直す（§5.1）。
+- 守る機能の一覧がない → §2 を追加。
+- `CustomSidebarDisclosureStyle` の削除 → 消さない（§2）。
+- `MainViewModel` の変更と移行 → §5.2。
+- 選択の同期とモード → §5.2。
+- 端のケース・完了の条件 → §4・§6。
+- 選択色の不具合（Nit）→ カタログに入る経路で `currentFolder` が空になるので起きないと判断し、§1 から消した。
+- 28pt の見出し帯（Nit）→ 別の作業の領分なので決めない（§7）。
+
+採らなかったもの
+
+- 1 回の走査で子と枚数をまとめて取る案：子の行を出すのが遅くなるので、表示中の行だけ後から数える方式にした。
+- 枚数を出さない案：写真の整理では枚数が役に立つので §9-2 で推奨は「出す」。
+- よく使う項目の各行をツリーの根にする案：範囲外（§10）にしたので、そちらの依頼で検討する。
+- 矢印キーの `isARepeat` を使う案：キーボード操作を範囲外にしたので不要。
