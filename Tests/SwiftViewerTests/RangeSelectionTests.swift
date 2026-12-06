@@ -270,4 +270,27 @@ final class ArrowKeyRoutingTests: XCTestCase {
         XCTAssertTrue(MainWindow.handleArrowKey(try event([]), viewModel: model))
         XCTAssertEqual(model.currentFile, model.fileItems[2])
     }
+
+    /// フォルダツリー（NSOutlineView）はフォーカスを取らない。ツリーをクリックした後も、矢印キーはグリッドを動かす。
+    func testFolderTreeOutlineRefusesFocusSoArrowKeysStillMoveGrid() throws {
+        let model = MainViewModel(persistenceController: PersistenceController(inMemory: true), inMemory: true)
+        model.fileItems = (0..<5).map { FileItem(url: URL(fileURLWithPath: "/tmp/t\($0).jpg"), isDirectory: false) }
+        model.select(model.fileItems[1], modifier: .none)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.orderOut(nil) }
+        let outline = FolderOutlineView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        window.contentView?.addSubview(outline)
+        window.makeKeyAndOrderFront(nil)
+        _ = window.makeFirstResponder(outline)
+        XCTAssertFalse(window.firstResponder === outline, "ツリーはフォーカスを取らない")
+        let text = String(Character(UnicodeScalar(NSRightArrowFunctionKey)!))
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.function], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: text,
+            charactersIgnoringModifiers: text, isARepeat: false, keyCode: 124))
+        XCTAssertTrue(MainWindow.handleArrowKey(event, viewModel: model))
+        XCTAssertEqual(model.currentFile, model.fileItems[2])
+    }
 }
