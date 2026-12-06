@@ -1,6 +1,6 @@
 # SwiftViewer ステータス
 
-- バージョン **2.109**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.112**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
 
 ## インスペクター：複数選択の共通項目と読み込み中の表示（2026-12-07、ブランチ `claude/project-thread-3iib9y`、2.109）
@@ -25,6 +25,23 @@
 - 計測用テスト（環境変数があるときだけ実行）：`FolderSortBenchmarkTests`（`SWIFTVIEWER_SORT_BENCH_DIR`、`SWIFTVIEWER_SORT_BENCH_ORDER`）、`FileMoveBenchmarkTests`（`SWIFTVIEWER_MOVE_BENCH_DIR` は書き換えてよいコピーのフォルダ）。回帰テスト `QuickSortAndBatchMoveTests`（移動のテストは修正前のコードで失敗することを確認済み）。
 - テスト：全体テスト 434 件で失敗 0 件、23 件スキップ。リリース構成で 2.108 のアプリと ZIP を作り直し、署名検証と起動を確認。
 - 未確認：別ボリュームへの移動の体感、実カタログが大きい場合の移動。
+## 詳細コピーの一覧を本体と揃える（2026-12-07、ブランチ `claude/project-thread-0t0d4u`、2.108〜2.111）
+
+- 依頼：コピー先の日付フォルダのチェックの左にコピー予定ファイル数、ファイル一覧の下に選択数と総数のステータスバー、サムネイル読み込みと選択の規則を本体と同じに。
+- 変更：
+  - 一覧を SwiftUI の `LazyVGrid`＋`AsyncThumbnailView` から、本体と同じ部品（`MediaCollectionNSView`・`MediaGridItem`・`ThumbnailPrefetcher`）を使う `AdvancedCopyFileGrid` に置き換えた。見えているセルは高い優先度、見えていない残りは表示範囲のすぐ外から低い優先度で先に作る。コピー中は先行作成を止め、終わったら再開する。
+  - 選択の規則を `ListSelection`（新規）に切り出し、`MainViewModel.select` と詳細コピーで共通にした。クリック＝その1件だけ、⌘＝足す／外す、⇧＝起点からの範囲、矢印キー（⇧・⌘付き含む）も本体と同じ。カレントは枠線で示す。読み込み直後は従来どおり全件選択。フォルダ単位のチェックや全選択など外からの変更は確定済みの選択になる。
+  - 2.109（ユーザーの決定）：選択の向きを反転した。読み込み直後は全件がコピー対象で、一覧の操作は「外すもの」を選ぶ。普通のクリックと⌘クリックは押すたびに外す／戻すを切り替える。⇧は直前の切り替えと同じ向きで範囲をまとめて切り替える。矢印キーは修飾なしならカーソル移動だけ、⇧＋矢印は範囲、⌘＋矢印は移動先を切り替える。⌘A は 1 件でも外れていれば全件をコピー対象に、全件対象なら全件外す。採らなかった案：本体と同じく普通のクリックで「その1件だけ外す」（外したいものを順にクリックすると前に外したものが戻るため）。
+  - 2.110：詳細コピーの画面だけで、スペースキーをカーソルの画像のクリックと同じにした（⇧・⌘付きも）。本体のスペース（クイックルック）は変えていない。キーは `AdvancedCopyView.handleListKey` で、詳細コピーのウインドウの入力だけを扱う。
+  - 2.111：詳細コピーでスペースを押すとクイックルックが開いていた。メイン画面のキー監視（`MainWindow` の `addLocalMonitorForEvents`）が、どのウインドウのスペースでも取っていたため。メイン画面のウインドウとクイックルックのパネル（閉じるため）のときだけ扱うようにした。メイン画面での動作は変えていない。全体テスト 435 件で失敗 1 件（HEIC 生成の時間切れ、前述）、約 8 分、キャッシュなし。
+  - `SimpleFolderTreeView` に `virtualFolderCopyCounts` を追加し、チェックの左に件数を出す。一覧の下に「n of m selected」。
+  - `AdvancedCopyViewModel(loadsFolders:)` を追加（テストでフォルダを読まずに一覧だけ使うため。既定は従来どおり読む）。
+- 2.109 の全体テスト：435 件で失敗 1 件（`FileSystemMonitorTests.testMonitorEventFiltering`、単独で成功、時間依存）。2.109 のアプリと ZIP を作り直した。
+- 2.110 の全体テスト（test-full 相当の `run_tests.sh`、約 8 分、キャッシュなし）：435 件で失敗 2 件。`RawMetadataTests.testRawMetadataImmutability`（一時フォルダの削除権限エラー、単独で成功）と、前述の HEIC 生成の時間切れ（負荷平均 40 前後）。2.110 のアプリと ZIP を作り直した。
+- このリポジトリには pixi の `test-fast`／`test-full` タスクがまだない（グローバルの CLAUDE.md の新しいテスト規則を満たすには追加が必要。未着手）。
+- テスト：`ListSelectionTests`（4件）、`AdvancedCopyFileGridTests`（2件、選択規則・列数・サムネイルの読み込み・件数表示のスナップショット）を追加。全体テスト 433 件で失敗 2 件、21 件スキップ。失敗は `CatalogMixedDurabilityTests.test120MixedCatalogCycles`（単独で成功）と `ThumbnailGenerationServiceTests.testNormalImportStoresOneHEICAtConfiguredSizeForOfflineDetailAndList`（HEIC 生成が 60 秒の待ちを超える。並行スレッドのビルドで負荷平均 20 前後のとき。今回の変更は触れていない）。リリース構成で 2.108 のアプリと ZIP を作り直した。
+- 未確認：インストール版での実操作（ユーザーの SwiftViewer が起動中だったため、同じカタログを開く2つ目の起動は避けた）。
+- 既知：`create_copy_app.sh` は存在しない製品 `AdvancedCopyApp` を作ろうとして失敗する（今回は触れていない）。
 
 ## インストール済みアプリの起動時クラッシュ（Core のリソースバンドル）（2026-12-06、ブランチ `fix/resource-bundle-lookup`、2.107）
 

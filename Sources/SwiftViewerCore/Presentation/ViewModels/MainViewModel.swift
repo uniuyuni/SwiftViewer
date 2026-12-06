@@ -45,18 +45,10 @@ public class MainViewModel: ObservableObject {
         }
     }
 
-    /// 範囲選択（⇧）のモード。起点を選んだ（⌘で足した）なら追加、外したなら解除。
-    enum SelectionMode { case add, remove }
+    /// 範囲選択（⇧）のモード。規則は `ListSelection`（詳細コピーの一覧と共通）。
+    typealias SelectionMode = ListSelectionMode
     /// 選択操作の修飾。⇧と⌘が同時なら⇧を優先する。
-    enum SelectionModifier {
-        case none, extend, toggle
-
-        init(_ flags: NSEvent.ModifierFlags) {
-            if flags.contains(.shift) { self = .extend }
-            else if flags.contains(.command) { self = .toggle }
-            else { self = .none }
-        }
-    }
+    typealias SelectionModifier = ListSelectionModifier
     /// 確定済みの選択（⇧の範囲を除いた部分）。
     private(set) var selectionBase: Set<FileItem> = []
     /// 範囲選択の起点。
@@ -2758,40 +2750,13 @@ public class MainViewModel: ObservableObject {
         isAutoScrollEnabled = autoScroll
         isApplyingSelection = true
         defer { isApplyingSelection = false }
-        switch modifier {
-        case .none:
-            selectionBase = [item]
-            selectionAnchor = item
-            selectionMode = .add
-            selectedFiles = [item]
-        case .toggle:
-            var base = selectedFiles
-            if base.contains(item) {
-                base.remove(item)
-                selectionMode = .remove
-            } else {
-                base.insert(item)
-                selectionMode = .add
-            }
-            selectionBase = base
-            selectionAnchor = item
-            selectedFiles = base
-        case .extend:
-            let anchor = selectionAnchor.flatMap { anchor in fileItems.contains(anchor) ? anchor : nil }
-                ?? currentFile ?? item
-            if selectionAnchor != anchor {
-                selectionAnchor = anchor
-                selectionBase = selectedFiles
-                selectionMode = .add
-            }
-            guard let from = fileItems.firstIndex(of: anchor), let to = fileItems.firstIndex(of: item) else {
-                selectedFiles = selectionBase.union([item])
-                break
-            }
-            let range = Set(fileItems[min(from, to)...max(from, to)])
-            selectedFiles = selectionMode == .add
-                ? selectionBase.union(range) : selectionBase.subtracting(range)
-        }
+        var selection = ListSelection(
+            selected: selectedFiles, base: selectionBase, anchor: selectionAnchor, mode: selectionMode)
+        selection.select(item, modifier: modifier, in: fileItems, current: currentFile)
+        selectionBase = selection.base
+        selectionAnchor = selection.anchor
+        selectionMode = selection.mode
+        selectedFiles = selection.selected
         currentFile = item
     }
 
