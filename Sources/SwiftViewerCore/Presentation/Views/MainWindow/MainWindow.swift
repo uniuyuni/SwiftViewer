@@ -151,6 +151,17 @@ public struct MainWindow: View {
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
+                        // 開いたフォルダの下位フォルダの画像も一覧に含める（フォルダ表示のとき）。
+                        Toggle(isOn: $viewModel.includeSubfolders) {
+                            ToolbarActionLabel("Include Subfolders", systemImage: "square.stack.3d.down.right", mode: mode)
+                        }
+                        .toggleStyle(.button)
+                        .help("Include Subfolders")
+                        .modifier(DisabledWhileSidebarHidden(viewModel: viewModel, pane: viewModel.paneState))
+                    }
+                }
+                ToolbarItem(placement: .navigation) {
+                    ToolbarControl { mode in
                         // 以前は NavigationSplitView が自動で置いていたサイドバーの切り替えボタン。
                         Button(action: { viewModel.toggleSidebar() }) {
                             ToolbarActionLabel("Sidebar", systemImage: "sidebar.left", mode: mode)
@@ -529,6 +540,16 @@ struct MainSplitContent: View {
         }
     }
     
+}
+
+/// サイドバーを隠している間・フルスクリーンの間は無効にするツールバー項目用。
+struct DisabledWhileSidebarHidden: ViewModifier {
+    @ObservedObject var viewModel: MainViewModel
+    @ObservedObject var pane: PaneLayoutState
+
+    func body(content: Content) -> some View {
+        content.disabled(viewModel.isFullScreen || pane.columnVisibility == .detailOnly)
+    }
 }
 
 /// 「ファイル一覧のみ」の間は無効にするツールバー項目用。分割の表示状態の変化だけを観測する。

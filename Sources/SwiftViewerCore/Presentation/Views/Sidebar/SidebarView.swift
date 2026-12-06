@@ -19,23 +19,31 @@ struct SidebarView: View {
         )
 
         VStack(spacing: 0) {
-            SidebarListView(
-                viewModel: viewModel,
-                selection: selectionBinding,
-                showCatalogManager: $showCatalogManager,
-                folderToRename: $folderToRename,
-                newFolderName: $newFolderName,
-                showRenameAlert: $showRenameAlert,
-                showCollectionRenameAlert: $showCollectionRenameAlert,
-                collectionToRename: $collectionToRename,
-                newCollectionName: $newCollectionName,
-                showCatalogRenameAlert: $showCatalogRenameAlert,
-                catalogToRename: $catalogToRename,
-                newCatalogName: $newCatalogName
-            )
-            .safeAreaInset(edge: .bottom) {
-                thumbnailStatusView
+            // 上：コレクション・カタログ・Photos の List（選択は上だけで持つ）。
+            // 下：フォルダツリー（NSOutlineView。上の List の選択とは結びつけない）。
+            SidebarVerticalSplit(autosaveName: "SidebarFolderTreeHeight") {
+                SidebarListView(
+                    viewModel: viewModel,
+                    selection: selectionBinding,
+                    showCatalogManager: $showCatalogManager,
+                    folderToRename: $folderToRename,
+                    newFolderName: $newFolderName,
+                    showRenameAlert: $showRenameAlert,
+                    showCollectionRenameAlert: $showCollectionRenameAlert,
+                    collectionToRename: $collectionToRename,
+                    newCollectionName: $newCollectionName,
+                    showCatalogRenameAlert: $showCatalogRenameAlert,
+                    catalogToRename: $catalogToRename,
+                    newCatalogName: $newCatalogName
+                )
+            } bottom: {
+                FolderTreePane(
+                    viewModel: viewModel,
+                    appMode: viewModel.appMode,
+                    hasCurrentFolder: viewModel.currentFolder != nil,
+                    refreshID: viewModel.fileSystemRefreshID)
             }
+            thumbnailStatusView
         }
         .sheet(isPresented: $showCatalogManager) {
             CatalogManagerView(
@@ -394,35 +402,6 @@ struct PhotosDateGroupNodeView: View {
     }
 }
 
-struct LocationsSection: View {
-    @ObservedObject var viewModel: MainViewModel
-    @Binding var folderToRename: URL?
-    @Binding var newFolderName: String
-    @Binding var showRenameAlert: Bool
-
-    var body: some View {
-        Section(
-            header: HStack {
-                Text("Locations")
-                Spacer()
-                Button {
-                    Task {
-                        await viewModel.loadRootFolders()
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.plain)
-                .help("Refresh Devices")
-            }
-        ) {
-            ForEach(viewModel.rootFolders, id: \.url.path) { folder in
-                FolderNodeView(folder: folder, viewModel: viewModel, nodePath: "root:\(folder.url.path)")
-            }
-        }
-    }
-}
-
 struct CatalogFolderTreeView: View {
     let nodes: [MainViewModel.CatalogFolderNode]
     @ObservedObject var viewModel: MainViewModel
@@ -676,10 +655,6 @@ struct SidebarListView: View {
                 catalogToRename: $catalogToRename, newCatalogName: $newCatalogName)
 
             PhotosLibrarySection(viewModel: viewModel)
-
-            LocationsSection(
-                viewModel: viewModel, folderToRename: $folderToRename,
-                newFolderName: $newFolderName, showRenameAlert: $showRenameAlert)
         }
         .listStyle(.sidebar)
         .frame(minWidth: 200)

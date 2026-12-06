@@ -1,8 +1,17 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.112**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.113**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113）
+
+- 設計書：[docs/folder-tree-quadfinder.md](docs/folder-tree-quadfinder.md)（EGM レビュー：[docs/folder-tree-egm-review.md](docs/folder-tree-egm-review.md)、採否は §11、実装との差は §12）。作業記録：[status/folder-tree-design.md](status/folder-tree-design.md)。
+- 決定（ユーザー）：0 段目を飛ばして 1 段目から、枚数は後から表示、ドロップは Finder と同じ規則（同じボリュームは移動、別はコピー、⌥ コピー、⌘ 移動）。
+- 変更：サイドバーを縦に分け、下側を NSOutlineView のフォルダツリーにした（`FolderTreeOutlineView`・`FolderTreeModel`・`SidebarVerticalSplit`）。行 24pt・文字 13pt・アイコン 16pt、子フォルダは枚数を数えずにすぐ出し、枚数は表示中の行だけ後から数える。今のフォルダを選んで見える位置へ出す。ドロップは標準の枠で、枠が出ない位置では何もしない（`FolderDropOperation.resolve` でカーソルと実行を一致）。ドラッグ中に止めると開く。ツリーはフォーカスを取らない（矢印キーは今までどおりグリッド）。ツールバーに「Include Subfolders」（下位フォルダの画像も一覧に出す、既定は切）。再帰の一覧でも日付とサイズを先読みする。
+- テスト：`FolderDropOperationTests`・`FolderTreeModelTests`・`IncludeSubfoldersTests` を追加、`ArrowKeyRoutingTests` に 1 件。全体テスト（`SKIP_SLOW=1`、重い範囲外の 8 スイートを除外）398 件、失敗 0、スキップ 20、49 秒、キャッシュなし。`RawMetadataTests.testRawMetadataImmutability` は途中の 1 回だけ一時フォルダの削除権限エラーで落ちたが、main でも本ブランチでも単独で成功（時間依存の不安定テストと判断）。
+- 未確認：実機での見た目と操作（ユーザーが /Applications の SwiftViewer を起動中だったため、同じ設定とカタログを共有する 2 つ目を起動しなかった）。縦分割の境目の保存、ドロップ枠、右クリック、spring-loading、ツールバーの位置、子フォルダ 2,000 個の計測。
+- 次の手順：実機で確認してもらう。2 段目以降（よく使う項目・デバイス・履歴）は別の依頼。
 
 ## ドロップ禁止判定・フォルダ作成ダイアログのカーソル・AdvancedCopy の下位フォルダ設定（2026-12-07、ブランチ `claude/project-thread-0d4j2p`、2.109〜2.110）
 

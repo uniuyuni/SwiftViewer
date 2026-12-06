@@ -82,6 +82,8 @@ public class MainViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     @Published var rootFolders: [FileItem] = []
+    /// サイドバー下側のフォルダツリー（NSOutlineView）のデータ。根は `rootFolders`。
+    let folderTree = FolderTreeModel()
 
     enum AppMode {
         case folders
@@ -288,6 +290,8 @@ public class MainViewModel: ObservableObject {
             self.sortOption = order
         }
 
+        includeSubfolders = UserDefaults.standard.bool(forKey: "includeSubfolders")
+
         // Load default thumbnail size
         let savedSize = UserDefaults.standard.double(forKey: "defaultThumbnailSize")
         if savedSize > 0 {
@@ -309,7 +313,6 @@ public class MainViewModel: ObservableObject {
         // Load filters
         loadFilterCriteria()
 
-        loadExpandedFolders()
         loadExpandedCatalogFolders()
         loadSavedPhotosLibraries()
 
@@ -610,6 +613,16 @@ public class MainViewModel: ObservableObject {
 
     @Published var fileSystemRefreshID = UUID()
 
+    /// 開いたフォルダの下位フォルダにある画像も一覧に含める（フォルダ表示のときだけ）。
+    /// 変えたら今のフォルダを開き直す。保存先は `UserDefaults` の "includeSubfolders"（既定は切）。
+    @Published var includeSubfolders = false {
+        didSet {
+            guard includeSubfolders != oldValue else { return }
+            UserDefaults.standard.set(includeSubfolders, forKey: "includeSubfolders")
+            if appMode == .folders, let folder = currentFolder { openFolder(folder) }
+        }
+    }
+
     public func openFolder(_ folder: FileItem) {
         cancelFolderWork()
         allFiles = []
@@ -636,6 +649,8 @@ public class MainViewModel: ObservableObject {
         ThumbnailGenerationService.shared.suspend()
 
         loadFiles(in: folder)
+        // フォルダツリーで今のフォルダの行を選び、見える位置へ出す（起動時の復元も同じ経路）。
+        folderTree.reveal(folder.url)
 
         // Resume after a short delay
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -1940,18 +1955,10 @@ public class MainViewModel: ObservableObject {
         return metadata
     }
 
-    var expandedFolders: Set<String> = [] {
-        didSet {
-            // Debounce save?
-            // For now, just save on change
-            UserDefaults.standard.set(Array(expandedFolders), forKey: "expandedFolders")
-        }
-    }
-
-    private func loadExpandedFolders() {
-        if let saved = UserDefaults.standard.stringArray(forKey: "expandedFolders") {
-            expandedFolders = Set(saved)
-        }
+    /// 開いているフォルダのパス（`UserDefaults` の "expandedFolders"）。保存と復元は `FolderTreeModel` が行う。
+    var expandedFolders: Set<String> {
+        get { folderTree.expandedFolders }
+        set { folderTree.expandedFolders = newValue }
     }
 
     func toggleExpansion(for folder: FileItem) {
@@ -2020,12 +2027,13 @@ public class MainViewModel: ObservableObject {
         let order = sortOption
         let ascending = isSortAscending
         let persistence = persistenceController
+        let recursive = includeSubfolders
 
         loadingTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             let items: [FileItem]
             do {
-                items = try FileSystemService.shared.getFiles(in: folderURL, fetchMetadata: false)
+                items = try FileSystemService.shared.getFiles(in: folderURL, recursive: recursive, fetchMetadata: false)
             } catch {
                 Logger.shared.log("フォルダ内のファイルを取得できませんでした: \(error)")
                 items = []
@@ -2119,6 +2127,8 @@ public class MainViewModel: ObservableObject {
                 return
             }
             loadFiles(in: current)
+            // 今のフォルダの子フォルダの増減を、ツリーのそのノードにも反映する。
+            folderTree.reload(url: current.url)
             fileSystemRefreshID = UUID()
         }
     }
@@ -2187,6 +2197,7 @@ public class MainViewModel: ObservableObject {
             FileSystemService.shared.getRootFolders()
         }.value
         rootFolders = roots
+        folderTree.setRoots(roots)
         guard restoreSelection, !Task.isCancelled, currentFolder == nil,
               currentCatalog == nil, selectedPhotosGroupID == nil else { return }
 

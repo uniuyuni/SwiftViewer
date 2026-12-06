@@ -113,6 +113,8 @@ actor FileSystemService {
         let allowedExtensions = Set(FileConstants.allAllowedExtensions)
         
         if recursive {
+            // 非再帰と同じく、作成日・変更日・サイズを先読みする（日付順の並べ替えが遅くなり、値も欠けるため）。
+            resourceKeys += [.creationDateKey, .contentModificationDateKey, .fileSizeKey]
             guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: resourceKeys, options: options) else {
                 return []
             }
