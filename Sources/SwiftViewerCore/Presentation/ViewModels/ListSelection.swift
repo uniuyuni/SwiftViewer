@@ -62,6 +62,12 @@ struct ListSelection<Item: Hashable> {
         }
     }
 
+    /// 選択は変えずに、範囲選択の起点だけを動かす（今の選択を確定済みにし、モードは保つ）。
+    mutating func moveAnchor(to item: Item) {
+        base = selected
+        anchor = item
+    }
+
     /// 選択操作以外で選択が変わったとき（全選択・読み込み直しなど）、それを確定済みの選択とし、
     /// 範囲選択の起点をカレントに合わせる。
     mutating func reset(to selection: Set<Item>, anchor newAnchor: Item?) {

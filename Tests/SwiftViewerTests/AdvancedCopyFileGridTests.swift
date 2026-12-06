@@ -51,18 +51,41 @@ final class AdvancedCopyFileGridTests: XCTestCase {
         XCTAssertGreaterThan(model.gridColumnsCount, 1, "実際に並んだ列数が上下キーの移動量になる")
         let interaction = try XCTUnwrap(collection.interaction)
 
-        // 読み込み直後は全件選択。普通のクリックはその1件だけ（本体と同じ）。
+        // 読み込み直後は全件がコピー対象。一覧の操作は本体の選択と同じ規則で「外す」ファイルを選ぶ。
+        let all = Set(model.files.map(\.id))
+        func excluded() -> [Int] {
+            model.files.indices.filter { !model.selectedFileIDs.contains(model.files[$0].id) }
+        }
         interaction.select(index: 4, modifiers: [])
-        XCTAssertEqual(model.selectedFileIDs, [model.files[4].id])
+        XCTAssertEqual(excluded(), [4], "クリックで外す")
         XCTAssertEqual(model.currentFileID, model.files[4].id)
-        interaction.select(index: 7, modifiers: .shift)
-        XCTAssertEqual(model.selectedFileIDs, Set(model.files[4...7].map(\.id)))
-        interaction.select(index: 6, modifiers: .command)
-        XCTAssertEqual(model.selectedFileIDs, Set([4, 5, 7].map { model.files[$0].id }))
+        interaction.select(index: 9, modifiers: [])
+        XCTAssertEqual(excluded(), [4, 9], "続けてクリックすると外すものが増える")
+        interaction.select(index: 12, modifiers: .shift)
+        XCTAssertEqual(excluded(), [4, 9, 10, 11, 12], "⇧は直前と同じ向き（外す）で範囲")
+        interaction.select(index: 4, modifiers: [])
+        XCTAssertEqual(excluded(), [9, 10, 11, 12], "外したものをクリックすると戻る")
+        interaction.select(index: 2, modifiers: .shift)
+        XCTAssertEqual(excluded(), [9, 10, 11, 12], "戻した後の⇧は範囲を戻す")
+        interaction.select(index: 10, modifiers: .command)
+        XCTAssertEqual(excluded(), [9, 11, 12], "⌘もクリックと同じ")
         model.moveSelection(offset: 1, modifier: .none)
-        XCTAssertEqual(model.selectedFileIDs, [model.files[7].id], "矢印キーも同じ規則")
+        XCTAssertEqual(excluded(), [9, 11, 12], "矢印キーだけならカーソルが動くだけ")
+        XCTAssertEqual(model.currentFileID, model.files[11].id)
+        model.moveSelection(offset: 1, modifier: .toggle)
+        XCTAssertEqual(excluded(), [9, 11], "⌘＋矢印は移動先を切り替える")
         model.moveSelection(offset: model.gridColumnsCount, modifier: .extend)
-        XCTAssertEqual(model.selectedFileIDs.count, model.gridColumnsCount + 1, "⇧＋下で1行分広がる")
+        XCTAssertEqual(excluded(), [9, 11], "⌘＋矢印で戻した後の⇧＋矢印は範囲を戻す")
+
+        // ⌘A：1件でも外れていれば全件をコピー対象に、全件対象なら全件外す。
+        model.selectAllFiles()
+        XCTAssertEqual(model.selectedFileIDs, all)
+        model.selectAllFiles()
+        XCTAssertTrue(model.selectedFileIDs.isEmpty)
+        model.selectAllFiles()
+        XCTAssertEqual(model.selectedFileIDs, all)
+        interaction.select(index: 2, modifiers: [])
+        XCTAssertEqual(excluded(), [2])
 
         // 見えているセルにサムネイルが入る。
         let deadline = Date().addingTimeInterval(20)
