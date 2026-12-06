@@ -470,6 +470,8 @@ struct MainSplitContent: View {
         filesOnlyWithSidebar && !viewModel.isFullScreen && viewModel.columnVisibility != .detailOnly
     }
     @AppStorage("animatesSidebarToggle") private var animatesSidebarToggle = true
+    // ツールバーの表示設定。サイドバーの上のスイッチも合わせる（変わったら置き直すため、ここで読む）。
+    @AppStorage("toolbarDisplayMode") private var toolbarDisplayMode = ToolbarDisplayMode.systemDefault
 
     var body: some View {
         Group {
@@ -479,7 +481,7 @@ struct MainSplitContent: View {
                 // サイドバーの開閉は AppKit の分割ビューで行い、SwiftUI のアニメーションで
                 // 一覧や詳細を毎フレーム組み直さない。
                 SidebarSplitView(isSidebarVisible: sidebarVisibility, animatesToggle: animatesSidebarToggle,
-                                 sidebarTitlebar: AnyView(IncludeSubfoldersToggle(viewModel: viewModel))) {
+                                 sidebarTitlebar: AnyView(IncludeSubfoldersToggle(viewModel: viewModel, mode: toolbarDisplayMode))) {
                     SidebarView(viewModel: viewModel)
                 } detail: {
                     detailContent
@@ -533,18 +535,21 @@ struct MainSplitContent: View {
 }
 
 /// 開いたフォルダの下位フォルダの画像も一覧に含めるスイッチ。サイドバーの上のタイトルバーに置く。
+/// ツールバーではないので、ツールバーの表示設定（アイコンのみ／アイコンと文字）は自分で反映する。
 struct IncludeSubfoldersToggle: View {
     @ObservedObject var viewModel: MainViewModel
+    let mode: ToolbarDisplayMode
 
     var body: some View {
         Toggle(isOn: $viewModel.includeSubfolders) {
-            Label("Include Subfolders", systemImage: "square.stack.3d.down.right")
-                .labelStyle(.iconOnly)
+            // 「システムの既定」はツールバーと同じく、アイコンの横に文字を出す。
+            ToolbarActionLabel("Include Subfolders", systemImage: "square.stack.3d.down.right",
+                               mode: mode == .iconOnly ? .iconOnly : .iconAndText)
         }
         .toggleStyle(.button)
         .buttonStyle(.borderless)
-        .controlSize(.large)
         .help("Include Subfolders")
+        .fixedSize()
     }
 }
 

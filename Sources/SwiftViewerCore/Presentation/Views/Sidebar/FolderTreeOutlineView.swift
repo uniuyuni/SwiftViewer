@@ -43,10 +43,16 @@ final class FolderRowView: NSTableRowView {
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
-    /// ドロップ先の行は塗りつぶさず、枠だけを描く（選択中の行の色と見分けられるように）。
-    override func drawDraggingDestinationFeedback(in dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 3, dy: 1.5)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
+    /// ドロップ先の行に描く枠。標準のドロップ表示は source list では行を塗りつぶすため使わず
+    /// （`draggingDestinationFeedbackStyle = .none`）、枠だけを自分で描く。選択中の行の色と見分けられるように。
+    var showsDropFrame = false {
+        didSet { if showsDropFrame != oldValue { needsDisplay = true } }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard showsDropFrame else { return }
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 1.5), xRadius: 5, yRadius: 5)
         path.lineWidth = 2
         NSColor.controlAccentColor.setStroke()
         path.stroke()
@@ -231,7 +237,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             outline.registerForDraggedTypes([.fileURL])
             outline.setDraggingSourceOperationMask([.copy, .move, .generic], forLocal: true)
             outline.setDraggingSourceOperationMask([.copy, .move], forLocal: false)
-            outline.draggingDestinationFeedbackStyle = .regular
+            outline.draggingDestinationFeedbackStyle = .none
             outline.menuProvider = { [weak self] node in self?.makeMenu(for: node) }
             outline.onDragLeft = { [weak self] in self?.cancelSpringLoading() }
 
@@ -377,6 +383,10 @@ struct FolderTreeOutlineView: NSViewRepresentable {
                 ?? { let row = FolderRowView(); row.identifier = .folderRow; return row }()
         }
 
+        func outlineView(_ outlineView: NSOutlineView, didAdd rowView: NSTableRowView, forRow row: Int) {
+            (rowView as? FolderRowView)?.showsDropFrame = dropFrameNode != nil && outlineView.item(atRow: row) as? FolderNode === dropFrameNode
+        }
+
         func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
             FolderTreeMetrics.rowHeight
         }
@@ -453,9 +463,10 @@ struct FolderTreeOutlineView: NSViewRepresentable {
                 cancelSpringLoading()
                 return []
             }
-            // 行の間ではなく、押さえている行そのものを標準の枠で囲む。
+            // 行の間ではなく、押さえている行そのものに落とす。枠は自分で描く。
             outlineView.setDropItem(target, dropChildIndex: NSOutlineViewDropOnItemIndex)
             scheduleSpringLoading(for: target)
+            setDropFrame(target)
             return operation == .copy ? .copy : .move
         }
 
@@ -551,10 +562,23 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             springTimer = timer
         }
 
+        /// ドラッグが離れた・終わった・落とせない位置に来たときにも呼ばれ、枠も消す。
         private func cancelSpringLoading() {
             springTimer?.invalidate()
             springTimer = nil
             springNode = nil
+            setDropFrame(nil)
+        }
+
+        private var dropFrameNode: FolderNode?
+
+        private func setDropFrame(_ node: FolderNode?) {
+            guard dropFrameNode !== node else { return }
+            dropFrameNode = node
+            outline.enumerateAvailableRowViews { rowView, row in
+                (rowView as? FolderRowView)?.showsDropFrame =
+                    node != nil && outline.item(atRow: row) as? FolderNode === node
+            }
         }
 
         // MARK: 右クリックのメニュー
