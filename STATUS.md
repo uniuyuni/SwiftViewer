@@ -11,6 +11,8 @@
 - 決定：ICC プロファイル・色空間は 1 枚ごとにファイルを読むので複数選択では出さない。ファイル名は共通にならないので出さない。
 - テスト：`InspectorCommonFieldsTests`（5 件）。全体テスト 434 件で失敗 0 件、21 件スキップ。一時テストで複数選択・読み込み中の表示を画像にして確認（コミットしていない）。リリース構成で 2.109 のアプリと ZIP を作り直した。
 - 未確認：実機での表示。main の 2.108（並べ替え・移動の高速化）をマージしたうえで 2.109 とした。
+- マージ後の全体テスト（負荷平均 約 38 の状態、439 件、約 9 分）：失敗 2 件。`CatalogMixedDurabilityTests.test120MixedCatalogCycles` は単独で再実行して成功（時間切れ）。`ThumbnailGenerationServiceTests.testNormalImportStoresOneHEICAtConfiguredSizeForOfflineDetailAndList` は 60 秒の待ちを超えて失敗し、インスペクターの変更を含まない main（ce35e15）単独でも同じく失敗した。負荷が下がった状態での再確認が要る。
+- テスト規則（~/.claude/CLAUDE.md）の `test-fast`／`test-full` は pixi のタスクとしてまだ用意されていない（pixi.toml が無い）。
 ## 撮影日・評価ソートの反映とファイル移動の高速化（2026-12-07、ブランチ `claude/project-thread-ly0hz3`、2.108）
 
 - 報告：リスト表示でソートしているとき、フォルダを切り替えてからソートが反映されるまでが遅すぎる。ファイルの移動が遅すぎ、サムネイルに処理中の印が出る。
