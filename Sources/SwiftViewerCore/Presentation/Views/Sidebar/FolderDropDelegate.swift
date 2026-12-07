@@ -122,15 +122,17 @@ struct FolderDropDelegate: DropDelegate {
 
                 print("DEBUG: performDrop Action: \(operation) for \(itemsToProcess.count) items")
 
-                // Perform Action
+                // 確認のダイアログは、ドラッグが終わってから出す（`AfterDragEnds` の説明を参照）。
                 await MainActor.run {
-                    switch operation {
-                    case .copy:
-                        viewModel.requestCopyFiles(itemsToProcess, to: targetFolder.url)
-                    case .move:
-                        viewModel.requestMoveFiles(itemsToProcess, to: targetFolder.url)
-                    case .forbidden:
-                        break
+                    AfterDragEnds.run {
+                        switch operation {
+                        case .copy:
+                            viewModel.requestCopyFiles(itemsToProcess, to: targetFolder.url)
+                        case .move:
+                            viewModel.requestMoveFiles(itemsToProcess, to: targetFolder.url)
+                        case .forbidden:
+                            break
+                        }
                     }
                 }
             }

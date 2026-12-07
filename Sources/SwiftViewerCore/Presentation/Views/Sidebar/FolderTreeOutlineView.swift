@@ -168,8 +168,10 @@ final class FolderOutlineView: NSOutlineView {
         onDragLeft?()
     }
 
+    /// NSOutlineView は `draggingEnded(_:)` を実装していないので super は呼ばない。呼ぶと unrecognized selector の
+    /// 例外でドラッグの終了処理が途中で止まり、ステージマネージャがドラッグ中のままと見なして、このアプリを
+    /// 何度も前面に戻していた（2.113〜2.117）。
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        super.draggingEnded(sender)
         onDragLeft?()
     }
 }
@@ -482,9 +484,8 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             let items = dropItems(for: info)
             guard !items.isEmpty else { return false }
             let destination = target.url
-            // 確認のダイアログは、ドラッグの処理が終わってから出す。ドロップの処理中に出すと、
-            // ダイアログを閉じた後もウインドウがドラッグ中のままになり、次のドロップで表示が出なくなる。
-            DispatchQueue.main.async { [viewModel] in
+            // 確認のダイアログは、ドラッグが終わってから出す（`AfterDragEnds` の説明を参照）。
+            AfterDragEnds.run { [viewModel] in
                 switch operation {
                 case .copy: viewModel.requestCopyFiles(items, to: destination)
                 case .move: viewModel.requestMoveFiles(items, to: destination)
