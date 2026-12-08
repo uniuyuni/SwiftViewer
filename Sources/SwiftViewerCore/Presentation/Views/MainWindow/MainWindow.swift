@@ -5,6 +5,11 @@ public struct MainWindow: View {
     @StateObject private var viewModel = MainViewModel()
     @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
 
+    /// ⌘D（今のフォルダをよく使う項目に足す）を使えるか。既に入っていれば押しても何もしない。
+    private var canAddCurrentFolderToFavorites: Bool {
+        viewModel.appMode == .folders && viewModel.currentFolder != nil
+    }
+
 
     
     /// このビューを表示しているウインドウ（キー監視で、他のウインドウの入力を扱わないため）。
@@ -194,6 +199,9 @@ public struct MainWindow: View {
             .focusedSceneValue(\.toggleSubView) {
                 viewModel.toggleSubView()
             }
+            .focusedSceneValue(\.addToFavorites, canAddCurrentFolderToFavorites ? {
+                viewModel.addCurrentFolderToFavorites()
+            } : nil)
             .modifier(MainWindowAlerts(viewModel: viewModel))
     }
 

@@ -1,6 +1,6 @@
 # サイドバーによく使う項目・履歴を足し、大項目を開閉・サイズ変更できるようにする設計（第 1 版）
 
-- 状態：草案。ユーザーの承認待ち（2026-12-08）。実装はしていない。
+- 状態：承認済み（2026-12-08、§11 はすべて推奨どおりとユーザーが決定）。2.121 で実装（§13 に設計との差）。
 - 基準：SwiftViewer 2.120（ブランチ `claude/project-thread-x2lk5i`）、QuadFinder の `SidebarStore`（`Sources/QuadFinder/FinderInteractionModels.swift`）。
 - 依頼（ユーザー、2026-12-08）：「よく使う項目はコレクションなどの下、今のフォルダツリーの上。履歴は一番下。全ての大項目を閉じたり開いたりできる UI に。サイズの変更ももちろんできるように」。
 - 前提：[folder-tree-quadfinder.md](folder-tree-quadfinder.md) §10 で「別の依頼」にした 2 段目のうち、よく使う項目と履歴。デバイス（取り出し）は今回も範囲外。
@@ -131,3 +131,13 @@
 ## 12. 範囲外
 
 - デバイスの一覧と取り出し、詳細コピーのサイドバー、Finder での名前変更の追従（ブックマーク）、iCloud 同期。
+
+## 13. 実装との差（2.121）
+
+- Collections・Catalogs・Photos の開閉は SwiftUI 標準の `Section(isExpanded:)`。開閉の三角は macOS のサイドバーの標準どおり、見出しにマウスを乗せたときに出る。Favorites・Locations・History の枠の見出しは三角を常に出し、どこを押しても開閉する。開閉の状態はまとめて `UserDefaults` の `sidebarCollapsedPanes`。
+- 残りの高さを受け取るのは Locations（閉じていれば一番上の枠）。一番上の枠の高さは `SidebarPaneHeight.library` に保存し、無いときは 2.120 までの `SidebarFolderTreeHeight` から、フォルダツリーが前と同じ高さになるよう一度だけ決める。
+- 閉じた枠の中のツリーは画面から外す（開き直すと作り直す。開いた状態・選択はモデルが持つので戻る）。
+- 行の間へのドロップは、ドラッグ元が許す操作（.link → .generic → .copy の順）で受ける。ツリーの行からのドラッグは .link を許さないため。
+- Favorites の見出しに「+」（今のフォルダを足す）、Locations は今の更新ボタン。History の見出しにはボタンを置かない（消すのは右クリックの「Clear History」。一押しで全部消えるボタンは置かない）。
+- 消えたフォルダは「まだ無い予定のフォルダ」と同じ表示（薄い文字、開けない・選べない）で、右クリックは Remove だけ。
+

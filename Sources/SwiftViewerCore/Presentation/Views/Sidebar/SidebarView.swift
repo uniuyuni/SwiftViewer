@@ -5,9 +5,54 @@ struct SidebarView: View {
     @ObservedObject var viewModel: MainViewModel
 
     @State private var showCatalogManager = false
+    @StateObject private var paneState = SidebarPaneState()
 
-    var body: some View {
-        let selectionBinding = Binding<FileItem?>(
+    /// 2.120 までの 2 分割で保存したフォルダツリーの高さ（新しい枠の高さへ一度だけ移す）。
+    private static let legacyFolderTreeHeight: CGFloat? = {
+        let value = UserDefaults.standard.double(forKey: "SidebarFolderTreeHeight")
+        return value.isFinite && value > 0 ? CGFloat(value) : nil
+    }()
+
+    private var paneItems: [SidebarPaneStack.Item] {
+        let library = SidebarPaneStack.Item(
+            pane: SidebarPaneLayout.Pane(
+                id: "library", minHeight: 120,
+                preferredHeight: SidebarPaneStack.Coordinator.savedHeight("library"), defaultHeight: 260),
+            content: AnyView(SidebarListView(
+                viewModel: viewModel,
+                selection: selectionBinding,
+                paneState: paneState,
+                showCatalogManager: $showCatalogManager,
+                folderToRename: $folderToRename,
+                newFolderName: $newFolderName,
+                showRenameAlert: $showRenameAlert,
+                showCollectionRenameAlert: $showCollectionRenameAlert,
+                collectionToRename: $collectionToRename,
+                newCollectionName: $newCollectionName,
+                showCatalogRenameAlert: $showCatalogRenameAlert,
+                catalogToRename: $catalogToRename,
+                newCatalogName: $newCatalogName)))
+        let folders = FolderTreePane.Kind.allCases.map { kind in
+            let isExpanded = !paneState.isCollapsed(kind.rawValue)
+            return SidebarPaneStack.Item(
+                pane: SidebarPaneLayout.Pane(
+                    id: kind.rawValue, minHeight: 72,
+                    preferredHeight: SidebarPaneStack.Coordinator.savedHeight(kind.rawValue),
+                    defaultHeight: kind == .locations ? 200 : 120,
+                    isCollapsed: !isExpanded, isFlexible: kind == .locations),
+                content: AnyView(FolderTreePane(
+                    kind: kind, viewModel: viewModel, appMode: viewModel.appMode,
+                    hasCurrentFolder: viewModel.currentFolder != nil,
+                    refreshID: viewModel.fileSystemRefreshID,
+                    isExpanded: isExpanded, toggle: { paneState.toggle(kind.rawValue) },
+                    isEmpty: kind == .favorites ? !viewModel.hasFavorites
+                        : kind == .history ? !viewModel.hasHistory : false)))
+        }
+        return [library] + folders
+    }
+
+    private var selectionBinding: Binding<FileItem?> {
+        Binding<FileItem?>(
             get: { viewModel.currentFolder },
             set: { folder in
                 if let folder = folder {
@@ -17,32 +62,14 @@ struct SidebarView: View {
                 }
             }
         )
+    }
 
+    var body: some View {
         VStack(spacing: 0) {
-            // 上：コレクション・カタログ・Photos の List（選択は上だけで持つ）。
-            // 下：フォルダツリー（NSOutlineView。上の List の選択とは結びつけない）。
-            SidebarVerticalSplit(autosaveName: "SidebarFolderTreeHeight") {
-                SidebarListView(
-                    viewModel: viewModel,
-                    selection: selectionBinding,
-                    showCatalogManager: $showCatalogManager,
-                    folderToRename: $folderToRename,
-                    newFolderName: $newFolderName,
-                    showRenameAlert: $showRenameAlert,
-                    showCollectionRenameAlert: $showCollectionRenameAlert,
-                    collectionToRename: $collectionToRename,
-                    newCollectionName: $newCollectionName,
-                    showCatalogRenameAlert: $showCatalogRenameAlert,
-                    catalogToRename: $catalogToRename,
-                    newCatalogName: $newCatalogName
-                )
-            } bottom: {
-                FolderTreePane(
-                    viewModel: viewModel,
-                    appMode: viewModel.appMode,
-                    hasCurrentFolder: viewModel.currentFolder != nil,
-                    refreshID: viewModel.fileSystemRefreshID)
-            }
+            // 上から：コレクション・カタログ・Photos の List（選択は上だけで持つ）、よく使う項目、
+            // Locations のフォルダツリー、履歴。下の 3 つは NSOutlineView で、上の List の選択とは結びつけない。
+            // どの枠も見出しで開閉し、開いている枠どうしの境目で高さを変えられる（docs/sidebar-favorites-history.md）。
+            SidebarPaneStack(items: paneItems, legacyFlexibleHeight: Self.legacyFolderTreeHeight)
             thumbnailStatusView
         }
         .sheet(isPresented: $showCatalogManager) {
@@ -199,9 +226,11 @@ struct CatalogSection: View {
     @Binding var showCatalogRenameAlert: Bool
     @Binding var catalogToRename: Catalog?
     @Binding var newCatalogName: String
+    /// 見出しで開閉する（サイドバーの大項目、状態は `SidebarPaneState`）。
+    var isExpanded: Binding<Bool> = .constant(true)
 
     var body: some View {
-        Section("Catalogs") {
+        Section("Catalogs", isExpanded: isExpanded) {
             Button("Manage Catalogs") {
                 showCatalogManager = true
             }
@@ -296,10 +325,16 @@ struct CatalogSection: View {
 struct PhotosLibrarySection: View {
     @ObservedObject var viewModel: MainViewModel
     @State private var showFileImporter = false
+    /// 見出しで開閉する（サイドバーの大項目、状態は `SidebarPaneState`）。
+    var isExpanded: Binding<Bool> = .constant(true)
 
     var body: some View {
-        Section(
-            header: HStack {
+        Section(isExpanded: isExpanded) {
+            ForEach(viewModel.photosLibraries) { library in
+                PhotosLibraryNodeView(library: library, viewModel: viewModel)
+            }
+        } header: {
+            HStack {
                 Text("Photos Libraries")
                 Spacer()
                 Button {
@@ -308,10 +343,6 @@ struct PhotosLibrarySection: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.plain)
-            }
-        ) {
-            ForEach(viewModel.photosLibraries) { library in
-                PhotosLibraryNodeView(library: library, viewModel: viewModel)
             }
         }
         .fileImporter(
@@ -520,9 +551,11 @@ struct CollectionsSectionView: View {
     @Binding var showCollectionRenameAlert: Bool
     @Binding var collectionToRename: Collection?
     @Binding var newCollectionName: String
+    /// 見出しで開閉する（サイドバーの大項目、状態は `SidebarPaneState`）。
+    var isExpanded: Binding<Bool> = .constant(true)
 
     var body: some View {
-        Section("Collections") {
+        Section("Collections", isExpanded: isExpanded) {
             ForEach(viewModel.collections) { collection in
                 let isSelected = viewModel.currentCollection?.id == collection.id
                 Button {
@@ -627,6 +660,7 @@ struct CollectionDropDelegate: DropDelegate {
 struct SidebarListView: View {
     @ObservedObject var viewModel: MainViewModel
     @Binding var selection: FileItem?
+    @ObservedObject var paneState: SidebarPaneState
 
     @Binding var showCatalogManager: Bool
     @Binding var folderToRename: URL?
@@ -645,16 +679,18 @@ struct SidebarListView: View {
             if viewModel.appMode == .catalog && !viewModel.isPhotosMode {
                 CollectionsSectionView(
                     viewModel: viewModel, showCollectionRenameAlert: $showCollectionRenameAlert,
-                    collectionToRename: $collectionToRename, newCollectionName: $newCollectionName)
+                    collectionToRename: $collectionToRename, newCollectionName: $newCollectionName,
+                    isExpanded: paneState.binding("collections"))
             }
 
             CatalogSection(
                 viewModel: viewModel, showCatalogManager: $showCatalogManager,
                 folderToRename: $folderToRename, newFolderName: $newFolderName,
                 showRenameAlert: $showRenameAlert, showCatalogRenameAlert: $showCatalogRenameAlert,
-                catalogToRename: $catalogToRename, newCatalogName: $newCatalogName)
+                catalogToRename: $catalogToRename, newCatalogName: $newCatalogName,
+                isExpanded: paneState.binding("catalogs"))
 
-            PhotosLibrarySection(viewModel: viewModel)
+            PhotosLibrarySection(viewModel: viewModel, isExpanded: paneState.binding("photos"))
         }
         .listStyle(.sidebar)
         .frame(minWidth: 200)

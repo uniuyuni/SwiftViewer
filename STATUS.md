@@ -1,7 +1,7 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.120**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.121**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
 
 ## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
@@ -17,9 +17,11 @@
 - テスト：`FolderTreeModelTests` に 2 件（予定のフォルダの統合、下位込みの件数）、`IncludeSubfoldersTests` に 1 件（再帰の件数）、`AdvancedCopyFileGridTests` の行の画像出力を実際のツリーでの確認に置き換え（予定のフォルダが出る・赤・件数・チェックで外れる）。全体テスト（`SKIP_SLOW=1 ./run_tests.sh`）389 件、失敗 0、スキップ 12（以前は 20）、53 秒、キャッシュなし。
 - 確認：テストのウインドウを撮ってコピー先の行（赤・灰色・件数・チェック）を目視。リリース構成で 2.119 のアプリと ZIP を作り直し、署名検証を通した。
 - 未確認：実機での詳細コピーとツールバーの見た目（画面収録の許可が無く撮れなかった）。
-- よく使う項目・履歴・大項目の開閉・サイズ変更（ユーザーの依頼、2026-12-08）：設計書 [docs/sidebar-favorites-history.md](docs/sidebar-favorites-history.md)（第 1 版、承認待ち、§11 の 3 点をユーザーに確認中）。EGM の skill はこの環境に無く、レビューは自分で行った。
+- 2.121（ユーザー承認の設計 [docs/sidebar-favorites-history.md](docs/sidebar-favorites-history.md)、§11 は推奨どおり：たどれる・20 件・⌘D）：サイドバーを上から「Collections・Catalogs・Photos／Favorites／Locations／History」の枠に（`SidebarPaneStack`、`SidebarVerticalSplit` は削除）。どの大項目も開閉でき、開いている枠どうしの境目で高さを変えられる（`SidebarPaneLayout` が高さを決める純関数）。よく使う項目・履歴は `SidebarStore`（`sidebarFavorites`・`sidebarHistory`）で、ツリーは同じ部品（`FolderTreeModel.revealsRootsOnly`、根の間へのドロップ `FolderTreeActions.insertRoots`、右クリックの追加項目 `extraMenuItems`）。履歴はフォルダを開くたびに記録（起動時の復元は除く）、アプリ内の名前変更・移動はパスを追う。⌘D は File メニュー「Add Current Folder to Favorites」。設計との差は設計書 §13。
+- 2.121 のテスト：`SidebarFavoritesHistoryTests`（8 件：追加・並べ替え・保存、履歴の 20 件と追従、起動時の復元を入れない、根だけ選ぶ、行の間はフォルダだけ、枠の高さ・開閉・最小・ドラッグ）。全体テスト（`SKIP_SLOW=1`）397 件、失敗 0、スキップ 12、58 秒、キャッシュなし。テストのウインドウでサイドバー全体を撮って並び・見出し・選択を確認（一時テストで、コミットしていない）。
+- 2.121 の未確認：実機でのドラッグ（行の間への追加・並べ替えの印）、境目のドラッグの操作感、サイドバーのすりガラスの上での消えたフォルダの色、⌘D のメニュー。
 - (4) の回答：よく使う項目・デバイス・履歴は設計書 §10 で「別の依頼」にしたもの。作るなら QuadFinder の `SidebarStore`（`FinderInteractionModels.swift`）を手本に、設計から（ユーザーの返事待ち）。
-- 次の手順：ユーザーの実機確認。(4) を進めるかの返事。push・main へのマージは未指示。
+- 次の手順：ユーザーの実機確認（2.121 のサイドバー）。push・main へのマージは未指示。
 
 ## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113〜2.118）
 

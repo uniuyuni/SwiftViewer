@@ -84,6 +84,13 @@ public class MainViewModel: ObservableObject {
     @Published var rootFolders: [FileItem] = []
     /// サイドバー下側のフォルダツリー（NSOutlineView）のデータ。根は `rootFolders`。
     let folderTree = FolderTreeModel()
+    /// サイドバーの「よく使う項目」と「履歴」（設計：docs/sidebar-favorites-history.md）。
+    let sidebarStore = SidebarStore()
+    let favoritesTree = FolderTreeModel(defaultsKey: "expandedFavoriteFolders")
+    let historyTree = FolderTreeModel(defaultsKey: "expandedHistoryFolders")
+    /// 空の枠に「ここへドラッグ」などを出すため（`sidebarStore` は変更を知らせないので、ここで知らせる）。
+    @Published private(set) var hasFavorites = false
+    @Published private(set) var hasHistory = false
 
     enum AppMode {
         case folders
@@ -292,6 +299,12 @@ public class MainViewModel: ObservableObject {
 
         includeSubfolders = UserDefaults.standard.bool(forKey: "includeSubfolders")
         folderTree.includesSubfolderCounts = includeSubfolders
+        for tree in [favoritesTree, historyTree] {
+            tree.revealsRootsOnly = true
+            tree.includesSubfolderCounts = includeSubfolders
+        }
+        sidebarStore.onChange = { [weak self] in self?.refreshSidebarLists() }
+        refreshSidebarLists()
 
         // Load default thumbnail size
         let savedSize = UserDefaults.standard.double(forKey: "defaultThumbnailSize")
@@ -622,11 +635,32 @@ public class MainViewModel: ObservableObject {
             UserDefaults.standard.set(includeSubfolders, forKey: "includeSubfolders")
             // フォルダツリーの件数に、下位フォルダを含めた件数も「12 (340)」のように出す。
             folderTree.includesSubfolderCounts = includeSubfolders
+            favoritesTree.includesSubfolderCounts = includeSubfolders
+            historyTree.includesSubfolderCounts = includeSubfolders
             if appMode == .folders, let folder = currentFolder { openFolder(folder) }
         }
     }
 
-    public func openFolder(_ folder: FileItem) {
+    /// よく使う項目・履歴のツリーの根を作り直す（消えたフォルダは灰色に）。今のフォルダの行を選び直す。
+    func refreshSidebarLists() {
+        if hasFavorites == sidebarStore.favorites.isEmpty { hasFavorites = !sidebarStore.favorites.isEmpty }
+        if hasHistory == sidebarStore.history.isEmpty { hasHistory = !sidebarStore.history.isEmpty }
+        favoritesTree.setRoots(SidebarStore.items(for: sidebarStore.favorites))
+        historyTree.setRoots(SidebarStore.items(for: sidebarStore.history))
+        if appMode == .folders, let current = currentFolder {
+            favoritesTree.reveal(current.url)
+            historyTree.reveal(current.url)
+        }
+    }
+
+    /// 今のフォルダをよく使う項目の末尾に足す（⌘D、既にあれば何もしない）。
+    func addCurrentFolderToFavorites() {
+        guard appMode == .folders, let current = currentFolder, !sidebarStore.isFavorite(current.url) else { return }
+        sidebarStore.insertFavorites([current.url])
+    }
+
+    /// `recordsHistory` が false なら履歴に入れない（起動時に最後のフォルダを開き直すとき）。
+    public func openFolder(_ folder: FileItem, recordsHistory: Bool = true) {
         cancelFolderWork()
         allFiles = []
         fileItems = []
@@ -654,6 +688,10 @@ public class MainViewModel: ObservableObject {
         loadFiles(in: folder)
         // フォルダツリーで今のフォルダの行を選び、見える位置へ出す（起動時の復元も同じ経路）。
         folderTree.reveal(folder.url)
+        // 履歴に記録すると根が作り直され、その中で履歴とよく使う項目の行も選び直す。
+        if recordsHistory { sidebarStore.recordHistory(folder.url) }
+        favoritesTree.reveal(folder.url)
+        historyTree.reveal(folder.url)
 
         // Resume after a short delay
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -862,6 +900,9 @@ public class MainViewModel: ObservableObject {
             showError = true
             return
         }
+
+        // よく使う項目・履歴のパスも書き換える。
+        sidebarStore.replacePaths(from: url, to: newURL)
 
         // 2. Update Catalog (if applicable)
         Task {
@@ -2201,6 +2242,8 @@ public class MainViewModel: ObservableObject {
         }.value
         rootFolders = roots
         folderTree.setRoots(roots)
+        // 更新ボタン：よく使う項目・履歴の消えた／戻ったフォルダも確かめ直す。
+        refreshSidebarLists()
         guard restoreSelection, !Task.isCancelled, currentFolder == nil,
               currentCatalog == nil, selectedPhotosGroupID == nil else { return }
 
@@ -2215,7 +2258,7 @@ public class MainViewModel: ObservableObject {
             folder = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
         }
         if let folder {
-            openFolder(FileItem(url: folder, isDirectory: true))
+            openFolder(FileItem(url: folder, isDirectory: true), recordsHistory: false)
         }
     }
 
@@ -2477,6 +2520,8 @@ public class MainViewModel: ObservableObject {
     /// 移動の後始末をまとめて行う。移したファイルを一覧から外し、カタログのパスを一度に書き換え、
     /// 移動中に変更通知があったら最後に一度だけ読み直す。
     private func finishMoves(_ moves: [(from: URL, to: URL)]) async {
+        // フォルダを動かしたら、よく使う項目・履歴のパスも書き換える。
+        for move in moves { sidebarStore.replacePaths(from: move.from, to: move.to) }
         if !moves.isEmpty {
             // フォルダ表示のときだけ一覧から外す。カタログ表示ではパスを書き換えた後に読み直す（`updateCatalogPaths`）。
             if appMode == .folders, currentFolder != nil {

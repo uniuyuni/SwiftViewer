@@ -77,6 +77,8 @@ final class FolderTreeModel {
     }
 
     private(set) var roots: [FolderNode] = []
+    /// よく使う項目・履歴のツリー：今のフォルダは、同じパスの根の行だけを選ぶ（祖先は開かない）。
+    var revealsRootsOnly = false
     private(set) var selectedNode: FolderNode?
     var onChange: ((Change) -> Void)?
 
@@ -163,7 +165,17 @@ final class FolderTreeModel {
     func setRoots(_ items: [FileItem]) {
         let old = Dictionary(roots.map { ($0.identity, $0) }, uniquingKeysWith: { first, _ in first })
         roots = items.enumerated().map { index, item in
-            old["\(index):\(item.url.path)"] ?? FolderNode(rootIndex: index, item: item)
+            // 消えた／戻ったフォルダ（よく使う項目・履歴）は読み込みの状態が違うので作り直す。
+            if let node = old["\(index):\(item.url.path)"], node.item.isAvailable == item.isAvailable { return node }
+            return FolderNode(rootIndex: index, item: item)
+        }
+        // 根が入れ替わったら（履歴の並びが変わったなど）、選んでいた行を新しい根の同じパスへ付け替える。
+        if let selected = selectedNode {
+            var top = selected
+            while let parent = top.parent { top = parent }
+            if !roots.contains(where: { $0 === top }) {
+                selectedNode = roots.first { $0.url.path == selected.url.path && $0.item.isAvailable }
+            }
         }
         onChange?(.reloadRoots)
     }
@@ -455,12 +467,18 @@ final class FolderTreeModel {
     @discardableResult
     func reveal(_ url: URL, expandingTarget: Bool = false) -> Task<FolderNode?, Never> {
         let path = url.standardizedFileURL.path
-        guard let root = deepestRoot(containing: path) else { return Task { nil } }
         if let selected = selectedNode, selected.url.path == path {
             onChange?(.select(selected))
             if expandingTarget { expand(selected) }
             return Task { selected }
         }
+        if revealsRootsOnly {
+            let match = roots.first { $0.url.path == path && $0.item.isAvailable }
+            selectedNode = match
+            onChange?(.select(match))
+            return Task { match }
+        }
+        guard let root = deepestRoot(containing: path) else { return Task { nil } }
         revealGeneration += 1
         let generation = revealGeneration
         let rootPath = root.url.path
