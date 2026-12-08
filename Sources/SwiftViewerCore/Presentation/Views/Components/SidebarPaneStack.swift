@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// サイドバーの枠（上：コレクション・カタログ・Photos、よく使う項目、フォルダツリー、履歴）の高さの決め方。
+/// サイドバーの枠（上から：コレクション・カタログ・Photos、よく使う項目、フォルダツリー、履歴）の高さの決め方。
 /// 設計：docs/sidebar-favorites-history.md §3・§4。
 struct SidebarPaneLayout {
     static let headerHeight: CGFloat = 24
@@ -78,6 +78,17 @@ final class SidebarPaneState: ObservableObject {
     }
 }
 
+/// NSSplitView の子の frame を自分で動かしたあと、境目の線を描き直させる。
+/// `needsDisplay` だけでは古い位置の線が消えずに残る（2.122 で確認）。レイアウトをやり直させると、
+/// NSSplitView が境目を新しい位置で描き直す（そのとき `resizeSubviewsWithOldSize` が同じ frame を置き直す）。
+@MainActor
+enum SplitDividerRefresh {
+    static func afterManualFrames(_ splitView: NSSplitView, inResize: Bool) {
+        splitView.needsDisplay = true
+        if !inResize { splitView.needsLayout = true }
+    }
+}
+
 /// 枠の見出し（開閉の三角・名前・右端のボタン）。見出しのどこを押しても開閉する。
 struct SidebarPaneHeader<Accessory: View>: View {
     let title: String
@@ -100,6 +111,8 @@ struct SidebarPaneHeader<Accessory: View>: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 8)
         .frame(height: SidebarPaneLayout.headerHeight)
+        // 開閉できる見出しだと分かるよう、少しだけ暗い帯にする。
+        .background(Color.black.opacity(0.12))
         .contentShape(Rectangle())
         .onTapGesture(perform: toggle)
         .accessibilityAddTraits(.isButton)
@@ -116,41 +129,47 @@ struct SidebarPaneStack: NSViewRepresentable {
     }
 
     let items: [Item]
-    /// 2.120 までの 2 分割で保存したフォルダツリーの高さ。一番上の枠の高さがまだ無いとき、
-    /// フォルダツリーがこの高さになるよう一番上の枠の高さを決めて保存する（一度だけ）。
-    var legacyFlexibleHeight: CGFloat?
 
     func makeNSView(context: Context) -> NSSplitView {
         let splitView = NSSplitView()
         splitView.isVertical = false
         splitView.dividerStyle = .thin
         splitView.delegate = context.coordinator
-        for item in items {
-            let host = NSHostingView(rootView: item.content)
-            // SwiftUI 側の大きさを制約にしない（枠の高さは自分で決める）。
-            host.sizingOptions = []
-            splitView.addArrangedSubview(host)
-        }
-        context.coordinator.legacyFlexibleHeight = legacyFlexibleHeight
+        Self.setHosts(items, in: splitView)
         context.coordinator.update(items.map(\.pane), in: splitView)
         return splitView
     }
 
     func updateNSView(_ splitView: NSSplitView, context: Context) {
-        for (index, item) in items.enumerated() where index < splitView.arrangedSubviews.count {
-            (splitView.arrangedSubviews[index] as? NSHostingView<AnyView>)?.rootView = item.content
+        if context.coordinator.paneIDs != items.map(\.pane.id) {
+            // 枠が増減した（例：Photos モードではコレクションを出さない）。
+            Self.setHosts(items, in: splitView)
+        } else {
+            for (index, item) in items.enumerated() {
+                (splitView.arrangedSubviews[index] as? NSHostingView<AnyView>)?.rootView = item.content
+            }
         }
         context.coordinator.update(items.map(\.pane), in: splitView)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    private static func setHosts(_ items: [Item], in splitView: NSSplitView) {
+        splitView.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for item in items {
+            let host = NSHostingView(rootView: item.content)
+            // SwiftUI 側の大きさを制約にしない（枠の高さは自分で決める）。
+            host.sizingOptions = []
+            splitView.addArrangedSubview(host)
+        }
+    }
+
     @MainActor
     final class Coordinator: NSObject, NSSplitViewDelegate {
         private let defaults: UserDefaults
         private var panes: [SidebarPaneLayout.Pane] = []
+        var paneIDs: [String] { panes.map(\.id) }
         private var heights: [CGFloat] = []
-        var legacyFlexibleHeight: CGFloat?
 
         init(defaults: UserDefaults = .standard) {
             self.defaults = defaults
@@ -158,22 +177,17 @@ struct SidebarPaneStack: NSViewRepresentable {
 
         static func heightKey(_ id: String) -> String { "SidebarPaneHeight.\(id)" }
 
-        /// 保存した高さを読む。`legacyKey`（2.120 までの `SidebarFolderTreeHeight`）は移行用。
-        static func savedHeight(_ id: String, legacyKey: String? = nil, defaults: UserDefaults = .standard) -> CGFloat? {
-            for key in [heightKey(id)] + (legacyKey.map { [$0] } ?? []) {
-                let value = defaults.double(forKey: key)
-                if value.isFinite, value > 0 { return CGFloat(value) }
-            }
-            return nil
+        static func savedHeight(_ id: String, defaults: UserDefaults = .standard) -> CGFloat? {
+            let value = defaults.double(forKey: heightKey(id))
+            return value.isFinite && value > 0 ? CGFloat(value) : nil
         }
 
         func update(_ newPanes: [SidebarPaneLayout.Pane], in splitView: NSSplitView) {
             // 境目のドラッグで決めた高さは、SwiftUI から来る値より新しいので残す。
-            panes = newPanes.enumerated().map { index, pane in
+            let kept = Dictionary(panes.map { ($0.id, $0.preferredHeight) }, uniquingKeysWith: { a, _ in a })
+            panes = newPanes.map { pane in
                 var pane = pane
-                if panes.indices.contains(index), panes[index].id == pane.id, let kept = panes[index].preferredHeight {
-                    pane.preferredHeight = kept
-                }
+                if let height = kept[pane.id] ?? nil { pane.preferredHeight = height }
                 return pane
             }
             layout(splitView)
@@ -183,10 +197,10 @@ struct SidebarPaneStack: NSViewRepresentable {
             max(0, splitView.bounds.height - splitView.dividerThickness * CGFloat(max(0, panes.count - 1)))
         }
 
-        func layout(_ splitView: NSSplitView) {
+        /// `inResize`：NSSplitView 自身のレイアウト中（`resizeSubviewsWithOldSize`）から呼ばれたとき true。
+        func layout(_ splitView: NSSplitView, inResize: Bool = false) {
             let views = splitView.arrangedSubviews
             guard views.count == panes.count, !panes.isEmpty else { return }
-            migrateLegacyHeight(available: available(splitView))
             heights = SidebarPaneLayout.heights(available: available(splitView), panes: panes)
             let bounds = splitView.bounds
             let divider = splitView.dividerThickness
@@ -198,23 +212,11 @@ struct SidebarPaneStack: NSViewRepresentable {
                 view.frame = NSRect(x: bounds.minX, y: y, width: bounds.width, height: height)
                 offset += height + divider
             }
-            splitView.needsDisplay = true
-        }
-
-        private func migrateLegacyHeight(available: CGFloat) {
-            guard let legacy = legacyFlexibleHeight, available > 0, panes[0].preferredHeight == nil else { return }
-            legacyFlexibleHeight = nil
-            let flex = SidebarPaneLayout.flexibleIndex(panes)
-            guard flex != 0 else { return }
-            let others = SidebarPaneLayout.heights(available: available, panes: panes).enumerated()
-                .filter { $0.offset != 0 && $0.offset != flex }.map(\.element).reduce(0, +)
-            let top = max(panes[0].minHeight, available - legacy - others)
-            panes[0].preferredHeight = top
-            defaults.set(Double(top), forKey: Self.heightKey(panes[0].id))
+            SplitDividerRefresh.afterManualFrames(splitView, inResize: inResize)
         }
 
         func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
-            layout(splitView)
+            layout(splitView, inResize: true)
         }
 
         /// 閉じた枠に接する境目は動かせない（ドラッグの印も出さない）。

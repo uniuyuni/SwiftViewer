@@ -132,10 +132,11 @@
 
 - デバイスの一覧と取り出し、詳細コピーのサイドバー、Finder での名前変更の追従（ブックマーク）、iCloud 同期。
 
-## 13. 実装との差（2.121）
+## 13. 実装との差（2.121、2.122 で更新）
 
-- Collections・Catalogs・Photos の開閉は SwiftUI 標準の `Section(isExpanded:)`。開閉の三角は macOS のサイドバーの標準どおり、見出しにマウスを乗せたときに出る。Favorites・Locations・History の枠の見出しは三角を常に出し、どこを押しても開閉する。開閉の状態はまとめて `UserDefaults` の `sidebarCollapsedPanes`。
-- 残りの高さを受け取るのは Locations（閉じていれば一番上の枠）。一番上の枠の高さは `SidebarPaneHeight.library` に保存し、無いときは 2.120 までの `SidebarFolderTreeHeight` から、フォルダツリーが前と同じ高さになるよう一度だけ決める。
+- 2.122 から Collections・Catalogs・Photos もそれぞれ独立した枠（中身は List、`SidebarListPane`）。6 つの枠すべてが同じ見出し（三角を常に出し、どこを押しても開閉、少し暗い帯）で開閉し、開いている枠どうしの境目で高さを変えられる。Collections の枠はカタログモードで Photos モードでないときだけ出す（枠が増減したら NSSplitView の中身を作り直す）。開閉の状態はまとめて `UserDefaults` の `sidebarCollapsedPanes`、高さは枠ごとに `SidebarPaneHeight.<id>`。
+- 残りの高さを受け取るのは Locations（閉じていれば一番上の枠）。2.121 の `SidebarPaneHeight.library` と 2.120 までの `SidebarFolderTreeHeight` からの移行は 2.122 でやめた（一番上の枠が変わったため。初回は既定の高さ）。
+- NSSplitView の子の frame を自分で動かしたあとは `needsLayout` を立てる。`needsDisplay` だけでは古い位置に境目の線が残る（プレビューの左右分割 `PersistentSplitView` も同じ）。
 - 閉じた枠の中のツリーは画面から外す（開き直すと作り直す。開いた状態・選択はモデルが持つので戻る）。
 - 行の間へのドロップは、ドラッグ元が許す操作（.link → .generic → .copy の順）で受ける。ツリーの行からのドラッグは .link を許さないため。
 - Favorites の見出しに「+」（今のフォルダを足す）、Locations は今の更新ボタン。History の見出しにはボタンを置かない（消すのは右クリックの「Clear History」。一押しで全部消えるボタンは置かない）。
