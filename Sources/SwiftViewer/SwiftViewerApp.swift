@@ -17,6 +17,10 @@ struct SwiftViewerApp: App {
         .windowResizability(.contentMinSize)
         .commands {
             SidebarCommands() // Enables View -> Toggle Sidebar
+
+            CommandGroup(after: .newItem) {
+                AddToFavoritesMenuButton()
+            }
             
             CommandMenu("View Options") {
                 InspectorToggleMenuButton()
@@ -80,6 +84,18 @@ struct InspectorToggleMenuButton: View {
         }
         .keyboardShortcut("i", modifiers: [])
         .disabled(toggleInspector == nil)
+    }
+}
+
+struct AddToFavoritesMenuButton: View {
+    @FocusedValue(\.addToFavorites) var addToFavorites
+
+    var body: some View {
+        Button("Add Current Folder to Favorites") {
+            addToFavorites?()
+        }
+        .keyboardShortcut("d", modifiers: .command)
+        .disabled(addToFavorites == nil)
     }
 }
 

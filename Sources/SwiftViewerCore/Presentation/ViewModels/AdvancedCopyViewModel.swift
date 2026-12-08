@@ -5,8 +5,17 @@ import SwiftUI
 
 @MainActor
 class AdvancedCopyViewModel: NSObject, ObservableObject {
-    @Published var sourceRootFolders: [FileItem] = []
-    @Published var destinationRootFolders: [FileItem] = []
+    @Published var sourceRootFolders: [FileItem] = [] {
+        didSet { sourceTree.setRoots(sourceRootFolders) }
+    }
+    @Published var destinationRootFolders: [FileItem] = [] {
+        didSet { destinationTree.setRoots(destinationRootFolders) }
+    }
+
+    /// コピー元・コピー先のフォルダツリー（メイン画面と同じ部品）。開いた状態はそれぞれ別のキーに保存する。
+    let sourceTree: FolderTreeModel
+    let destinationTree: FolderTreeModel
+    private var refreshObserver: NSObjectProtocol?
 
     @Published var selectedSourceFolder: URL? {
         didSet {
@@ -22,9 +31,10 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
             }
         }
     }
-    @Published var expandedSourceFolders: Set<URL> = []
     @Published var includeSubfolders: Bool = true {
         didSet {
+            // コピー元のツリーの件数に、下位フォルダを含めた件数も「12 (340)」のように出す。
+            sourceTree.includesSubfolderCounts = includeSubfolders
             if let url = selectedSourceFolder {
                 loadFiles(from: url)
             }
@@ -44,6 +54,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     /// コピーするファイル。読み込み直後は全件で、一覧のクリックで外していく。
     @Published var selectedFileIDs: Set<String> = [] {
         didSet {
+            updateDestinationChecks()
             // 一覧での操作以外（⌘A・フォルダ単位のチェック・読み込み直しなど）で変わったら、
             // それを確定済みとし、範囲選択の起点をカレントに合わせる（本体の一覧と同じ）。
             guard !isApplyingSelection else { return }
@@ -104,22 +115,43 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     @Published var selectedDestinationFolder: URL? {
         didSet {
             if let url = selectedDestinationFolder {
-                UserDefaults.standard.set(url.path, forKey: "advancedCopyDest")
+                UserDefaults.standard.set(url.path, forKey: Self.destinationDefaultsKey)
             }
             updatePreview()
         }
     }
-    @Published var expandedDestinationFolders: Set<URL> = []
+    /// 前回のコピー先。2.118 までは保存と読み出しのキーが食い違い（"advancedCopyDest" と
+    /// "advancedCopyDestination"）、前回のコピー先が戻らなかった。保存されている方に揃える。
+    static let destinationDefaultsKey = "advancedCopyDest"
 
     // View Settings
     @Published var thumbnailSize: CGFloat = 100.0
 
-    @Published var virtualFolders: [FileItem] = []
+    @Published var virtualFolders: [FileItem] = [] {
+        didSet {
+            destinationTree.setVirtualFolders(virtualFolders)
+            // 予定のフォルダ（日付フォルダ）が見えるよう、コピー先のフォルダを開いておく。
+            if !virtualFolders.isEmpty, let destination = selectedDestinationFolder {
+                destinationTree.reveal(destination, expandingTarget: true)
+            }
+        }
+    }
 
     // Maps a virtual folder URL to the set of source file IDs that would land in it.
     // Built from ALL source files (not just selected) so the destination preview stays
     // visible even when its files are unchecked via the folder-level checkbox.
-    @Published var virtualFolderFileMapping: [URL: Set<String>] = [:]
+    @Published var virtualFolderFileMapping: [URL: Set<String>] = [:] {
+        didSet { updateDestinationChecks() }
+    }
+
+    /// コピー先のツリーの日付フォルダに、チェック（1 件でもコピーするなら入）とコピーする数を出す。
+    private func updateDestinationChecks() {
+        let selected = selectedFileIDs
+        destinationTree.setAccessories(virtualFolderFileMapping.mapValues { ids in
+            let count = ids.intersection(selected).count
+            return FolderTreeModel.Accessory(isOn: count > 0, count: count)
+        })
+    }
 
     func isVirtualFolderEnabled(_ folder: FileItem) -> Bool {
         guard let fileIDs = virtualFolderFileMapping[folder.url.standardizedFileURL] else { return true }
@@ -342,9 +374,25 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     @Published var catalogs: [Catalog] = []
 
     /// `loadsFolders` が false なら、カタログとフォルダを読み込まない（テストで一覧だけを使うため）。
-    init(loadsFolders: Bool = true) {
+    init(loadsFolders: Bool = true, defaults: UserDefaults = .standard) {
+        sourceTree = FolderTreeModel(defaults: defaults, defaultsKey: "advancedCopyExpandedSourceFolders")
+        destinationTree = FolderTreeModel(defaults: defaults, defaultsKey: "advancedCopyExpandedDestinationFolders")
         super.init()
+        sourceTree.includesSubfolderCounts = includeSubfolders
+        // フォルダの作成・コピーの後（`.refreshFileSystem`）は、開いているノードを読み直す。
+        refreshObserver = NotificationCenter.default.addObserver(
+            forName: .refreshFileSystem, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sourceTree.reloadExpanded()
+                self?.destinationTree.reloadExpanded()
+            }
+        }
         if loadsFolders { refresh() }
+    }
+
+    deinit {
+        if let refreshObserver { NotificationCenter.default.removeObserver(refreshObserver) }
     }
 
     func refresh() {
@@ -371,20 +419,6 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
             } catch {
                 Logger.shared.log("Error fetching catalogs: \(error.localizedDescription)")
             }
-        }
-    }
-
-    private func saveExpandedFolders(_ folders: Set<URL>, key: String) {
-        let paths = folders.map { $0.path }
-        UserDefaults.standard.set(paths, forKey: key)
-    }
-
-    private func loadExpandedFolders() {
-        if let sourcePaths = UserDefaults.standard.stringArray(forKey: "expandedSourceFolders") {
-            expandedSourceFolders = Set(sourcePaths.map { URL(fileURLWithPath: $0) })
-        }
-        if let destPaths = UserDefaults.standard.stringArray(forKey: "expandedDestinationFolders") {
-            expandedDestinationFolders = Set(destPaths.map { URL(fileURLWithPath: $0) })
         }
     }
 
@@ -679,7 +713,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
             self.selectedSourceFolder = firstRoot.url
         }
 
-        if let lastDest = UserDefaults.standard.string(forKey: "advancedCopyDestination") {
+        if let lastDest = UserDefaults.standard.string(forKey: Self.destinationDefaultsKey) {
             Logger.shared.log("AdvancedCopyViewModel: Loading last destination: \(lastDest)")
             let url = URL(fileURLWithPath: lastDest)
             var isDir: ObjCBool = false
@@ -698,20 +732,12 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
             Logger.shared.log("AdvancedCopyViewModel: Loading last source: \(lastSource)")
         }
 
-        // Ensure destination path is expanded
+        // 選んでいるフォルダまで祖先を開き、行を選んで見える位置へ出す。
         if let dest = self.selectedDestinationFolder {
-            self.expandPath(to: dest, in: &self.expandedDestinationFolders)
+            destinationTree.reveal(dest, expandingTarget: !virtualFolders.isEmpty)
         }
         if let source = self.selectedSourceFolder {
-            self.expandPath(to: source, in: &self.expandedSourceFolders)
-        }
-    }
-
-    private func expandPath(to url: URL, in set: inout Set<URL>) {
-        var current = url
-        while current.pathComponents.count > 1 {
-            current = current.deletingLastPathComponent()
-            set.insert(current)
+            sourceTree.reveal(source)
         }
     }
 
@@ -967,11 +993,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     }
 
     private func refreshDestinationTree(at url: URL) {
-        // Notify SimpleFolderTreeView to refresh
-        // We can use a global notification or a specific one.
-        // Let's use the existing fileSystemRefreshID in MainViewModel if possible,
-        // but AdvancedCopyViewModel is separate.
-        // We'll post a notification that SimpleFolderTreeView listens to.
+        // 両方のフォルダツリー（とメイン画面）に、開いているノードを読み直させる。
         NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
 
         // Also, we should probably clear the "virtualFolders" if they now exist,

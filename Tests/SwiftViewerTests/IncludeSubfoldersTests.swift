@@ -34,6 +34,14 @@ final class IncludeSubfoldersTests: XCTestCase {
         }
     }
 
+    /// フォルダツリーの「(下位込みの件数)」：一覧と同じ数え方（画像・動画だけ、下位も）。たどる上限で止まる。
+    func testRecursiveFileCountMatchesRecursiveListingAndStopsAtLimit() {
+        let full = FileSystemService.shared.getRecursiveFileCount(at: folder)
+        XCTAssertEqual(full.count, 3)
+        XCTAssertTrue(full.isComplete)
+        XCTAssertFalse(FileSystemService.shared.getRecursiveFileCount(at: folder, entryLimit: 2).isComplete)
+    }
+
     func testViewModelListsSubfoldersOnlyWhenOptionIsOn() async throws {
         let model = MainViewModel(persistenceController: PersistenceController(inMemory: true), inMemory: true)
         let item = FileItem(url: folder, isDirectory: true)

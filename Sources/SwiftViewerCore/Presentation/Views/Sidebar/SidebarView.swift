@@ -5,9 +5,83 @@ struct SidebarView: View {
     @ObservedObject var viewModel: MainViewModel
 
     @State private var showCatalogManager = false
+    @State private var showPhotosImporter = false
+    @StateObject private var paneState = SidebarPaneState()
 
-    var body: some View {
-        let selectionBinding = Binding<FileItem?>(
+    private func pane(_ id: String, defaultHeight: CGFloat, isFlexible: Bool = false) -> SidebarPaneLayout.Pane {
+        SidebarPaneLayout.Pane(
+            id: id, minHeight: 72, preferredHeight: SidebarPaneStack.Coordinator.savedHeight(id),
+            defaultHeight: defaultHeight, isCollapsed: paneState.isCollapsed(id), isFlexible: isFlexible)
+    }
+
+    private func listPane<Accessory: View, Rows: View>(
+        _ id: String, title: String, @ViewBuilder accessory: () -> Accessory, @ViewBuilder rows: () -> Rows
+    ) -> AnyView {
+        AnyView(SidebarListPane(
+            title: title, isExpanded: !paneState.isCollapsed(id), toggle: { paneState.toggle(id) },
+            selection: selectionBinding, accessory: accessory, rows: rows))
+    }
+
+    private var paneItems: [SidebarPaneStack.Item] {
+        var items: [SidebarPaneStack.Item] = []
+        // Photos Library モードでは、カタログ未登録アイテムが混ざるため Collections を表示しない
+        if viewModel.appMode == .catalog && !viewModel.isPhotosMode {
+            items.append(.init(pane: pane("collections", defaultHeight: 120), content: listPane(
+                "collections", title: "Collections", accessory: { EmptyView() }) {
+                CollectionsSectionView(
+                    viewModel: viewModel, showCollectionRenameAlert: $showCollectionRenameAlert,
+                    collectionToRename: $collectionToRename, newCollectionName: $newCollectionName)
+            }))
+        }
+        items.append(.init(pane: pane("catalogs", defaultHeight: 200), content: AnyView(
+            listPane("catalogs", title: "Catalogs", accessory: { EmptyView() }) {
+                CatalogSection(
+                    viewModel: viewModel, showCatalogManager: $showCatalogManager,
+                    folderToRename: $folderToRename, newFolderName: $newFolderName,
+                    showRenameAlert: $showRenameAlert, showCatalogRenameAlert: $showCatalogRenameAlert,
+                    catalogToRename: $catalogToRename, newCatalogName: $newCatalogName)
+            }
+            .onDrop(of: [.folder], delegate: CatalogDropDelegate(viewModel: viewModel)))))
+        items.append(.init(pane: pane("photos", defaultHeight: 120), content: AnyView(
+            listPane("photos", title: "Photos Libraries", accessory: {
+                Button { showPhotosImporter = true } label: { Image(systemName: "plus") }
+                    .help("Add Photos Library")
+            }) {
+                ForEach(viewModel.photosLibraries) { library in
+                    PhotosLibraryNodeView(library: library, viewModel: viewModel)
+                }
+            }
+            .fileImporter(
+                isPresented: $showPhotosImporter, allowedContentTypes: [.package],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    // 長く使う参照なので、アクセスは開いたままにする（ブックマークの保存は未対応）。
+                    if let url = urls.first, url.startAccessingSecurityScopedResource() {
+                        viewModel.addPhotosLibrary(url: url)
+                    }
+                case .failure(let error):
+                    print("Failed to select Photos Library: \(error)")
+                }
+            })))
+        for kind in FolderTreePane.Kind.allCases {
+            let id = kind.rawValue
+            items.append(.init(
+                pane: pane(id, defaultHeight: kind == .locations ? 200 : 120, isFlexible: kind == .locations),
+                content: AnyView(FolderTreePane(
+                    kind: kind, viewModel: viewModel, appMode: viewModel.appMode,
+                    hasCurrentFolder: viewModel.currentFolder != nil,
+                    refreshID: viewModel.fileSystemRefreshID,
+                    isExpanded: !paneState.isCollapsed(id), toggle: { paneState.toggle(id) },
+                    isEmpty: kind == .favorites ? !viewModel.hasFavorites
+                        : kind == .history ? !viewModel.hasHistory : false))))
+        }
+        return items
+    }
+
+    private var selectionBinding: Binding<FileItem?> {
+        Binding<FileItem?>(
             get: { viewModel.currentFolder },
             set: { folder in
                 if let folder = folder {
@@ -17,32 +91,14 @@ struct SidebarView: View {
                 }
             }
         )
+    }
 
+    var body: some View {
         VStack(spacing: 0) {
-            // 上：コレクション・カタログ・Photos の List（選択は上だけで持つ）。
-            // 下：フォルダツリー（NSOutlineView。上の List の選択とは結びつけない）。
-            SidebarVerticalSplit(autosaveName: "SidebarFolderTreeHeight") {
-                SidebarListView(
-                    viewModel: viewModel,
-                    selection: selectionBinding,
-                    showCatalogManager: $showCatalogManager,
-                    folderToRename: $folderToRename,
-                    newFolderName: $newFolderName,
-                    showRenameAlert: $showRenameAlert,
-                    showCollectionRenameAlert: $showCollectionRenameAlert,
-                    collectionToRename: $collectionToRename,
-                    newCollectionName: $newCollectionName,
-                    showCatalogRenameAlert: $showCatalogRenameAlert,
-                    catalogToRename: $catalogToRename,
-                    newCatalogName: $newCatalogName
-                )
-            } bottom: {
-                FolderTreePane(
-                    viewModel: viewModel,
-                    appMode: viewModel.appMode,
-                    hasCurrentFolder: viewModel.currentFolder != nil,
-                    refreshID: viewModel.fileSystemRefreshID)
-            }
+            // 上から：コレクション・カタログ・Photos（それぞれ List）、よく使う項目、Locations のフォルダツリー、
+            // 履歴（NSOutlineView）。どの枠も同じ見出しで開閉し、開いている枠どうしの境目で高さを変えられる
+            // （docs/sidebar-favorites-history.md）。
+            SidebarPaneStack(items: paneItems)
             thumbnailStatusView
         }
         .sheet(isPresented: $showCatalogManager) {
@@ -200,8 +256,9 @@ struct CatalogSection: View {
     @Binding var catalogToRename: Catalog?
     @Binding var newCatalogName: String
 
+    /// 枠（`SidebarListPane`）の List の行。
     var body: some View {
-        Section("Catalogs") {
+        Group {
             Button("Manage Catalogs") {
                 showCatalogManager = true
             }
@@ -288,48 +345,6 @@ struct CatalogSection: View {
             }
             .padding(.leading)
             .disabled(viewModel.currentCatalog == nil || viewModel.isImporting)
-        }
-        .onDrop(of: [.folder], delegate: CatalogDropDelegate(viewModel: viewModel))
-    }
-}
-
-struct PhotosLibrarySection: View {
-    @ObservedObject var viewModel: MainViewModel
-    @State private var showFileImporter = false
-
-    var body: some View {
-        Section(
-            header: HStack {
-                Text("Photos Libraries")
-                Spacer()
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.plain)
-            }
-        ) {
-            ForEach(viewModel.photosLibraries) { library in
-                PhotosLibraryNodeView(library: library, viewModel: viewModel)
-            }
-        }
-        .fileImporter(
-            isPresented: $showFileImporter, allowedContentTypes: [.package],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first {
-                    // Request access to the folder
-                    guard url.startAccessingSecurityScopedResource() else { return }
-                    viewModel.addPhotosLibrary(url: url)
-                    // Note: We should stop accessing when done, but for a long-lived library reference,
-                    // we might need to persist bookmark data. For now, we keep it simple.
-                }
-            case .failure(let error):
-                print("Failed to select Photos Library: \(error)")
-            }
         }
     }
 }
@@ -521,8 +536,9 @@ struct CollectionsSectionView: View {
     @Binding var collectionToRename: Collection?
     @Binding var newCollectionName: String
 
+    /// 枠（`SidebarListPane`）の List の行。
     var body: some View {
-        Section("Collections") {
+        Group {
             ForEach(viewModel.collections) { collection in
                 let isSelected = viewModel.currentCollection?.id == collection.id
                 Button {
@@ -624,40 +640,24 @@ struct CollectionDropDelegate: DropDelegate {
     }
 }
 
-struct SidebarListView: View {
-    @ObservedObject var viewModel: MainViewModel
+/// サイドバーの List の枠（コレクション・カタログ・Photos）。フォルダツリーの枠と同じ見出しで開閉する。
+struct SidebarListPane<Accessory: View, Rows: View>: View {
+    let title: String
+    let isExpanded: Bool
+    let toggle: () -> Void
     @Binding var selection: FileItem?
-
-    @Binding var showCatalogManager: Bool
-    @Binding var folderToRename: URL?
-    @Binding var newFolderName: String
-    @Binding var showRenameAlert: Bool
-    @Binding var showCollectionRenameAlert: Bool
-    @Binding var collectionToRename: Collection?
-    @Binding var newCollectionName: String
-    @Binding var showCatalogRenameAlert: Bool
-    @Binding var catalogToRename: Catalog?
-    @Binding var newCatalogName: String
+    @ViewBuilder var accessory: Accessory
+    @ViewBuilder var rows: Rows
 
     var body: some View {
-        List(selection: $selection) {
-            // Photos Library モードでは、カタログ未登録アイテムが混ざるため Collections を表示しない
-            if viewModel.appMode == .catalog && !viewModel.isPhotosMode {
-                CollectionsSectionView(
-                    viewModel: viewModel, showCollectionRenameAlert: $showCollectionRenameAlert,
-                    collectionToRename: $collectionToRename, newCollectionName: $newCollectionName)
+        VStack(spacing: 0) {
+            SidebarPaneHeader(title: title, isExpanded: isExpanded, toggle: toggle) { accessory }
+            if isExpanded {
+                List(selection: $selection) { rows }
+                    .listStyle(.sidebar)
             }
-
-            CatalogSection(
-                viewModel: viewModel, showCatalogManager: $showCatalogManager,
-                folderToRename: $folderToRename, newFolderName: $newFolderName,
-                showRenameAlert: $showRenameAlert, showCatalogRenameAlert: $showCatalogRenameAlert,
-                catalogToRename: $catalogToRename, newCatalogName: $newCatalogName)
-
-            PhotosLibrarySection(viewModel: viewModel)
         }
-        .listStyle(.sidebar)
-        .frame(minWidth: 200)
+        .frame(minWidth: 200, maxHeight: .infinity, alignment: .top)
     }
 }
 

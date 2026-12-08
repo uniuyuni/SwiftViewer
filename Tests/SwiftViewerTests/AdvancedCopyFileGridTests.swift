@@ -135,26 +135,79 @@ final class AdvancedCopyFileGridTests: XCTestCase {
         }
     }
 
-    func testDestinationRowShowsFilesToCopyLeftOfCheckbox() throws {
-        let url = URL(fileURLWithPath: "/tmp/AdvCopyDest/2026-12-01").standardizedFileURL
-        let folder = FileItem(url: url, isDirectory: true, isAvailable: false)
-        let view = SimpleFolderTreeView(
-            rootFolders: [folder], selectedFolder: .constant(nil), expandedFolders: .constant([]),
-            virtualFolderEnabledStates: [url: true], virtualFolderCopyCounts: [url: 12],
-            onToggleVirtualFolder: { _ in })
-        let host = NSHostingView(rootView: view.frame(width: 300, height: 60))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60),
+    /// コピー先のツリー（メイン画面と同じ部品）：予定の日付フォルダを混ぜ、チェックの左にコピーする数を出す。
+    /// チェックを外すと、そのフォルダへ入るファイルがコピーから外れる。
+    func testDestinationTreeShowsPlannedFoldersWithChecksAndCounts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("AdvCopyDest-\(UUID())")
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("2026-12-01"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("Other"), withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let suite = "AdvCopyDestTree-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+
+        let model = AdvancedCopyViewModel(loadsFolders: false, defaults: defaults)
+        model.files = (0..<5).map { FileItem(url: root.appendingPathComponent("src/\($0).jpg"), isDirectory: false) }
+        model.selectedFileIDs = Set(model.files.map(\.id))
+        let existing = root.appendingPathComponent("2026-12-01").standardizedFileURL
+        let planned = root.appendingPathComponent("2026-12-02").standardizedFileURL
+        var conflict = FileItem(url: existing, isDirectory: true, isAvailable: true)
+        conflict.isConflict = true
+
+        let view = FolderTreeOutlineView(
+            model: model.destinationTree,
+            actions: FolderTreeActions(open: { _ in }, toggleAccessory: { model.toggleVirtualFolder($0) }),
+            isInSidebar: false)
+        let host = NSHostingView(rootView: view.frame(width: 320, height: 200))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
                               styleMask: [.titled], backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .aqua)
         window.isReleasedWhenClosed = false
         window.contentView = host
         window.orderFrontRegardless()
         addTeardownBlock { window.orderOut(nil); window.contentView = nil }
-        waitForLayoutToSettle(host)
-        if let path = ProcessInfo.processInfo.environment["ADVCOPY_ROW_SNAPSHOT"],
-           let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-            host.cacheDisplay(in: host.bounds, to: rep)
-            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+
+        // 日付の読み取り（実際の予定作り）は動かさず、予定はこのテストで与える。
+        model.organizeByDate = false
+        model.destinationRootFolders = [FileItem(url: root, isDirectory: true)]
+        model.selectedDestinationFolder = root
+        model.virtualFolderFileMapping = [existing: Set(model.files.prefix(2).map(\.id)),
+                                          planned: Set(model.files.suffix(3).map(\.id))]
+        model.virtualFolders = [conflict, FileItem(url: planned, isDirectory: true, isAvailable: false)]
+
+        func cells() -> [String: FolderCellView] {
+            let outline = find(NSOutlineView.self, in: host)
+            var result: [String: FolderCellView] = [:]
+            for row in 0..<(outline?.numberOfRows ?? 0) {
+                if let cell = outline?.view(atColumn: 0, row: row, makeIfNecessary: true) as? FolderCellView {
+                    result[cell.nameField.stringValue] = cell
+                }
+            }
+            return result
         }
+        let deadline = Date().addingTimeInterval(5)
+        while cells()["2026-12-02"] == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let shown = cells()
+        let plannedCell = try XCTUnwrap(shown["2026-12-02"], "コピー先を開いて予定のフォルダを出す")
+        let existingCell = try XCTUnwrap(shown["2026-12-01"])
+        XCTAssertFalse(plannedCell.checkbox.isHidden)
+        XCTAssertEqual(plannedCell.checkbox.state, .on)
+        XCTAssertEqual(plannedCell.countField.stringValue, "3")
+        XCTAssertEqual(existingCell.countField.stringValue, "2")
+        XCTAssertEqual(existingCell.nameField.textColor, .systemRed, "既にあるフォルダは赤")
+
+        if let path = ProcessInfo.processInfo.environment["ADVCOPY_ROW_SNAPSHOT"],
+           let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber),
+                                               [.boundsIgnoreFraming]) {
+            try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: path))
+        }
+        plannedCell.checkbox.performClick(nil)
+        XCTAssertEqual(model.selectedFileIDs, Set(model.files.prefix(2).map(\.id)), "そのフォルダへ入るファイルを外す")
+        XCTAssertEqual(plannedCell.checkbox.state, .off)
+        XCTAssertEqual(plannedCell.countField.stringValue, "0")
     }
 }

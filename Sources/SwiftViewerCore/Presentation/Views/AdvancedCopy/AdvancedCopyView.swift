@@ -110,7 +110,10 @@ public struct AdvancedCopyView: View {
             }
             .padding(.horizontal, 8)
             .padding(.top, 8)
-            SimpleFolderTreeView(rootFolders: viewModel.sourceRootFolders, selectedFolder: $viewModel.selectedSourceFolder, expandedFolders: $viewModel.expandedSourceFolders, viewModel: viewModel)
+            // メイン画面と同じフォルダツリー。行を押すとコピー元にする。
+            FolderTreeOutlineView(
+                model: viewModel.sourceTree, actions: treeActions { viewModel.selectedSourceFolder = $0 },
+                isInSidebar: false)
         }
     }
     
@@ -171,14 +174,14 @@ public struct AdvancedCopyView: View {
         .frame(height: 22)
     }
 
-    private var virtualFolderEnabledStates: [URL: Bool] {
-        viewModel.virtualFolderFileMapping.mapValues { !$0.isDisjoint(with: viewModel.selectedFileIDs) }
-    }
-
-    /// コピー先の日付フォルダごとに、そこへコピーする（選択中の）ファイル数。
-    private var virtualFolderCopyCounts: [URL: Int] {
-        let selected = viewModel.selectedFileIDs
-        return viewModel.virtualFolderFileMapping.mapValues { $0.intersection(selected).count }
+    /// 詳細コピーのツリーの操作：行を押すと選び、右クリックは「New Folder...」だけ（従来どおり）。
+    /// 行のドラッグ・ドロップはしない。コピー先の日付フォルダのチェックで、そこへ入るファイルをまとめて外す／戻す。
+    private func treeActions(select: @escaping (URL) -> Void) -> FolderTreeActions {
+        let viewModel = viewModel
+        return FolderTreeActions(
+            open: { select($0.url) },
+            createFolder: { viewModel.createFolder(at: $0, name: $1) },
+            toggleAccessory: { viewModel.toggleVirtualFolder($0) })
     }
 
     private var rightPane: some View {
@@ -197,17 +200,10 @@ public struct AdvancedCopyView: View {
                 .padding(.bottom, 4)
             }
             
-            SimpleFolderTreeView(
-                rootFolders: viewModel.destinationRootFolders,
-                selectedFolder: $viewModel.selectedDestinationFolder,
-                expandedFolders: $viewModel.expandedDestinationFolders,
-                virtualFolders: viewModel.virtualFolders,
-                isLoading: viewModel.isLoading,
-                viewModel: viewModel,
-                virtualFolderEnabledStates: virtualFolderEnabledStates,
-                virtualFolderCopyCounts: virtualFolderCopyCounts,
-                onToggleVirtualFolder: { viewModel.toggleVirtualFolder($0) }
-            )
+            // 予定の日付フォルダ（まだ無いものは灰色、既にあるものは赤）を混ぜて出し、チェックとコピーする数を付ける。
+            FolderTreeOutlineView(
+                model: viewModel.destinationTree, actions: treeActions { viewModel.selectedDestinationFolder = $0 },
+                isInSidebar: false)
             
             Divider()
             

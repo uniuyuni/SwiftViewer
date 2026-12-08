@@ -60,10 +60,15 @@ final class FolderRowView: NSTableRowView {
 }
 
 final class FolderCellView: NSTableCellView {
+    /// 名前の色分け。予定のフォルダ（詳細コピーのコピー先）は、まだ無いものを灰色、既にあるものを赤で出す。
+    enum Style { case normal, placeholder, planned, conflict }
+
     private let iconView = NSImageView()
-    private let nameField = NSTextField(labelWithString: "")
-    private let countField = NSTextField(labelWithString: "")
-    private var isPlaceholder = false
+    let nameField = NSTextField(labelWithString: "")
+    let countField = NSTextField(labelWithString: "")
+    let checkbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private var style = Style.normal
+    private var onToggle: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -80,8 +85,15 @@ final class FolderCellView: NSTableCellView {
         countField.setContentCompressionResistancePriority(.required, for: .horizontal)
         countField.setContentHuggingPriority(.required, for: .horizontal)
         nameField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        checkbox.controlSize = .small
+        checkbox.target = self
+        checkbox.action = #selector(toggled(_:))
+        checkbox.toolTip = "Include this folder's files in the copy"
+        checkbox.setContentCompressionResistancePriority(.required, for: .horizontal)
+        checkbox.setContentHuggingPriority(.required, for: .horizontal)
+        checkbox.isHidden = true
 
-        for view in [iconView, nameField, countField] {
+        for view in [iconView, nameField, countField, checkbox] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -94,25 +106,49 @@ final class FolderCellView: NSTableCellView {
             nameField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
             nameField.centerYAnchor.constraint(equalTo: centerYAnchor),
             countField.leadingAnchor.constraint(greaterThanOrEqualTo: nameField.trailingAnchor, constant: 4),
-            countField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             countField.centerYAnchor.constraint(equalTo: centerYAnchor),
+            checkbox.leadingAnchor.constraint(equalTo: countField.trailingAnchor, constant: 4),
+            checkbox.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+        countTrailing = countField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
+        checkboxTrailing = checkbox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+        countTrailing.isActive = true
     }
+
+    private var countTrailing: NSLayoutConstraint!
+    private var checkboxTrailing: NSLayoutConstraint!
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func configure(name: String, count: Int?, isPlaceholder: Bool) {
-        self.isPlaceholder = isPlaceholder
+    /// `accessory` があれば、件数の代わりにチェックとその左の件数（コピーする数）を出す。
+    func configure(name: String, countText: String?, style: Style,
+                   accessory: FolderTreeModel.Accessory? = nil, onToggle: (() -> Void)? = nil) {
+        self.style = style
         nameField.stringValue = name
-        iconView.isHidden = isPlaceholder
-        setCount(count)
+        iconView.isHidden = style == .placeholder
+        setCount(countText, accessory: accessory)
+        self.onToggle = onToggle
         applyColors()
     }
 
-    func setCount(_ count: Int?) {
-        countField.stringValue = count.map(String.init) ?? ""
+    func setCount(_ countText: String?, accessory: FolderTreeModel.Accessory?) {
+        let showsCheckbox = accessory != nil
+        countField.stringValue = accessory.map { "\($0.count)" } ?? countText ?? ""
+        countField.toolTip = accessory != nil ? "Files to copy into this folder" : nil
+        checkbox.isHidden = !showsCheckbox
+        checkbox.state = accessory?.isOn == true ? .on : .off
+        // 先に外してから付ける（両方が同時に有効だと制約が食い違う）。
+        if showsCheckbox {
+            countTrailing.isActive = false
+            checkboxTrailing.isActive = true
+        } else {
+            checkboxTrailing.isActive = false
+            countTrailing.isActive = true
+        }
     }
+
+    @objc private func toggled(_ sender: NSButton) { onToggle?() }
 
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet { applyColors() }
@@ -122,9 +158,13 @@ final class FolderCellView: NSTableCellView {
         let emphasized = backgroundStyle == .emphasized
         iconView.contentTintColor = emphasized ? .alternateSelectedControlTextColor : .controlAccentColor
         countField.textColor = emphasized ? .alternateSelectedControlTextColor : .secondaryLabelColor
-        nameField.textColor = isPlaceholder
-            ? (emphasized ? .alternateSelectedControlTextColor : .secondaryLabelColor)
-            : (emphasized ? .alternateSelectedControlTextColor : .labelColor)
+        if style == .planned { iconView.contentTintColor = .tertiaryLabelColor }
+        switch style {
+        case _ where emphasized: nameField.textColor = .alternateSelectedControlTextColor
+        case .normal: nameField.textColor = .labelColor
+        case .placeholder, .planned: nameField.textColor = .secondaryLabelColor
+        case .conflict: nameField.textColor = .systemRed
+        }
     }
 }
 
@@ -178,29 +218,82 @@ final class FolderOutlineView: NSOutlineView {
 
 // MARK: - SwiftUI
 
-/// サイドバー下側のフォルダツリー。自分の `NSScrollView` に `NSOutlineView` を持つ。
-struct FolderTreeOutlineView: NSViewRepresentable {
-    let viewModel: MainViewModel
-    let appMode: MainViewModel.AppMode
-    let hasCurrentFolder: Bool
-    let refreshID: UUID
+/// フォルダツリーを使う画面ごとの操作。nil の操作は右クリックのメニューに出さない。
+@MainActor
+struct FolderTreeActions {
+    /// 行を押した（そのフォルダを開く・選ぶ）。
+    var open: (FileItem) -> Void
+    var rename: ((URL, String) -> Void)?
+    var createFolder: ((URL, String) -> Void)?
+    var moveToTrash: ((URL) -> Void)?
+    /// 行のドラッグとドロップ（メイン画面）。nil なら行をドラッグできず、ドロップも受けない。
+    var dragAndDrop: FolderTreeDragAndDrop?
+    /// 行のチェック（`FolderTreeModel.setAccessories`）を押した。
+    var toggleAccessory: ((FileItem) -> Void)?
+    /// 根の行と行の間にフォルダを落とした（よく使う項目への追加・並べ替え）。Int は落とした位置。
+    /// nil なら行の間には落とせない（いつも押さえている行へのドロップになる）。
+    var insertRoots: (([URL], Int) -> Void)?
+    /// 右クリックのメニューに足す項目（よく使う項目への追加・削除など）。Bool はその行が根かどうか。
+    var extraMenuItems: ((FileItem, Bool) -> [FolderTreeMenuItem])?
+}
 
-    func makeCoordinator() -> Coordinator { Coordinator(viewModel: viewModel, refreshID: refreshID) }
+/// 右クリックのメニューに足す 1 項目。
+@MainActor
+struct FolderTreeMenuItem {
+    var title: String
+    var perform: () -> Void
+}
+
+/// 根の行と行の間へのドロップ（よく使う項目への追加・並べ替え）を受けるかどうか。
+/// 受けるのは、操作があり、根の段の「間」（行の下の空いた場所を含む）で、落とすものが全部フォルダのときだけ。
+/// NSOutlineView は根の行の上なら、その行を落とし先として出すので、根の段（親が nil）なら行の間か空いた場所。
+enum FolderTreeRootInsertion {
+    static func accepts(canInsert: Bool, proposedParentIsRoot: Bool, sources: [URL]) -> Bool {
+        guard canInsert, proposedParentIsRoot, !sources.isEmpty else { return false }
+        return sources.allSatisfy { url in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+    }
+}
+
+@MainActor
+struct FolderTreeDragAndDrop {
+    /// グリッドで選んでいるファイル（選択の 1 件をドラッグしたら選択全体を運ぶ）。
+    var selectedFiles: () -> [FileItem]
+    var copy: ([FileItem], URL) -> Void
+    var move: ([FileItem], URL) -> Void
+}
+
+/// フォルダツリー（メイン画面のサイドバー下側、詳細コピーのコピー元・コピー先）。
+/// 自分の `NSScrollView` に `NSOutlineView` を持つ。
+struct FolderTreeOutlineView: NSViewRepresentable {
+    let model: FolderTreeModel
+    let actions: FolderTreeActions
+    /// 変わったら開いているノードをすべて読み直す。
+    var refreshID: UUID?
+    /// true の間は選択を外す（メイン画面でカタログ・Photos・コレクションを見ているときなど）。
+    var clearsSelection = false
+    /// サイドバー（すりガラスの背景）の中に置くとき true。source list の見た目は、背景のすりガラスと
+    /// 合わせて文字色を混ぜるので、普通の背景（詳細コピー）に置くと名前もアイコンも灰色にくすむ（2.119）。
+    var isInSidebar = true
+
+    func makeCoordinator() -> Coordinator { Coordinator(model: model, actions: actions, refreshID: refreshID, isInSidebar: isInSidebar) }
 
     func makeNSView(context: Context) -> NSScrollView {
         context.coordinator.makeScrollView()
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        context.coordinator.update(appMode: appMode, hasCurrentFolder: hasCurrentFolder, refreshID: refreshID)
+        context.coordinator.update(actions: actions, refreshID: refreshID, clearsSelection: clearsSelection)
     }
 
     @MainActor
     final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
-        private let viewModel: MainViewModel
+        private var actions: FolderTreeActions
         private let model: FolderTreeModel
         private var outline: FolderOutlineView!
-        private var lastRefreshID: UUID
+        private var lastRefreshID: UUID?
         /// プログラムからの変更中は、選択・閉じる通知をユーザー操作として扱わない。
         private var applying = 0
 
@@ -209,9 +302,12 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         private var springNode: FolderNode?
         private var springTimer: Timer?
 
-        init(viewModel: MainViewModel, refreshID: UUID) {
-            self.viewModel = viewModel
-            self.model = viewModel.folderTree
+        private let isInSidebar: Bool
+
+        init(model: FolderTreeModel, actions: FolderTreeActions, refreshID: UUID?, isInSidebar: Bool) {
+            self.isInSidebar = isInSidebar
+            self.model = model
+            self.actions = actions
             self.lastRefreshID = refreshID
             super.init()
         }
@@ -224,7 +320,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             outline.addTableColumn(column)
             outline.outlineTableColumn = column
             outline.headerView = nil
-            outline.style = .sourceList
+            outline.style = isInSidebar ? .sourceList : .plain
             outline.rowHeight = FolderTreeMetrics.rowHeight
             outline.indentationPerLevel = FolderTreeMetrics.indentation
             outline.allowsMultipleSelection = false
@@ -236,9 +332,11 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             outline.target = self
             outline.action = #selector(clicked(_:))
             outline.doubleAction = #selector(doubleClicked(_:))
-            outline.registerForDraggedTypes([.fileURL])
-            outline.setDraggingSourceOperationMask([.copy, .move, .generic], forLocal: true)
-            outline.setDraggingSourceOperationMask([.copy, .move], forLocal: false)
+            if actions.dragAndDrop != nil || actions.insertRoots != nil {
+                outline.registerForDraggedTypes([.fileURL])
+                outline.setDraggingSourceOperationMask([.copy, .move, .generic], forLocal: true)
+                outline.setDraggingSourceOperationMask([.copy, .move], forLocal: false)
+            }
             outline.draggingDestinationFeedbackStyle = .none
             outline.menuProvider = { [weak self] node in self?.makeMenu(for: node) }
             outline.onDragLeft = { [weak self] in self?.cancelSpringLoading() }
@@ -258,13 +356,13 @@ struct FolderTreeOutlineView: NSViewRepresentable {
 
         // MARK: SwiftUI からの更新（軽くする：値が変わったときだけ動く）
 
-        func update(appMode: MainViewModel.AppMode, hasCurrentFolder: Bool, refreshID: UUID) {
+        func update(actions: FolderTreeActions, refreshID: UUID?, clearsSelection: Bool) {
+            self.actions = actions
             if refreshID != lastRefreshID {
                 lastRefreshID = refreshID
                 model.reloadExpanded()
             }
-            // カタログ・Photos・コレクションのとき、今のフォルダが無いときは選択を外す。
-            if appMode != .folders || !hasCurrentFolder { model.clearSelection() }
+            if clearsSelection { model.clearSelection() }
         }
 
         // MARK: モデルの変化
@@ -315,13 +413,21 @@ struct FolderTreeOutlineView: NSViewRepresentable {
                     }
                 }
             case let .fileCount(path):
-                let visible = outline.rows(in: outline.visibleRect)
-                for row in visible.location..<NSMaxRange(visible) {
-                    guard let node = outline.item(atRow: row) as? FolderNode, node.url.path == path,
-                          let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? FolderCellView
-                    else { continue }
-                    cell.setCount(model.fileCount(for: node))
-                }
+                refreshVisibleRows { $0.url.path == path }
+            case .refreshVisibleRows:
+                refreshVisibleRows { _ in true }
+            }
+        }
+
+        /// 表示中の行の件数・チェックを書き直す（足りない件数は数え始める）。
+        private func refreshVisibleRows(where matches: (FolderNode) -> Bool) {
+            let visible = outline.rows(in: outline.visibleRect)
+            for row in visible.location..<NSMaxRange(visible) {
+                guard let node = outline.item(atRow: row) as? FolderNode, !node.isPlaceholder, matches(node),
+                      let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? FolderCellView
+                else { continue }
+                cell.setCount(model.countText(for: node), accessory: model.accessory(for: node))
+                model.requestCounts(for: node)
             }
         }
 
@@ -370,13 +476,18 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             guard let node = item as? FolderNode else { return nil }
             let cell = outlineView.makeView(withIdentifier: .folderCell, owner: nil) as? FolderCellView ?? FolderCellView()
             if node.isPlaceholder {
-                cell.configure(name: "Loading…", count: nil, isPlaceholder: true)
-            } else {
-                // 表示される行だけ枚数を数える（結果が来たら `.fileCount` で書き換える）。
-                let count = model.fileCount(for: node)
-                cell.configure(name: node.name, count: count, isPlaceholder: false)
-                if count == nil { model.requestFileCount(for: node) }
+                cell.configure(name: "Loading…", countText: nil, style: .placeholder)
+                return cell
             }
+            let style: FolderCellView.Style = !node.item.isAvailable ? .planned
+                : node.item.isConflict ? .conflict : .normal
+            let toggle = actions.toggleAccessory
+            let item = node.item
+            cell.configure(
+                name: node.name, countText: model.countText(for: node), style: style,
+                accessory: model.accessory(for: node), onToggle: toggle.map { action in { action(item) } })
+            // 表示される行だけ枚数を数える（結果が来たら `.fileCount` で書き換える）。
+            model.requestCounts(for: node)
             return cell
         }
 
@@ -394,7 +505,8 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         }
 
         func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-            !((item as? FolderNode)?.isPlaceholder ?? true)
+            guard let node = item as? FolderNode else { return false }
+            return !node.isPlaceholder && node.item.isAvailable
         }
 
         /// 行のクリックで開く。押した時点の選択の変化では開かない（行をドラッグしたときにフォルダを開かないため）。
@@ -402,9 +514,10 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         @objc private func clicked(_ sender: Any?) {
             if let event = NSApp.currentEvent, outline.isOnDisclosure(event) { return }
             let row = outline.clickedRow
-            guard row >= 0, let node = outline.item(atRow: row) as? FolderNode, !node.isPlaceholder else { return }
+            guard row >= 0, let node = outline.item(atRow: row) as? FolderNode, !node.isPlaceholder,
+                  node.item.isAvailable else { return }
             model.userSelected(node)
-            viewModel.openFolder(node.item)
+            actions.open(node.item)
         }
 
         func outlineViewItemDidExpand(_ notification: Notification) {
@@ -432,7 +545,8 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         // MARK: ドラッグ元
 
         func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-            guard let node = item as? FolderNode, !node.isPlaceholder else { return nil }
+            guard actions.dragAndDrop != nil, let node = item as? FolderNode, !node.isPlaceholder,
+                  node.item.isAvailable else { return nil }
             return node.url as NSURL
         }
 
@@ -460,7 +574,22 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             _ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo,
             proposedItem item: Any?, proposedChildIndex index: Int
         ) -> NSDragOperation {
-            guard let target = dropTarget(for: info), let operation = dropOperation(for: info, target: target),
+            // 根の行と行の間（または空の場所）にフォルダを落とす：よく使う項目への追加・並べ替え。
+            if FolderTreeRootInsertion.accepts(
+                canInsert: actions.insertRoots != nil, proposedParentIsRoot: item == nil,
+                sources: dropSourceURLs(for: info)) {
+                cancelSpringLoading()
+                outlineView.draggingDestinationFeedbackStyle = .gap
+                // 行の下の空いた場所（index が -1）は末尾へ。
+                let position = index == NSOutlineViewDropOnItemIndex ? model.roots.count : index
+                outlineView.setDropItem(nil, dropChildIndex: position)
+                // ドラッグ元が許す操作で返す（ツリーの行からのドラッグは .link を許さない）。
+                let mask = info.draggingSourceOperationMask
+                return [NSDragOperation.link, .generic, .copy].first { mask.contains($0) } ?? []
+            }
+            outlineView.draggingDestinationFeedbackStyle = .none
+            guard actions.dragAndDrop != nil, let target = dropTarget(for: info),
+                  let operation = dropOperation(for: info, target: target),
                   operation != .forbidden else {
                 cancelSpringLoading()
                 return []
@@ -478,17 +607,25 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             defer {
                 cancelSpringLoading()
                 DragState.shared.clear()
+                outlineView.draggingDestinationFeedbackStyle = .none
             }
-            guard let target = item as? FolderNode, !target.isPlaceholder,
+            if item == nil, let insert = actions.insertRoots {
+                let sources = dropSourceURLs(for: info)
+                guard FolderTreeRootInsertion.accepts(
+                    canInsert: true, proposedParentIsRoot: true, sources: sources) else { return false }
+                insert(sources, index == NSOutlineViewDropOnItemIndex ? model.roots.count : index)
+                return true
+            }
+            guard let dragAndDrop = actions.dragAndDrop, let target = item as? FolderNode, !target.isPlaceholder,
                   let operation = dropOperation(for: info, target: target), operation != .forbidden else { return false }
             let items = dropItems(for: info)
             guard !items.isEmpty else { return false }
             let destination = target.url
             // 確認のダイアログは、ドラッグが終わってから出す（`AfterDragEnds` の説明を参照）。
-            AfterDragEnds.run { [viewModel] in
+            AfterDragEnds.run {
                 switch operation {
-                case .copy: viewModel.requestCopyFiles(items, to: destination)
-                case .move: viewModel.requestMoveFiles(items, to: destination)
+                case .copy: dragAndDrop.copy(items, destination)
+                case .move: dragAndDrop.move(items, destination)
                 case .forbidden: break
                 }
             }
@@ -498,7 +635,8 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         private func dropTarget(for info: NSDraggingInfo) -> FolderNode? {
             let point = outline.convert(info.draggingLocation, from: nil)
             let row = outline.row(at: point)
-            guard row >= 0, let node = outline.item(atRow: row) as? FolderNode, !node.isPlaceholder else { return nil }
+            guard row >= 0, let node = outline.item(atRow: row) as? FolderNode, !node.isPlaceholder,
+                  node.item.isAvailable else { return nil }
             return node
         }
 
@@ -506,7 +644,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         private func dropSourceURLs(for info: NSDraggingInfo) -> [URL] {
             if DragState.shared.isValid, let dragged = DragState.shared.currentDragSource {
                 return FolderDropOperation.internalSources(
-                    dragged: dragged, selected: viewModel.selectedFiles.map(\.url))
+                    dragged: dragged, selected: (actions.dragAndDrop?.selectedFiles() ?? []).map(\.url))
             }
             let urls = info.draggingPasteboard.readObjects(
                 forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
@@ -515,8 +653,8 @@ struct FolderTreeOutlineView: NSViewRepresentable {
 
         private func dropItems(for info: NSDraggingInfo) -> [FileItem] {
             if DragState.shared.isValid, let dragged = DragState.shared.currentDragSource {
-                let selected = viewModel.selectedFiles
-                if selected.contains(where: { $0.url == dragged }) { return Array(selected) }
+                let selected = actions.dragAndDrop?.selectedFiles() ?? []
+                if selected.contains(where: { $0.url == dragged }) { return selected }
                 return [fileItem(for: dragged)]
             }
             return dropSourceURLs(for: info).map(fileItem(for:))
@@ -584,19 +722,42 @@ struct FolderTreeOutlineView: NSViewRepresentable {
 
         // MARK: 右クリックのメニュー
 
-        private func makeMenu(for node: FolderNode) -> NSMenu {
+        private func makeMenu(for node: FolderNode) -> NSMenu? {
             let menu = NSMenu()
+            let extras = actions.extraMenuItems?(node.item, node.parent == nil) ?? []
+            for extra in extras {
+                let item = NSMenuItem(title: extra.title, action: #selector(performExtra(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = ExtraAction(extra.perform)
+                menu.addItem(item)
+            }
+            // 消えたフォルダ（よく使う項目・履歴）は足した項目だけ。
+            guard node.item.isAvailable else { return menu.items.isEmpty ? nil : menu }
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
             func add(_ title: String, _ action: Selector) {
                 let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
                 item.target = self
                 item.representedObject = node
                 menu.addItem(item)
             }
-            add("Rename", #selector(renameFolder(_:)))
-            add("New Folder...", #selector(newFolder(_:)))
-            menu.addItem(.separator())
-            add("Move to Trash", #selector(moveToTrash(_:)))
-            return menu
+            if actions.rename != nil { add("Rename", #selector(renameFolder(_:))) }
+            if actions.createFolder != nil { add("New Folder...", #selector(newFolder(_:))) }
+            if actions.moveToTrash != nil {
+                if !menu.items.isEmpty { menu.addItem(.separator()) }
+                add("Move to Trash", #selector(moveToTrash(_:)))
+            }
+            return menu.items.isEmpty ? nil : menu
+        }
+
+        private final class ExtraAction {
+            let perform: () -> Void
+            init(_ perform: @escaping () -> Void) { self.perform = perform }
+        }
+
+        @objc private func performExtra(_ sender: NSMenuItem) {
+            guard let action = sender.representedObject as? ExtraAction else { return }
+            // メニューが閉じてから動かす（根の作り直しでメニューの行が消えるため）。
+            DispatchQueue.main.async { action.perform() }
         }
 
         @objc private func renameFolder(_ sender: NSMenuItem) {
@@ -604,20 +765,21 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             let url = node.url
             let name = node.name
             // メニューが閉じてからダイアログを出す。
-            DispatchQueue.main.async { [viewModel] in
+            guard let rename = actions.rename else { return }
+            DispatchQueue.main.async {
                 if let newName = TextInputAlert.run(title: "Rename Folder", text: name, confirmTitle: "Rename") {
-                    viewModel.renameFolder(url: url, newName: newName)
+                    rename(url, newName)
                 }
             }
         }
 
         @objc private func newFolder(_ sender: NSMenuItem) {
-            guard let node = sender.representedObject as? FolderNode else { return }
+            guard let node = sender.representedObject as? FolderNode, let create = actions.createFolder else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       let name = TextInputAlert.run(
                         title: "New Folder", placeholder: "Folder Name", confirmTitle: "Create") else { return }
-                self.viewModel.createFolder(at: node.url, name: name)
+                create(node.url, name)
                 // 作ったフォルダが見えるよう、そのフォルダを開いて読み直す。
                 self.model.expandedFolders.insert(node.url.path)
                 if self.model.isExpandable(node), !self.outline.isItemExpanded(node) { self.outline.expandItem(node) }
@@ -626,9 +788,9 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         }
 
         @objc private func moveToTrash(_ sender: NSMenuItem) {
-            guard let node = sender.representedObject as? FolderNode else { return }
+            guard let node = sender.representedObject as? FolderNode, let trash = actions.moveToTrash else { return }
             let url = node.url
-            DispatchQueue.main.async { [viewModel] in
+            DispatchQueue.main.async {
                 let alert = NSAlert()
                 alert.messageText = "Move to Trash"
                 alert.informativeText = "Move '\(url.lastPathComponent)' to the Trash?"
@@ -636,39 +798,111 @@ struct FolderTreeOutlineView: NSViewRepresentable {
                 alert.addButton(withTitle: "Cancel")
                 alert.alertStyle = .warning
                 if alert.runModal() == .alertFirstButtonReturn {
-                    viewModel.moveFolderToTrash(url)
+                    trash(url)
                 }
             }
         }
     }
 }
 
-/// サイドバー下側の「Locations」見出し（更新ボタン）とフォルダツリー。
+/// サイドバーのフォルダの枠（よく使う項目・Locations・履歴）。見出しで開閉し、中身はフォルダツリー。
 struct FolderTreePane: View {
+    enum Kind: String, CaseIterable {
+        case favorites, locations, history
+
+        var title: String {
+            switch self {
+            case .favorites: "Favorites"
+            case .locations: "Locations"
+            case .history: "History"
+            }
+        }
+    }
+
+    let kind: Kind
     let viewModel: MainViewModel
     let appMode: MainViewModel.AppMode
     let hasCurrentFolder: Bool
     let refreshID: UUID
+    let isExpanded: Bool
+    let toggle: () -> Void
+    /// よく使う項目が空か（空なら「ここへドラッグ」と出す）。
+    var isEmpty = false
+
+    private var model: FolderTreeModel {
+        switch kind {
+        case .favorites: viewModel.favoritesTree
+        case .locations: viewModel.folderTree
+        case .history: viewModel.historyTree
+        }
+    }
+
+    private var actions: FolderTreeActions {
+        let viewModel = viewModel
+        let store = viewModel.sidebarStore
+        let kind = kind
+        return FolderTreeActions(
+            open: { viewModel.openFolder($0) },
+            rename: { viewModel.renameFolder(url: $0, newName: $1) },
+            createFolder: { viewModel.createFolder(at: $0, name: $1) },
+            moveToTrash: { viewModel.moveFolderToTrash($0) },
+            dragAndDrop: FolderTreeDragAndDrop(
+                selectedFiles: { Array(viewModel.selectedFiles) },
+                copy: { viewModel.requestCopyFiles($0, to: $1) },
+                move: { viewModel.requestMoveFiles($0, to: $1) }),
+            insertRoots: kind == .favorites ? { store.insertFavorites($0, at: $1) } : nil,
+            extraMenuItems: { item, isRoot in
+                var items: [FolderTreeMenuItem] = []
+                if kind == .favorites, isRoot {
+                    items.append(FolderTreeMenuItem(title: "Remove from Favorites") { store.removeFavorite(item.url) })
+                } else if item.isAvailable, !store.isFavorite(item.url) {
+                    items.append(FolderTreeMenuItem(title: "Add to Favorites") { store.insertFavorites([item.url]) })
+                }
+                if kind == .history, isRoot {
+                    items.append(FolderTreeMenuItem(title: "Remove from History") { store.removeHistory(item.url) })
+                    items.append(FolderTreeMenuItem(title: "Clear History") { store.clearHistory() })
+                }
+                return items
+            })
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Locations")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    Task { await viewModel.loadRootFolders() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
+            SidebarPaneHeader(title: kind.title, isExpanded: isExpanded, toggle: toggle) {
+                switch kind {
+                case .favorites:
+                    Button {
+                        viewModel.addCurrentFolderToFavorites()
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .help("Add Current Folder to Favorites (⌘D)")
+                    .disabled(appMode != .folders || !hasCurrentFolder)
+                case .locations:
+                    Button {
+                        Task { await viewModel.loadRootFolders() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .help("Refresh Devices")
+                case .history:
+                    EmptyView()
                 }
-                .buttonStyle(.plain)
-                .help("Refresh Devices")
             }
-            .padding(.horizontal, 12)
-            .frame(height: 24)
-            FolderTreeOutlineView(
-                viewModel: viewModel, appMode: appMode, hasCurrentFolder: hasCurrentFolder, refreshID: refreshID)
+            if isExpanded {
+                FolderTreeOutlineView(
+                    model: model, actions: actions, refreshID: refreshID,
+                    clearsSelection: appMode != .folders || !hasCurrentFolder)
+                .overlay {
+                    if isEmpty {
+                        Text(kind == .favorites ? "Drag folders here" : "No folders yet")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
         }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 }

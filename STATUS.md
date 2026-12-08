@@ -1,8 +1,30 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.118**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.122**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
+
+- 依頼（ユーザー、4 点）：(1) 新フォルダツリーを AdvancedCopy にも（仕様を把握してから共通部品を拡張）、(2) インスペクターとプレビューのスイッチの場所を入れ替え、(3) 下位フォルダを含めるときはフォルダの件数の横に（含まれる件数）を出す、(4) よく使う項目・履歴は実装しないのか（質問。提案のみ、実装していない）。あわせてテスト画像の削除に合わせたテストの整理。
+- (1) 共通部品：`FolderTreeOutlineView` を `MainViewModel` から切り離し、`FolderTreeModel` と `FolderTreeActions`（開く・名前変更・作成・ゴミ箱・ドラッグ＆ドロップ・チェック。nil の操作はメニューに出さない）で使う形にした。`FolderTreeModel` に、予定のフォルダを読み込んだ子に混ぜる `setVirtualFolders`（既にあるものは同じノードのまま `isConflict`、まだ無いものは開けない・選べない行）、行のチェック `setAccessories`、`reveal(_:expandingTarget:)` を追加。メイン画面の動きは変えていない。
+- (1) 詳細コピー：`SimpleFolderTreeView`（SwiftUI）を削除し、コピー元・コピー先とも同じツリーに。守った仕様：行を押すとコピー元・コピー先に、右クリックは New Folder... だけ、行のドラッグ・ドロップなし、コピー先の日付フォルダはまだ無いものを灰色・既にあるものを赤、チェックの左にコピーする数、チェックで外す／戻す、`.refreshFileSystem` で読み直し。変えたこと：選んだフォルダは行の選択色で示す（以前のチェックマーク・行の読み込み中の印は無し。読み込み中は一覧の重ね表示と「Updating Preview...」で出る）、予定のフォルダがあるときはコピー先のフォルダを自動で開く、件数を出す、開いた状態を保存（キー `advancedCopyExpandedSourceFolders`／`…DestinationFolders`）。
+- (1) ついでに見つけた不具合：前回のコピー先が保存（"advancedCopyDest"）と読み出し（"advancedCopyDestination"）のキー違いで戻らなかった。保存されている "advancedCopyDest" に揃えた。
+- (2) ツールバーの並びを Sidebar → Preview → Inspector に（`MainWindow`）。
+- (3) `FolderTreeModel.includesSubfolderCounts` が入っていると「12 (340)」と出す。メイン画面は `includeSubfolders`、詳細コピーはコピー元の「Include Subfolders」（既定は入）に連動。数え方は `getFiles(recursive: true)` と同じ（`FileSystemService.getRecursiveFileCount`）、たどる項目が 20 万を超えたら「(n+)」。ボリュームの根は下位を数えない（必ず上限で止まり、開くたびにディスク全体をたどるため）。中身が変わったフォルダは、そのフォルダと祖先の下位込みの件数を数え直す。
+- テストデータ：プロジェクトの `Testfiles`（ユーザーが削除）だけで動いていたテスト 8 ファイル（RAF・Exif のデバッグ用の出力、RAW のサムネイル確認）と `EmbeddedOrientationTests.testDumpEmbeddedOrientation` を削除。`EdgeCaseTests.testConcurrentMetadataUpdate` はその場で小さな JPEG を作るようにした（今まではスキップされていた）。中身の無い `SwiftViewerTests.testVirtualFolderFiltering` は `FolderTreeModelTests` の統合テストに置き換え。`~/Downloads/raws` を使う ISO・埋め込みプレビューの実ファイルテストは残した（無ければスキップ）。
+- 2.120（ユーザーの指摘：詳細コピーで存在するフォルダまで灰色で見分けがつかない）：原因はツリーの source list の見た目。背景のすりガラスと混ぜて色を出すため、普通の背景の詳細コピーでは名前（labelColor）もアイコンもくすんで、予定のフォルダ（secondaryLabelColor）と区別できなかった。`FolderTreeOutlineView(isInSidebar: false)` で普通の見た目（`.plain`）にし、チェックを右端から 8pt 離した。テストのウインドウの画像で、既存は白・青いアイコン、予定は灰色、既にある日付フォルダは赤を確認。全体テスト 389 件、失敗 0。
+- テスト：`FolderTreeModelTests` に 2 件（予定のフォルダの統合、下位込みの件数）、`IncludeSubfoldersTests` に 1 件（再帰の件数）、`AdvancedCopyFileGridTests` の行の画像出力を実際のツリーでの確認に置き換え（予定のフォルダが出る・赤・件数・チェックで外れる）。全体テスト（`SKIP_SLOW=1 ./run_tests.sh`）389 件、失敗 0、スキップ 12（以前は 20）、53 秒、キャッシュなし。
+- 確認：テストのウインドウを撮ってコピー先の行（赤・灰色・件数・チェック）を目視。リリース構成で 2.119 のアプリと ZIP を作り直し、署名検証を通した。
+- 未確認：実機での詳細コピーとツールバーの見た目（画面収録の許可が無く撮れなかった）。
+- 2.121（ユーザー承認の設計 [docs/sidebar-favorites-history.md](docs/sidebar-favorites-history.md)、§11 は推奨どおり：たどれる・20 件・⌘D）：サイドバーを上から「Collections・Catalogs・Photos／Favorites／Locations／History」の枠に（`SidebarPaneStack`、`SidebarVerticalSplit` は削除）。どの大項目も開閉でき、開いている枠どうしの境目で高さを変えられる（`SidebarPaneLayout` が高さを決める純関数）。よく使う項目・履歴は `SidebarStore`（`sidebarFavorites`・`sidebarHistory`）で、ツリーは同じ部品（`FolderTreeModel.revealsRootsOnly`、根の間へのドロップ `FolderTreeActions.insertRoots`、右クリックの追加項目 `extraMenuItems`）。履歴はフォルダを開くたびに記録（起動時の復元は除く）、アプリ内の名前変更・移動はパスを追う。⌘D は File メニュー「Add Current Folder to Favorites」。設計との差は設計書 §13。
+- 2.121 のテスト：`SidebarFavoritesHistoryTests`（8 件：追加・並べ替え・保存、履歴の 20 件と追従、起動時の復元を入れない、根だけ選ぶ、行の間はフォルダだけ、枠の高さ・開閉・最小・ドラッグ）。全体テスト（`SKIP_SLOW=1`）397 件、失敗 0、スキップ 12、58 秒、キャッシュなし。テストのウインドウでサイドバー全体を撮って並び・見出し・選択を確認（一時テストで、コミットしていない）。
+- 2.121 の未確認：実機でのドラッグ（行の間への追加・並べ替えの印）、境目のドラッグの操作感、サイドバーのすりガラスの上での消えたフォルダの色、⌘D のメニュー。
+- (4) の回答：よく使う項目・デバイス・履歴は設計書 §10 で「別の依頼」にしたもの。作るなら QuadFinder の `SidebarStore`（`FinderInteractionModels.swift`）を手本に、設計から（ユーザーの返事待ち）。
+- 2.122（ユーザー指摘への対応）：Collections・Catalogs・Photos も独立した枠にして、6 つの枠の開閉・高さ変更を統一（`SidebarListPane`、カタログモード以外では Collections の枠を出さない）。見出しを少し暗い帯に（`Color.black.opacity(0.12)`）。境目の線が元の位置に残る不具合を修正：子の frame を自分で動かしたあと `needsDisplay` だけでは古い線が消えず、`needsLayout` を立てると消える（`SplitDividerRefresh`、サイドバーの枠とプレビューの左右分割の両方）。2.121 の高さの移行処理は削除。
+- 2.122 のテスト：`SplitDividerRedrawTests`（境目を動かしたあとウインドウを撮り、古い位置に線が無いこと。修正前は失敗を確認）。全体テスト（`SKIP_SLOW=1`）398 件、失敗 0、スキップ 12、50 秒、キャッシュなし。テストのウインドウでサイドバー全体を撮り、フォルダモード・カタログモードの枠の並びと見出しを確認（一時テスト、コミットしていない）。
+- 2.122 の未確認：実機での境目のドラッグと線の消え方、プレビューの開閉アニメーション中の線、見出しの暗さの好み（明るい外観を含む）。
+- 次の手順：ユーザーの実機確認（2.122 のサイドバー・プレビューの境目）。push・main へのマージは未指示。
 
 ## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113〜2.118）
 

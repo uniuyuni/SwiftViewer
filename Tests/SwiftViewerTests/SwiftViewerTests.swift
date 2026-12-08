@@ -30,44 +30,6 @@ final class SwiftViewerTests: XCTestCase {
     
     // MARK: - AdvancedCopyViewModel Logic Tests
     
-    func testVirtualFolderFiltering() {
-        // Verify the logic used in SimpleFolderTreeView.mergeSubfolders
-        // Logic: Filter out virtual folders if a real folder with the same name exists.
-        
-        let tempDir = FileManager.default.temporaryDirectory
-        let parentURL = tempDir.appendingPathComponent("Parent")
-        let realFolderURL = parentURL.appendingPathComponent("2023-10-27")
-        
-        // Virtual folder (would be created by ViewModel)
-        let virtualFolder = FileItem(url: realFolderURL, isDirectory: true, isAvailable: false)
-        
-        // Case 1: Real folder exists
-        let realFolder = FileItem(url: realFolderURL, isDirectory: true, isAvailable: true)
-        let subfolders = [realFolder]
-        let virtualFolders = [virtualFolder]
-        
-        // Logic from SimpleFolderTreeView
-        let filteredVirtual = virtualFolders.filter { virtual in
-            !subfolders.contains { real in
-                real.url.standardizedFileURL == virtual.url.standardizedFileURL
-            }
-        }
-        
-        XCTAssertTrue(filteredVirtual.isEmpty, "Virtual folder should be filtered out if real folder exists")
-        
-        // Case 2: Real folder does NOT exist
-        let otherRealFolder = FileItem(url: parentURL.appendingPathComponent("Other"), isDirectory: true, isAvailable: true)
-        let subfolders2 = [otherRealFolder]
-        
-        let filteredVirtual2 = virtualFolders.filter { virtual in
-            !subfolders2.contains { real in
-                real.url.standardizedFileURL == virtual.url.standardizedFileURL
-            }
-        }
-        
-        XCTAssertEqual(filteredVirtual2.count, 1, "Virtual folder should be kept if real folder does not exist")
-    }
-    
     func testSelectedFilesUpdate() {
         // Verify the logic used in MainViewModel.refreshFileAttributes to update selectedFiles
         

@@ -51,6 +51,7 @@ struct PersistentSplitView<Content1: View, Content2: View>: NSViewRepresentable 
         Coordinator(autosaveName: autosaveName, isPreviewHidden: hideSecondPane)
     }
 
+    @MainActor
     final class Coordinator: NSObject, NSSplitViewDelegate {
         private let autosaveName: String
         private let defaults: UserDefaults
@@ -117,7 +118,7 @@ struct PersistentSplitView<Content1: View, Content2: View>: NSViewRepresentable 
             animatingSplitView = nil
         }
 
-        func layout(_ splitView: NSSplitView) {
+        func layout(_ splitView: NSSplitView, inResize: Bool = false) {
             guard splitView.arrangedSubviews.count == 2 else { return }
             let bounds = splitView.bounds
             let fraction = max(0, min(1, previewFraction))
@@ -137,11 +138,11 @@ struct PersistentSplitView<Content1: View, Content2: View>: NSViewRepresentable 
                                 width: availableWidth - width, height: bounds.height)
             splitView.arrangedSubviews[0].frame = first
             splitView.arrangedSubviews[1].frame = second
-            splitView.needsDisplay = true
+            SplitDividerRefresh.afterManualFrames(splitView, inResize: inResize)
         }
 
         func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
-            layout(splitView)
+            layout(splitView, inResize: true)
         }
 
         func splitView(_ splitView: NSSplitView, shouldHideDividerAt dividerIndex: Int) -> Bool {

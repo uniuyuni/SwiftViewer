@@ -5,6 +5,11 @@ public struct MainWindow: View {
     @StateObject private var viewModel = MainViewModel()
     @AppStorage("filesOnlyWithSidebar") private var filesOnlyWithSidebar = false
 
+    /// ⌘D（今のフォルダをよく使う項目に足す）を使えるか。既に入っていれば押しても何もしない。
+    private var canAddCurrentFolderToFavorites: Bool {
+        viewModel.appMode == .folders && viewModel.currentFolder != nil
+    }
+
 
     
     /// このビューを表示しているウインドウ（キー監視で、他のウインドウの入力を扱わないため）。
@@ -158,18 +163,19 @@ public struct MainWindow: View {
                         .disabled(viewModel.isFullScreen)
                     }
                 }
+                // 並びは Sidebar → Preview → Inspector（2.119 でユーザーの指示により入れ替え）。
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
-                        Button(action: { viewModel.toggleInspector() }) {
-                            ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
+                        Button(action: { viewModel.isPreviewVisible.toggle() }) {
+                            ToolbarActionLabel("Preview", systemImage: "eye", mode: mode)
                         }
                         .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }
                 }
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
-                        Button(action: { viewModel.isPreviewVisible.toggle() }) {
-                            ToolbarActionLabel("Preview", systemImage: "eye", mode: mode)
+                        Button(action: { viewModel.toggleInspector() }) {
+                            ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
                         }
                         .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }
@@ -193,6 +199,9 @@ public struct MainWindow: View {
             .focusedSceneValue(\.toggleSubView) {
                 viewModel.toggleSubView()
             }
+            .focusedSceneValue(\.addToFavorites, canAddCurrentFolderToFavorites ? {
+                viewModel.addCurrentFolderToFavorites()
+            } : nil)
             .modifier(MainWindowAlerts(viewModel: viewModel))
     }
 

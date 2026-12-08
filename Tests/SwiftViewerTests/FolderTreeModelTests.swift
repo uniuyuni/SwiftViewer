@@ -126,4 +126,75 @@ final class FolderTreeModelTests: XCTestCase {
         defaults.set(["/saved"], forKey: "expandedFolders")
         XCTAssertEqual(FolderTreeModel(defaults: defaults).expandedFolders, ["/saved"], "起動時に復元")
     }
+
+    /// 詳細コピーのコピー先：予定のフォルダを読み込んだ子に混ぜる。既にあるものは同じノードのまま赤の印、
+    /// まだ無いものは開けない行。予定が消えたら元に戻る。
+    func testVirtualFoldersMergeIntoLoadedChildren() async throws {
+        try makeDirs(["2026-12-01", "Other"])
+        let model = FolderTreeModel(defaults: defaults)
+        model.setRoots([FileItem(url: tmp, isDirectory: true)])
+        let root = try XCTUnwrap(model.roots.first)
+        await model.load(root).value
+        let existingNode = try XCTUnwrap(root.children.first { $0.name == "2026-12-01" })
+
+        var conflict = FileItem(url: tmp.appendingPathComponent("2026-12-01"), isDirectory: true, isAvailable: true)
+        conflict.isConflict = true
+        let planned = FileItem(url: tmp.appendingPathComponent("2026-12-02"), isDirectory: true, isAvailable: false)
+        model.setVirtualFolders([conflict, planned])
+        XCTAssertEqual(root.children.map(\.name), ["2026-12-01", "2026-12-02", "Other"])
+        XCTAssertTrue(root.children[0] === existingNode, "既にあるフォルダは同じノードのまま")
+        XCTAssertTrue(existingNode.item.isConflict)
+        XCTAssertFalse(model.isExpandable(root.children[1]), "まだ無いフォルダは開けない")
+
+        model.setVirtualFolders([])
+        XCTAssertEqual(root.children.map(\.name), ["2026-12-01", "Other"])
+        XCTAssertFalse(existingNode.item.isConflict)
+    }
+
+    /// 「下位フォルダを含める」が入っているときだけ「直下 (下位込み)」と出す。上限で止めたら「+」。
+    /// フォルダの中身が変わったら、そのフォルダと祖先の下位込みの件数を数え直す。
+    func testSubfolderCountsAreShownInParenthesesOnlyWhenIncluded() async throws {
+        try makeDirs(["a/b"])
+        let total = LockedCounter()
+        let model = FolderTreeModel(
+            defaults: defaults, countProvider: { _ in 2 },
+            recursiveCountProvider: { _ in FolderTreeModel.RecursiveCount(count: total.next(), isComplete: true) })
+        model.setRoots([FileItem(url: tmp, isDirectory: true)])
+        let root = try XCTUnwrap(model.roots.first)
+        await model.load(root).value
+        let child = try XCTUnwrap(root.children.first)
+
+        model.requestCounts(for: root)
+        try await waitUntil { model.countText(for: root) == "2" }
+        XCTAssertEqual(total.value, 0, "切っている間は下位を数えない")
+
+        model.includesSubfolderCounts = true
+        model.requestCounts(for: root)
+        model.requestCounts(for: child)
+        try await waitUntil { model.recursiveCount(for: root) != nil && model.recursiveCount(for: child) != nil }
+        XCTAssertNotNil(model.countText(for: root)?.range(of: #"^2 \(\d+\)$"#, options: .regularExpression))
+
+        model.reload(url: child.url)
+        XCTAssertNil(model.recursiveCount(for: root), "子の中身が変わったら祖先も数え直す")
+        XCTAssertNil(model.recursiveCount(for: child))
+
+        model.includesSubfolderCounts = false
+        XCTAssertNil(model.recursiveCount(for: root))
+
+        let truncated = FolderTreeModel(
+            defaults: defaults, countProvider: { _ in 1 },
+            recursiveCountProvider: { _ in FolderTreeModel.RecursiveCount(count: 500, isComplete: false) })
+        truncated.includesSubfolderCounts = true
+        truncated.setRoots([FileItem(url: tmp, isDirectory: true)])
+        let node = try XCTUnwrap(truncated.roots.first)
+        truncated.requestCounts(for: node)
+        try await waitUntil { truncated.countText(for: node) == "1 (500+)" }
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func next() -> Int { lock.withLock { count += 1; return count } }
 }

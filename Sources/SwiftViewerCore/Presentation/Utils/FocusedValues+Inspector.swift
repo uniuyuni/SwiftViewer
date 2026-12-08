@@ -39,3 +39,15 @@ public extension FocusedValues {
         set { self[ToggleSubViewKey.self] = newValue }
     }
 }
+
+/// 今のフォルダをよく使う項目に足す（⌘D）。フォルダ表示で今のフォルダがあり、まだ入っていないときだけ値がある。
+struct AddToFavoritesKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+public extension FocusedValues {
+    var addToFavorites: (() -> Void)? {
+        get { self[AddToFavoritesKey.self] }
+        set { self[AddToFavoritesKey.self] = newValue }
+    }
+}

@@ -1,6 +1,8 @@
 import XCTest
 @testable import SwiftViewerCore
 import CoreData
+import ImageIO
+import UniformTypeIdentifiers
 
 @MainActor
 final class EdgeCaseTests: XCTestCase {
@@ -27,18 +29,19 @@ final class EdgeCaseTests: XCTestCase {
     // MARK: - Concurrent Editing
     
     func testConcurrentMetadataUpdate() async throws {
-        // 1. Create/copy a valid test file or skip
-        let bundlePath = URL(fileURLWithPath: #file).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Testfiles")
-        let sourceJpgURL = bundlePath.appendingPathComponent("test_edit.jpg")
-        
-        let jpgURL = tempDir.appendingPathComponent("test.jpg")
-        if FileManager.default.fileExists(atPath: sourceJpgURL.path) {
-            try FileManager.default.copyItem(at: sourceJpgURL, to: jpgURL)
-        } else {
-            // Write a dummy but ExifTool will fail to write, so we must XCTSkip
-            throw XCTSkip("Valid test_edit.jpg not found in Testfiles directory, skipping test.")
+        // 1. 小さな JPEG をその場で作る（以前は Testfiles/test_edit.jpg を使っていたが、サンプルは削除済み）。
+        guard MetadataService.shared.isExifToolAvailable() else {
+            throw XCTSkip("評価・ラベルの書き込みに ExifTool が必要です。")
         }
-        
+        let jpgURL = tempDir.appendingPathComponent("test.jpg")
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(
+            jpgURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
         let folderItem = FileItem(url: tempDir, isDirectory: true)
         viewModel.openFolder(folderItem)
         
