@@ -111,7 +111,9 @@ public struct AdvancedCopyView: View {
             .padding(.horizontal, 8)
             .padding(.top, 8)
             // メイン画面と同じフォルダツリー。行を押すとコピー元にする。
-            FolderTreeOutlineView(model: viewModel.sourceTree, actions: treeActions { viewModel.selectedSourceFolder = $0 })
+            FolderTreeOutlineView(
+                model: viewModel.sourceTree, actions: treeActions { viewModel.selectedSourceFolder = $0 },
+                isInSidebar: false)
         }
     }
     
@@ -200,7 +202,8 @@ public struct AdvancedCopyView: View {
             
             // 予定の日付フォルダ（まだ無いものは灰色、既にあるものは赤）を混ぜて出し、チェックとコピーする数を付ける。
             FolderTreeOutlineView(
-                model: viewModel.destinationTree, actions: treeActions { viewModel.selectedDestinationFolder = $0 })
+                model: viewModel.destinationTree, actions: treeActions { viewModel.selectedDestinationFolder = $0 },
+                isInSidebar: false)
             
             Divider()
             

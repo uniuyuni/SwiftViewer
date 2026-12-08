@@ -141,6 +141,8 @@ final class AdvancedCopyFileGridTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("AdvCopyDest-\(UUID())")
         try FileManager.default.createDirectory(
             at: root.appendingPathComponent("2026-12-01"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("Other"), withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let suite = "AdvCopyDestTree-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -156,7 +158,8 @@ final class AdvancedCopyFileGridTests: XCTestCase {
 
         let view = FolderTreeOutlineView(
             model: model.destinationTree,
-            actions: FolderTreeActions(open: { _ in }, toggleAccessory: { model.toggleVirtualFolder($0) }))
+            actions: FolderTreeActions(open: { _ in }, toggleAccessory: { model.toggleVirtualFolder($0) }),
+            isInSidebar: false)
         let host = NSHostingView(rootView: view.frame(width: 320, height: 200))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
                               styleMask: [.titled], backing: .buffered, defer: false)

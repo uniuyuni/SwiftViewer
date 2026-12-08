@@ -1,7 +1,7 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.119**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.120**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
 
 ## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
@@ -13,6 +13,7 @@
 - (2) ツールバーの並びを Sidebar → Preview → Inspector に（`MainWindow`）。
 - (3) `FolderTreeModel.includesSubfolderCounts` が入っていると「12 (340)」と出す。メイン画面は `includeSubfolders`、詳細コピーはコピー元の「Include Subfolders」（既定は入）に連動。数え方は `getFiles(recursive: true)` と同じ（`FileSystemService.getRecursiveFileCount`）、たどる項目が 20 万を超えたら「(n+)」。ボリュームの根は下位を数えない（必ず上限で止まり、開くたびにディスク全体をたどるため）。中身が変わったフォルダは、そのフォルダと祖先の下位込みの件数を数え直す。
 - テストデータ：プロジェクトの `Testfiles`（ユーザーが削除）だけで動いていたテスト 8 ファイル（RAF・Exif のデバッグ用の出力、RAW のサムネイル確認）と `EmbeddedOrientationTests.testDumpEmbeddedOrientation` を削除。`EdgeCaseTests.testConcurrentMetadataUpdate` はその場で小さな JPEG を作るようにした（今まではスキップされていた）。中身の無い `SwiftViewerTests.testVirtualFolderFiltering` は `FolderTreeModelTests` の統合テストに置き換え。`~/Downloads/raws` を使う ISO・埋め込みプレビューの実ファイルテストは残した（無ければスキップ）。
+- 2.120（ユーザーの指摘：詳細コピーで存在するフォルダまで灰色で見分けがつかない）：原因はツリーの source list の見た目。背景のすりガラスと混ぜて色を出すため、普通の背景の詳細コピーでは名前（labelColor）もアイコンもくすんで、予定のフォルダ（secondaryLabelColor）と区別できなかった。`FolderTreeOutlineView(isInSidebar: false)` で普通の見た目（`.plain`）にし、チェックを右端から 8pt 離した。テストのウインドウの画像で、既存は白・青いアイコン、予定は灰色、既にある日付フォルダは赤を確認。全体テスト 389 件、失敗 0。
 - テスト：`FolderTreeModelTests` に 2 件（予定のフォルダの統合、下位込みの件数）、`IncludeSubfoldersTests` に 1 件（再帰の件数）、`AdvancedCopyFileGridTests` の行の画像出力を実際のツリーでの確認に置き換え（予定のフォルダが出る・赤・件数・チェックで外れる）。全体テスト（`SKIP_SLOW=1 ./run_tests.sh`）389 件、失敗 0、スキップ 12（以前は 20）、53 秒、キャッシュなし。
 - 確認：テストのウインドウを撮ってコピー先の行（赤・灰色・件数・チェック）を目視。リリース構成で 2.119 のアプリと ZIP を作り直し、署名検証を通した。
 - 未確認：実機での詳細コピーとツールバーの見た目（画面収録の許可が無く撮れなかった）。

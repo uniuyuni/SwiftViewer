@@ -111,7 +111,7 @@ final class FolderCellView: NSTableCellView {
             checkbox.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         countTrailing = countField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
-        checkboxTrailing = checkbox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+        checkboxTrailing = checkbox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
         countTrailing.isActive = true
     }
 
@@ -249,8 +249,11 @@ struct FolderTreeOutlineView: NSViewRepresentable {
     var refreshID: UUID?
     /// true の間は選択を外す（メイン画面でカタログ・Photos・コレクションを見ているときなど）。
     var clearsSelection = false
+    /// サイドバー（すりガラスの背景）の中に置くとき true。source list の見た目は、背景のすりガラスと
+    /// 合わせて文字色を混ぜるので、普通の背景（詳細コピー）に置くと名前もアイコンも灰色にくすむ（2.119）。
+    var isInSidebar = true
 
-    func makeCoordinator() -> Coordinator { Coordinator(model: model, actions: actions, refreshID: refreshID) }
+    func makeCoordinator() -> Coordinator { Coordinator(model: model, actions: actions, refreshID: refreshID, isInSidebar: isInSidebar) }
 
     func makeNSView(context: Context) -> NSScrollView {
         context.coordinator.makeScrollView()
@@ -274,7 +277,10 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         private var springNode: FolderNode?
         private var springTimer: Timer?
 
-        init(model: FolderTreeModel, actions: FolderTreeActions, refreshID: UUID?) {
+        private let isInSidebar: Bool
+
+        init(model: FolderTreeModel, actions: FolderTreeActions, refreshID: UUID?, isInSidebar: Bool) {
+            self.isInSidebar = isInSidebar
             self.model = model
             self.actions = actions
             self.lastRefreshID = refreshID
@@ -289,7 +295,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             outline.addTableColumn(column)
             outline.outlineTableColumn = column
             outline.headerView = nil
-            outline.style = .sourceList
+            outline.style = isInSidebar ? .sourceList : .plain
             outline.rowHeight = FolderTreeMetrics.rowHeight
             outline.indentationPerLevel = FolderTreeMetrics.indentation
             outline.allowsMultipleSelection = false
