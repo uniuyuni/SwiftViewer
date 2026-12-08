@@ -1,8 +1,23 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.118**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.119**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
+
+- 依頼（ユーザー、4 点）：(1) 新フォルダツリーを AdvancedCopy にも（仕様を把握してから共通部品を拡張）、(2) インスペクターとプレビューのスイッチの場所を入れ替え、(3) 下位フォルダを含めるときはフォルダの件数の横に（含まれる件数）を出す、(4) よく使う項目・履歴は実装しないのか（質問。提案のみ、実装していない）。あわせてテスト画像の削除に合わせたテストの整理。
+- (1) 共通部品：`FolderTreeOutlineView` を `MainViewModel` から切り離し、`FolderTreeModel` と `FolderTreeActions`（開く・名前変更・作成・ゴミ箱・ドラッグ＆ドロップ・チェック。nil の操作はメニューに出さない）で使う形にした。`FolderTreeModel` に、予定のフォルダを読み込んだ子に混ぜる `setVirtualFolders`（既にあるものは同じノードのまま `isConflict`、まだ無いものは開けない・選べない行）、行のチェック `setAccessories`、`reveal(_:expandingTarget:)` を追加。メイン画面の動きは変えていない。
+- (1) 詳細コピー：`SimpleFolderTreeView`（SwiftUI）を削除し、コピー元・コピー先とも同じツリーに。守った仕様：行を押すとコピー元・コピー先に、右クリックは New Folder... だけ、行のドラッグ・ドロップなし、コピー先の日付フォルダはまだ無いものを灰色・既にあるものを赤、チェックの左にコピーする数、チェックで外す／戻す、`.refreshFileSystem` で読み直し。変えたこと：選んだフォルダは行の選択色で示す（以前のチェックマーク・行の読み込み中の印は無し。読み込み中は一覧の重ね表示と「Updating Preview...」で出る）、予定のフォルダがあるときはコピー先のフォルダを自動で開く、件数を出す、開いた状態を保存（キー `advancedCopyExpandedSourceFolders`／`…DestinationFolders`）。
+- (1) ついでに見つけた不具合：前回のコピー先が保存（"advancedCopyDest"）と読み出し（"advancedCopyDestination"）のキー違いで戻らなかった。保存されている "advancedCopyDest" に揃えた。
+- (2) ツールバーの並びを Sidebar → Preview → Inspector に（`MainWindow`）。
+- (3) `FolderTreeModel.includesSubfolderCounts` が入っていると「12 (340)」と出す。メイン画面は `includeSubfolders`、詳細コピーはコピー元の「Include Subfolders」（既定は入）に連動。数え方は `getFiles(recursive: true)` と同じ（`FileSystemService.getRecursiveFileCount`）、たどる項目が 20 万を超えたら「(n+)」。ボリュームの根は下位を数えない（必ず上限で止まり、開くたびにディスク全体をたどるため）。中身が変わったフォルダは、そのフォルダと祖先の下位込みの件数を数え直す。
+- テストデータ：プロジェクトの `Testfiles`（ユーザーが削除）だけで動いていたテスト 8 ファイル（RAF・Exif のデバッグ用の出力、RAW のサムネイル確認）と `EmbeddedOrientationTests.testDumpEmbeddedOrientation` を削除。`EdgeCaseTests.testConcurrentMetadataUpdate` はその場で小さな JPEG を作るようにした（今まではスキップされていた）。中身の無い `SwiftViewerTests.testVirtualFolderFiltering` は `FolderTreeModelTests` の統合テストに置き換え。`~/Downloads/raws` を使う ISO・埋め込みプレビューの実ファイルテストは残した（無ければスキップ）。
+- テスト：`FolderTreeModelTests` に 2 件（予定のフォルダの統合、下位込みの件数）、`IncludeSubfoldersTests` に 1 件（再帰の件数）、`AdvancedCopyFileGridTests` の行の画像出力を実際のツリーでの確認に置き換え（予定のフォルダが出る・赤・件数・チェックで外れる）。全体テスト（`SKIP_SLOW=1 ./run_tests.sh`）389 件、失敗 0、スキップ 12（以前は 20）、53 秒、キャッシュなし。
+- 確認：テストのウインドウを撮ってコピー先の行（赤・灰色・件数・チェック）を目視。リリース構成で 2.119 のアプリと ZIP を作り直し、署名検証を通した。
+- 未確認：実機での詳細コピーとツールバーの見た目（画面収録の許可が無く撮れなかった）。
+- (4) の回答：よく使う項目・デバイス・履歴は設計書 §10 で「別の依頼」にしたもの。作るなら QuadFinder の `SidebarStore`（`FinderInteractionModels.swift`）を手本に、設計から（ユーザーの返事待ち）。
+- 次の手順：ユーザーの実機確認。(4) を進めるかの返事。push・main へのマージは未指示。
 
 ## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113〜2.118）
 

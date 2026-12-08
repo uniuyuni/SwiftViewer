@@ -291,6 +291,7 @@ public class MainViewModel: ObservableObject {
         }
 
         includeSubfolders = UserDefaults.standard.bool(forKey: "includeSubfolders")
+        folderTree.includesSubfolderCounts = includeSubfolders
 
         // Load default thumbnail size
         let savedSize = UserDefaults.standard.double(forKey: "defaultThumbnailSize")
@@ -619,6 +620,8 @@ public class MainViewModel: ObservableObject {
         didSet {
             guard includeSubfolders != oldValue else { return }
             UserDefaults.standard.set(includeSubfolders, forKey: "includeSubfolders")
+            // フォルダツリーの件数に、下位フォルダを含めた件数も「12 (340)」のように出す。
+            folderTree.includesSubfolderCounts = includeSubfolders
             if appMode == .folders, let folder = currentFolder { openFolder(folder) }
         }
     }

@@ -7,10 +7,13 @@ final class FolderNode {
     enum State { case notLoaded, loading, loaded }
 
     let rootIndex: Int
-    let item: FileItem
+    /// 予定のフォルダ（詳細コピーのコピー先）が重なると、同じノードのまま印（`isConflict`）だけ変わる。
+    fileprivate(set) var item: FileItem
     let isPlaceholder: Bool
     private(set) weak var parent: FolderNode?
     fileprivate(set) var children: [FolderNode] = []
+    /// 読み込んだ実際の子フォルダ（予定のフォルダを混ぜる前）。
+    fileprivate var loadedItems: [FileItem] = []
     fileprivate(set) var state: State = .notLoaded
     /// 読み込み済みだが、閉じている間に変わったかもしれない（次に開くとき読み直す）。
     fileprivate(set) var isStale = false
@@ -28,6 +31,8 @@ final class FolderNode {
         self.item = item
         self.parent = parent
         self.isPlaceholder = false
+        // まだ無い予定のフォルダは中身が無いので、読まずに「子なし」とする。
+        if !item.isAvailable { state = .loaded }
     }
 
     private init(placeholderFor owner: FolderNode) {
@@ -55,6 +60,20 @@ final class FolderTreeModel {
         case select(FolderNode?)
         /// このパスの枚数が分かった。
         case fileCount(path: String)
+        /// 枚数・チェックの表示をすべて書き直す（下位フォルダの件数の切り替え、チェックの変化）。
+        case refreshVisibleRows
+    }
+
+    /// 行の右端に出すチェック（詳細コピーのコピー先の日付フォルダ）。`count` はチェックの左に出す件数。
+    struct Accessory: Equatable {
+        var isOn: Bool
+        var count: Int
+    }
+
+    /// 下位フォルダを含めた件数。`isComplete` が false なら上限で数えるのをやめた（「n+」と出す）。
+    struct RecursiveCount: Equatable {
+        var count: Int
+        var isComplete: Bool
     }
 
     private(set) var roots: [FolderNode] = []
@@ -72,7 +91,34 @@ final class FolderTreeModel {
     private let defaultsKey: String
     private let loader: Loader
     private let countProvider: @Sendable (URL) -> Int
+    private let recursiveCountProvider: @Sendable (URL) -> RecursiveCount
     private var revealGeneration = 0
+
+    /// 予定のフォルダ（親のパスごと）。読み込んだ子フォルダに混ぜて出す。
+    private var virtualByParent: [String: [FileItem]] = [:]
+    private(set) var accessories: [String: Accessory] = [:]
+
+    /// 下位フォルダを含めた件数も数えて出す（「下位フォルダの内容を含める」が入っているとき）。
+    var includesSubfolderCounts = false {
+        didSet {
+            guard includesSubfolderCounts != oldValue else { return }
+            recursiveCounts = [:]
+            recursiveInFlight = []
+            recursiveEpoch += 1
+            onChange?(.refreshVisibleRows)
+        }
+    }
+    private var recursiveCounts: [String: RecursiveCount] = [:]
+    private var recursiveInFlight: Set<String> = []
+    private var recursiveEpoch = 0
+    private var recursivePathEpoch: [String: Int] = [:]
+    private let recursiveQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "FolderTreeModel.recursiveCount"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
 
     // 枚数（パスごとのキャッシュ）。そのフォルダが読み直されたら捨てる。
     private var fileCounts: [String: Int] = [:]
@@ -90,12 +136,17 @@ final class FolderTreeModel {
         defaults: UserDefaults = .standard,
         defaultsKey: String = "expandedFolders",
         loader: @escaping Loader = FolderTreeModel.defaultLoader,
-        countProvider: @escaping @Sendable (URL) -> Int = { FileSystemService.shared.getFileCount(at: $0) }
+        countProvider: @escaping @Sendable (URL) -> Int = { FileSystemService.shared.getFileCount(at: $0) },
+        recursiveCountProvider: @escaping @Sendable (URL) -> RecursiveCount = {
+            let result = FileSystemService.shared.getRecursiveFileCount(at: $0)
+            return RecursiveCount(count: result.count, isComplete: result.isComplete)
+        }
     ) {
         self.defaults = defaults
         self.defaultsKey = defaultsKey
         self.loader = loader
         self.countProvider = countProvider
+        self.recursiveCountProvider = recursiveCountProvider
         expandedFolders = Set(defaults.stringArray(forKey: defaultsKey) ?? [])
     }
 
@@ -128,7 +179,7 @@ final class FolderTreeModel {
 
     /// 読むまでは「子がある」として開閉印を出し、読んで空なら消す。
     func isExpandable(_ node: FolderNode) -> Bool {
-        if node.isPlaceholder { return false }
+        if node.isPlaceholder || !node.item.isAvailable { return false }
         return node.state != .loaded || !node.children.isEmpty
     }
 
@@ -138,7 +189,7 @@ final class FolderTreeModel {
 
     /// ユーザー操作（または復元）でノードが開いた。
     func didExpand(_ node: FolderNode) {
-        guard !node.isPlaceholder else { return }
+        guard !node.isPlaceholder, node.item.isAvailable else { return }
         expandedFolders.insert(node.url.path)
         if node.state == .notLoaded || node.isStale { load(node) }
     }
@@ -173,15 +224,88 @@ final class FolderTreeModel {
     }
 
     private func apply(_ items: [FileItem], to node: FolderNode) {
-        let old = Dictionary(node.children.map { ($0.url.path, $0) }, uniquingKeysWith: { first, _ in first })
-        let newChildren = items.map { old[$0.url.path] ?? FolderNode(rootIndex: node.rootIndex, item: $0, parent: node) }
-        let changed = node.state != .loaded || newChildren.map(\.url.path) != node.children.map(\.url.path)
-        node.children = newChildren
+        node.loadedItems = items
+        let changed = rebuildChildren(of: node)
         node.state = .loaded
         node.isStale = false
         node.loadTask = nil
         invalidateCount(at: node.url.path)
         onChange?(.reload(node, children: changed))
+    }
+
+    /// 読み込んだ子と予定のフォルダを混ぜて `children` を作り直す。同じパスのノードは使い回す。
+    /// 子の並び・印が変わったら true。
+    @discardableResult
+    private func rebuildChildren(of node: FolderNode) -> Bool {
+        let items = Self.merge(real: node.loadedItems, virtual: virtualByParent[node.url.path] ?? [])
+        let old = Dictionary(node.children.map { ($0.url.path, $0) }, uniquingKeysWith: { first, _ in first })
+        var flagsChanged = false
+        let newChildren = items.map { item -> FolderNode in
+            // 「まだ無い」と「ある」が入れ替わったノードは作り直す（読み込みの状態が違うため）。
+            guard let existing = old[item.url.path], existing.item.isAvailable == item.isAvailable else {
+                return FolderNode(rootIndex: node.rootIndex, item: item, parent: node)
+            }
+            if existing.item.isConflict != item.isConflict {
+                existing.item = item
+                flagsChanged = true
+            }
+            return existing
+        }
+        let changed = node.state != .loaded || flagsChanged
+            || newChildren.map(ObjectIdentifier.init) != node.children.map(ObjectIdentifier.init)
+        node.children = newChildren
+        return changed
+    }
+
+    /// 予定のフォルダを実際の子に混ぜる。実際にあるフォルダは、予定が重なる（`isConflict`）ときだけ
+    /// 予定の印を付けて出す。無いものは足して、名前の順に並べ直す。
+    nonisolated static func merge(real: [FileItem], virtual: [FileItem]) -> [FileItem] {
+        guard !virtual.isEmpty else { return real }
+        var merged = real
+        var added = false
+        for item in virtual {
+            if let index = merged.firstIndex(where: { $0.url.path == item.url.path }) {
+                if item.isConflict { merged[index] = item }
+            } else {
+                merged.append(item)
+                added = true
+            }
+        }
+        return added ? merged.sorted { $0.name < $1.name } : merged
+    }
+
+    // MARK: - 予定のフォルダとチェック（詳細コピーのコピー先）
+
+    /// 予定のフォルダを差し替える。読み込み済みの親だけ作り直し、まだの親は読み込んだときに混ぜる。
+    func setVirtualFolders(_ items: [FileItem]) {
+        var grouped: [String: [FileItem]] = [:]
+        for item in items {
+            let url = item.url.standardizedFileURL
+            let normalized = FileItem(url: url, isDirectory: true, isAvailable: item.isAvailable)
+            var copy = normalized
+            copy.isConflict = item.isConflict
+            grouped[url.deletingLastPathComponent().path, default: []].append(copy)
+        }
+        let affected = Set(grouped.keys).union(virtualByParent.keys)
+        virtualByParent = grouped
+        for path in affected {
+            for node in instantiatedNodes(atPath: path) where node.state == .loaded && node.item.isAvailable {
+                if rebuildChildren(of: node) { onChange?(.reload(node, children: true)) }
+            }
+        }
+    }
+
+    /// 行ごとのチェック（パスごと）。変わったら表示中の行を書き直す。
+    func setAccessories(_ values: [URL: Accessory]) {
+        let byPath = Dictionary(values.map { ($0.key.standardizedFileURL.path, $0.value) },
+                                uniquingKeysWith: { first, _ in first })
+        guard byPath != accessories else { return }
+        accessories = byPath
+        onChange?(.refreshVisibleRows)
+    }
+
+    func accessory(for node: FolderNode) -> Accessory? {
+        node.isPlaceholder ? nil : accessories[node.url.path]
     }
 
     /// 読み込み済みでなければ読み、終わるまで待つ。
@@ -233,6 +357,53 @@ final class FolderTreeModel {
 
     func fileCount(for node: FolderNode) -> Int? { fileCounts[node.url.path] }
 
+    /// 下位フォルダを含めた件数（切っているとき・まだ数えていないときは nil）。
+    func recursiveCount(for node: FolderNode) -> RecursiveCount? {
+        includesSubfolderCounts ? recursiveCounts[node.url.path] : nil
+    }
+
+    /// 行に出す件数の文字。「12」、下位フォルダを含めるときは「12 (340)」（上限で止めたら「(340+)」）。
+    func countText(for node: FolderNode) -> String? {
+        guard let direct = fileCount(for: node) else { return nil }
+        guard includesSubfolderCounts else { return "\(direct)" }
+        guard let total = recursiveCount(for: node) else { return "\(direct)" }
+        return "\(direct) (\(total.count)\(total.isComplete ? "" : "+"))"
+    }
+
+    /// 表示中の行の件数を数える（直下は `requestFileCount`、下位を含める件数は入っているときだけ）。
+    func requestCounts(for node: FolderNode) {
+        guard !node.isPlaceholder, node.item.isAvailable else { return }
+        if fileCounts[node.url.path] == nil { requestFileCount(for: node) }
+        if includesSubfolderCounts, !isVolumeRoot(node) { requestRecursiveCount(for: node) }
+    }
+
+    /// ボリュームの根（Macintosh HD・外付けディスク）は下位を数えない。上限で必ず止まって「n+」としか
+    /// 出せないうえ、ツリーを開くたびにディスク全体をたどることになるため。
+    private func isVolumeRoot(_ node: FolderNode) -> Bool {
+        guard node.parent == nil else { return false }
+        return (try? node.url.resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true
+    }
+
+    private func requestRecursiveCount(for node: FolderNode) {
+        let path = node.url.path
+        guard recursiveCounts[path] == nil, !recursiveInFlight.contains(path) else { return }
+        recursiveInFlight.insert(path)
+        let epoch = recursiveEpoch
+        let pathEpoch = recursivePathEpoch[path, default: 0]
+        let url = node.url
+        let provider = recursiveCountProvider
+        recursiveQueue.addOperation { [weak self] in
+            let result = provider(url)
+            Task { @MainActor in
+                guard let self, self.recursiveEpoch == epoch,
+                      self.recursivePathEpoch[path, default: 0] == pathEpoch else { return }
+                self.recursiveInFlight.remove(path)
+                self.recursiveCounts[path] = result
+                self.onChange?(.fileCount(path: path))
+            }
+        }
+    }
+
     /// 表示中の行の枚数を数える（まだなら）。優先度 `.utility`、同時に 3 件まで。
     func requestFileCount(for node: FolderNode) {
         let path = node.url.path
@@ -258,6 +429,13 @@ final class FolderTreeModel {
         fileCounts[path] = nil
         countsInFlight.remove(path)
         countEpoch[path, default: 0] += 1
+        // 下位フォルダを含めた件数は、そのフォルダと祖先のものが変わり得る。
+        let stale = Set(recursiveCounts.keys).union(recursiveInFlight).filter { Self.contains(parent: $0, path: path) }
+        for key in stale {
+            recursiveCounts[key] = nil
+            recursiveInFlight.remove(key)
+            recursivePathEpoch[key, default: 0] += 1
+        }
     }
 
     // MARK: - 選択・今のフォルダの表示
@@ -272,13 +450,15 @@ final class FolderTreeModel {
     }
 
     /// そのパスを含む根のうち一番深い根の下で祖先を開き、行を選ぶ。どの根にも入らなければ何もしない。
+    /// `expandingTarget` なら、そのフォルダ自身も開く（詳細コピーで予定の日付フォルダを見せるため）。
     /// 返す Task は、行を選び終えたら選んだノード（見つからなければ nil）で終わる。
     @discardableResult
-    func reveal(_ url: URL) -> Task<FolderNode?, Never> {
+    func reveal(_ url: URL, expandingTarget: Bool = false) -> Task<FolderNode?, Never> {
         let path = url.standardizedFileURL.path
         guard let root = deepestRoot(containing: path) else { return Task { nil } }
         if let selected = selectedNode, selected.url.path == path {
             onChange?(.select(selected))
+            if expandingTarget { expand(selected) }
             return Task { selected }
         }
         revealGeneration += 1
@@ -304,8 +484,15 @@ final class FolderTreeModel {
             guard generation == revealGeneration else { return nil }
             selectedNode = node
             onChange?(.select(node))
+            if expandingTarget { expand(node) }
             return node
         }
+    }
+
+    private func expand(_ node: FolderNode) {
+        guard !node.isPlaceholder, node.item.isAvailable else { return }
+        expandedFolders.insert(node.url.path)
+        onChange?(.expand(node))
     }
 
     private func deepestRoot(containing path: String) -> FolderNode? {

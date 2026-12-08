@@ -158,18 +158,19 @@ public struct MainWindow: View {
                         .disabled(viewModel.isFullScreen)
                     }
                 }
+                // 並びは Sidebar → Preview → Inspector（2.119 でユーザーの指示により入れ替え）。
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
-                        Button(action: { viewModel.toggleInspector() }) {
-                            ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
+                        Button(action: { viewModel.isPreviewVisible.toggle() }) {
+                            ToolbarActionLabel("Preview", systemImage: "eye", mode: mode)
                         }
                         .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }
                 }
                 ToolbarItem(placement: .navigation) {
                     ToolbarControl { mode in
-                        Button(action: { viewModel.isPreviewVisible.toggle() }) {
-                            ToolbarActionLabel("Preview", systemImage: "eye", mode: mode)
+                        Button(action: { viewModel.toggleInspector() }) {
+                            ToolbarActionLabel("Inspector", systemImage: "info.circle", mode: mode)
                         }
                         .modifier(DisabledWhileFilesOnly(viewModel: viewModel, pane: viewModel.paneState))
                     }

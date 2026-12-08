@@ -189,6 +189,25 @@ actor FileSystemService {
         }
         return count
     }
-    
 
+    /// 下位フォルダも含めた画像・動画の数（`getFiles(recursive: true)` と同じ数え方）。
+    /// ボリュームの根のような巨大なフォルダで止まらないよう、たどった項目が `entryLimit` を超えたら
+    /// そこまでの数を返し、`isComplete` を false にする。
+    nonisolated func getRecursiveFileCount(at url: URL, entryLimit: Int = 200_000) -> (count: Int, isComplete: Bool) {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return (0, true) }
+        let allowed = Set(FileConstants.allAllowedExtensions)
+        var count = 0
+        var visited = 0
+        for case let fileURL as URL in enumerator {
+            visited += 1
+            if visited > entryLimit { return (count, false) }
+            guard allowed.contains(fileURL.pathExtension.lowercased()) else { continue }
+            let values = try? fileURL.resourceValues(forKeys: Set(keys))
+            if values?.isDirectory != true || values?.isPackage == true { count += 1 }
+        }
+        return (count, true)
+    }
 }
