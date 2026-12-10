@@ -1,8 +1,19 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.122**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.124**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## カーソルの点滅・.svdata・インスペクターのレンズ欄・詳細コピーのフォルダ分け案・カタログ管理画面の案（2026-12-11、ブランチ `claude/project-thread-0dqiyf`、2.123〜2.124）
+
+- 依頼（ユーザー、5 点）：(1) フォルダ作成ダイアログのカーソルを点滅させる、(2) 詳細コピーにカメラ・レンズ・年・月のフォルダ分け、(3) インスペクターのレンズメーカー・レンズ名を通常表示に戻し、情報が無いときだけダブルクリックで入力（複数選択も）、(4) 新しいカタログのフォルダに古い .svdata が付く、(5) カタログ管理画面の刷新。
+- (1) 原因：フォルダツリーの右クリックから `DispatchQueue.main.async` の中で `runModal` していたため、モーダルの間メインキューが止まり、入力欄のカーソル（NSTextInsertionIndicator）の点滅アニメーションが始まらない。単体の AppKit アプリで比べて確認（GCD の中：カーソルの層の不透明度がずっと 0、`RunLoop.main.perform`：0 と 1 を行き来）。`TextInputAlert.presentLater` で後回しにする形に変えた（New Folder・Rename・レンズの入力）。単体テストは swift test がメインキューの中で動くため書けず、入れていない。
+- (4) `createNewCatalog` の保存パネルが .svdata の種類を指定していた。指定を外し、名前に .svdata と打っても外す（`CatalogPackage.newCatalogLocation`）。開くときは旧 .svdata も今までどおり開ける。
+- (3) レンズの行は `LensEditing`（`InspectorFields.swift`）。表示は他の行と同じ（1 件は値か「-」、複数は共通の値・「-」・「Multiple」、読み込み前は「…」）。ダブルクリックは、読み込み済みで値が無く（空白だけも無い扱い）編集できるファイルがあるときだけ。複数選択では値が無いファイルにだけ入れる。決定（推測、ユーザーに伝えた）：一度入った値はもう変えられない。前の編集欄・一括の確認ダイアログは削除。
+- (2)・(5)：設計案 [docs/advanced-copy-folder-split.md](docs/advanced-copy-folder-split.md)・[docs/catalog-manager-redesign.md](docs/catalog-manager-redesign.md) を作り、§4 の質問の返事待ち。実装はまだ。EGM のスキルはこの環境に無く、EGM レビューはしていない。
+- テスト：`CatalogDirectoryMigrationTests` に 1 件（.svdata を外す）、`InspectorCommonFieldsTests` に 2 件（レンズの表示・入力先）。全体テスト（`SKIP_SLOW=1`）401 件、失敗 0、スキップ 12、約 2 分、キャッシュなし。リリース構成で 2.124 のアプリと ZIP を作り直し、署名検証を通した。
+- 未確認：実機でのカーソルの点滅、レンズの行のダブルクリックとダイアログ。
+- 次の手順：(2)・(5) の返事を受けて設計書の §5 を埋め、実装。push・main へのマージは未指示。
 
 ## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
 
@@ -24,7 +35,7 @@
 - 2.122（ユーザー指摘への対応）：Collections・Catalogs・Photos も独立した枠にして、6 つの枠の開閉・高さ変更を統一（`SidebarListPane`、カタログモード以外では Collections の枠を出さない）。見出しを少し暗い帯に（`Color.black.opacity(0.12)`）。境目の線が元の位置に残る不具合を修正：子の frame を自分で動かしたあと `needsDisplay` だけでは古い線が消えず、`needsLayout` を立てると消える（`SplitDividerRefresh`、サイドバーの枠とプレビューの左右分割の両方）。2.121 の高さの移行処理は削除。
 - 2.122 のテスト：`SplitDividerRedrawTests`（境目を動かしたあとウインドウを撮り、古い位置に線が無いこと。修正前は失敗を確認）。全体テスト（`SKIP_SLOW=1`）398 件、失敗 0、スキップ 12、50 秒、キャッシュなし。テストのウインドウでサイドバー全体を撮り、フォルダモード・カタログモードの枠の並びと見出しを確認（一時テスト、コミットしていない）。
 - 2.122 の未確認：実機での境目のドラッグと線の消え方、プレビューの開閉アニメーション中の線、見出しの暗さの好み（明るい外観を含む）。
-- 次の手順：ユーザーの実機確認（2.122 のサイドバー・プレビューの境目）。push・main へのマージは未指示。
+- 次の手順：ユーザーの実機確認（2.122 のサイドバー・プレビューの境目）。2.124 はこのブランチの上に積んだ（ブランチ `claude/project-thread-0dqiyf`）。
 
 ## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113〜2.118）
 
