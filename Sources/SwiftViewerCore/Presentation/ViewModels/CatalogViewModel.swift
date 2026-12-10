@@ -5,6 +5,8 @@ import CoreData
 class CatalogViewModel: ObservableObject {
     @Published var catalogs: [Catalog] = []
     @Published var currentCatalog: Catalog?
+    /// カタログごとの写真の数（一覧の Photos 列。中身を読まずに数だけ数える）。
+    @Published private(set) var photoCounts: [NSManagedObjectID: Int] = [:]
     
     private var repository: CatalogRepositoryProtocol
 
@@ -25,13 +27,30 @@ class CatalogViewModel: ObservableObject {
         } catch {
             print("Failed to fetch catalogs: \(error)")
         }
+        photoCounts = Dictionary(uniqueKeysWithValues: catalogs.map { catalog in
+            let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+            request.predicate = NSPredicate(format: "catalog == %@", catalog)
+            return (catalog.objectID, (try? catalog.managedObjectContext?.count(for: request)) ?? 0)
+        })
+    }
+
+    /// 「New Catalog」「New Catalog 2」… のうち、まだ使われていない名前。
+    static func newCatalogName(existing: [String]) -> String {
+        let names = Set(existing)
+        var name = "New Catalog"
+        var number = 2
+        while names.contains(name) {
+            name = "New Catalog \(number)"
+            number += 1
+        }
+        return name
     }
     
     @discardableResult
     func createCatalog(name: String) -> Catalog? {
         do {
             let newCatalog = try repository.createCatalog(name: name)
-            catalogs.append(newCatalog)
+            loadCatalogs()
             currentCatalog = newCatalog
             return newCatalog
         } catch {
@@ -43,9 +62,7 @@ class CatalogViewModel: ObservableObject {
     func deleteCatalog(_ catalog: Catalog) {
         do {
             try repository.deleteCatalog(catalog)
-            if let index = catalogs.firstIndex(of: catalog) {
-                catalogs.remove(at: index)
-            }
+            loadCatalogs()
             if currentCatalog == catalog {
                 currentCatalog = nil
             }

@@ -1,7 +1,7 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.124**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.126**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
 
 ## カーソルの点滅・.svdata・インスペクターのレンズ欄・詳細コピーのフォルダ分け案・カタログ管理画面の案（2026-12-11、ブランチ `claude/project-thread-0dqiyf`、2.123〜2.124）
@@ -10,10 +10,13 @@
 - (1) 原因：フォルダツリーの右クリックから `DispatchQueue.main.async` の中で `runModal` していたため、モーダルの間メインキューが止まり、入力欄のカーソル（NSTextInsertionIndicator）の点滅アニメーションが始まらない。単体の AppKit アプリで比べて確認（GCD の中：カーソルの層の不透明度がずっと 0、`RunLoop.main.perform`：0 と 1 を行き来）。`TextInputAlert.presentLater` で後回しにする形に変えた（New Folder・Rename・レンズの入力）。単体テストは swift test がメインキューの中で動くため書けず、入れていない。
 - (4) `createNewCatalog` の保存パネルが .svdata の種類を指定していた。指定を外し、名前に .svdata と打っても外す（`CatalogPackage.newCatalogLocation`）。開くときは旧 .svdata も今までどおり開ける。
 - (3) レンズの行は `LensEditing`（`InspectorFields.swift`）。表示は他の行と同じ（1 件は値か「-」、複数は共通の値・「-」・「Multiple」、読み込み前は「…」）。ダブルクリックは、読み込み済みで値が無く（空白だけも無い扱い）編集できるファイルがあるときだけ。複数選択では値が無いファイルにだけ入れる。決定（推測、ユーザーに伝えた）：一度入った値はもう変えられない。前の編集欄・一括の確認ダイアログは削除。
-- (2)・(5)：設計案 [docs/advanced-copy-folder-split.md](docs/advanced-copy-folder-split.md)・[docs/catalog-manager-redesign.md](docs/catalog-manager-redesign.md) を作り、§4 の質問の返事待ち。実装はまだ。EGM のスキルはこの環境に無く、EGM レビューはしていない。
+- (2)・(5)：設計書 [docs/advanced-copy-folder-split.md](docs/advanced-copy-folder-split.md)・[docs/catalog-manager-redesign.md](docs/catalog-manager-redesign.md)。ユーザーは「全部推奨で」承認（§5 に記録）。EGM のスキルはこの環境に無く、EGM レビューはしていない。
+- 2.125（(2) 詳細コピーのフォルダ分け）：「Organize into Folders」の下に Camera Make・Camera Model・Lens Make・Lens Model・Year・Month・Date（＋Split events）。振り分けは `AdvancedCopyPlanner.plan`（写真ごとの相対パス）1 つにまとめ、コピー・予定フォルダ・Unselect existing files の 3 か所で使う（3 重の処理を削除）。値が無いと `Unknown …`、前の段と同じ値（大文字小文字無視）の段は省く、イベントはカメラ・レンズのグループの中で区切り年・月はイベントの最初の 1 枚。段の選択は `advancedCopyFolderLevels` に保存（初期値 Date のみ＝今までと同じ）。コピー先ツリーは入れ子の予定フォルダを出し、予定の親を自動で開く（`FolderTreeModel.virtualParents`、保存しない）。プレビューは 1000 件超でもカメラ・レンズの段があれば EXIF を読む（遅くなりうる）。
+- 2.126（(5) カタログ管理画面）：ディスク上のフォルダを「Library」、中を「Catalog」と呼び分け。上の帯に Library の名前・場所・Show in Finder・New Library…・Open Library…・Open Recent（`RecentCatalogLibraries`、10 件）。下は表（Name・Photos・Modified、並べ替え可）、右クリックで Open・Rename…・Delete…、ダブルクリックと Return で切り替えて閉じる、`+`／`−`、削除の確認に枚数。設計との差は設計書 §6。
 - テスト：`CatalogDirectoryMigrationTests` に 1 件（.svdata を外す）、`InspectorCommonFieldsTests` に 2 件（レンズの表示・入力先）。全体テスト（`SKIP_SLOW=1`）401 件、失敗 0、スキップ 12、約 2 分、キャッシュなし。リリース構成で 2.124 のアプリと ZIP を作り直し、署名検証を通した。
-- 未確認：実機でのカーソルの点滅、レンズの行のダブルクリックとダイアログ。
-- 次の手順：(2)・(5) の返事を受けて設計書の §5 を埋め、実装。push・main へのマージは未指示。
+- 2.125〜2.126 のテスト：`AdvancedCopyPlannerTests` を新しい振り分けに書き換え＋4 件（段の順と同じ値の省略、似ているだけの値・置き換え、不明の日付・段なし、カメラごとのイベントと年越し）、`FolderTreeModelTests` に 1 件（入れ子の予定）、`CatalogManagerTests` 2 件（最近の Library、新しい名前）。全体テスト（`SKIP_SLOW=1`）408 件、失敗 1（`RawMetadataTests.testRawMetadataImmutability` の一時フォルダ削除の権限エラー。既知の不安定テストで単独では成功）、スキップ 12、約 2.5 分、キャッシュなし。一時テストで詳細コピーのオプション欄とカタログ管理画面を画像にして並びを確認（コミットしていない）。
+- 未確認：実機でのカーソルの点滅、レンズの行のダブルクリックとダイアログ、詳細コピーの入れ子の予定フォルダの表示と実際のコピー、カタログ管理画面の操作（Open Recent・+／−・右クリック）。
+- 次の手順：ユーザーの実機確認。push・main へのマージは未指示。
 
 ## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
 
