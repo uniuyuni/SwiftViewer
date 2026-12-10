@@ -180,134 +180,29 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
 
     func unselectExistingFiles() {
         guard let dest = selectedDestinationFolder else { return }
-
-        // This logic needs to mirror the preview logic to know where files *would* go
-        // But for simplicity, if organizeByDate is OFF, we just check the root.
-        // If organizeByDate is ON, it's complex because we need to calculate the destination path for each file.
-        // For now, let's implement a robust check that uses the same logic as preview generation.
-
         isLoading = true
         processingStage = "Checking existing files..."
 
+        let selected = files.filter { selectedFileIDs.contains($0.id) }
+        let levels = activeFolderLevels
+        let split = splitEvents
+        let gap = eventSplitGap
+        let format = dateFormat
         Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self = self else { return }
-
-            // Capture state
-            let currentFiles = await self.files
-            let currentSelection = await self.selectedFileIDs
-            let organize = await self.organizeByDate
-            let split = await self.splitEvents
-            let gap = await self.eventSplitGap
-            let format = await self.dateFormat
-
+            guard let self else { return }
+            // コピーと同じ振り分けで行き先を決め、同じ名前のファイルがあれば外す。
+            let sources = await Self.planSources(selected, levels: levels, fast: false)
             var toDeselect: Set<String> = []
-
-            // If NOT organizing, simple check
-            if !organize {
-                for file in currentFiles where currentSelection.contains(file.id) {
-                    let destURL = dest.appendingPathComponent(file.url.lastPathComponent)
-                    if FileManager.default.fileExists(atPath: destURL.path) {
-                        toDeselect.insert(file.id)
-                    }
-                }
-            } else {
-                // Complex check with dates
-                // We reuse the logic from updatePreview essentially, but just for checking existence
-                // 1. Get dates
-                // ... (Simplified: just check if ANY file with same name exists in ANY subfolder? No, that's too aggressive)
-                // We must calculate the exact path.
-
-                // For the sake of the user request "Unselect existing files", we should probably rely on the "Conflict" status
-                // that we already calculate in updatePreview?
-                // Actually, updatePreview calculates `virtualFolders` with `isConflict`.
-                // But it doesn't map back to individual files easily.
-
-                // Let's do a best-effort check:
-                // If we are organizing by date, we check if the file exists in the expected date folder.
-
-                // ... Implementation detail: Re-calculating dates here is expensive.
-                // Alternative: The user probably just wants to avoid duplicates.
-
-                // Let's implement the full logic properly.
-
-                // 1. Get dates (Batch)
-                let imageFiles = currentFiles.filter {
-                    let ext = $0.url.pathExtension.lowercased()
-                    return FileConstants.allowedImageExtensions.contains(ext)
-                }
-                let imageURLs = imageFiles.map { $0.url }
-                let exifData = await ExifReader.shared.readExifBatch(from: imageURLs)
-
-                func getDate(for file: FileItem) -> Date? {
-                    if let meta = exifData[file.url], let dt = meta.dateTimeOriginal { return dt }
-                    return file.creationDate
-                }
-
-                let formatter = DateFormatter()
-                formatter.dateFormat = format
-
-                // Sort if splitting events
-                var filesWithDates: [(FileItem, Date)] = []
-                for file in currentFiles where currentSelection.contains(file.id) {
-                    let date = getDate(for: file) ?? Date.distantPast
-                    filesWithDates.append((file, date))
-                }
-
-                if split {
-                    filesWithDates.sort { $0.1 < $1.1 }
-                    var lastDate: Date?
-                    var eventStart: Date?
-                    var currentEventFiles: [FileItem] = []
-
-                    // Helper to process event
-                    func processEvent(start: Date?, files: [FileItem]) {
-                        guard let start = start else { return }
-                        formatter.dateFormat = "yyyy-MM-dd_HHmm"
-                        let folderName = formatter.string(from: start)
-                        let targetFolder = dest.appendingPathComponent(folderName)
-
-                        for file in files {
-                            let destFile = targetFolder.appendingPathComponent(
-                                file.url.lastPathComponent)
-                            if FileManager.default.fileExists(atPath: destFile.path) {
-                                toDeselect.insert(file.id)
-                            }
-                        }
-                    }
-
-                    for (file, date) in filesWithDates {
-                        if date == Date.distantPast { continue }
-                        if let last = lastDate {
-                            let diff = date.timeIntervalSince(last)
-                            if diff > Double(gap * 60) {
-                                processEvent(start: eventStart, files: currentEventFiles)
-                                currentEventFiles = []
-                                eventStart = date
-                            }
-                        } else {
-                            eventStart = date
-                        }
-                        currentEventFiles.append(file)
-                        lastDate = date
-                    }
-                    processEvent(start: eventStart, files: currentEventFiles)
-
-                } else {
-                    // Simple date grouping
-                    for (file, date) in filesWithDates {
-                        if date == Date.distantPast { continue }
-                        let folderName = formatter.string(from: date)
-                        let targetFolder = dest.appendingPathComponent(folderName)
-                        let destFile = targetFolder.appendingPathComponent(
-                            file.url.lastPathComponent)
-                        if FileManager.default.fileExists(atPath: destFile.path) {
-                            toDeselect.insert(file.id)
-                        }
-                    }
+            for group in AdvancedCopyPlanner.plan(
+                sources, levels: levels, splitEvents: split, gapMinutes: gap, dayFormat: format)
+            {
+                let folder = group.path.isEmpty ? dest : dest.appendingPathComponent(group.path)
+                for file in group.files
+                where FileManager.default.fileExists(atPath: folder.appendingPathComponent(file.url.lastPathComponent).path) {
+                    toDeselect.insert(file.id)
                 }
             }
-
-            let idsToDeselect = toDeselect // Capture as immutable
+            let idsToDeselect = toDeselect
             await MainActor.run {
                 self.selectedFileIDs.subtract(idsToDeselect)
                 self.isLoading = false
@@ -316,13 +211,51 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         }
     }
 
+    /// 振り分けに使う日付とメタデータを読む。日付は撮影日時（EXIF）→ ファイルの作成日時の順。
+    /// `fast`（プレビューで 1000 件を超えるとき）はカメラ・レンズの段が無ければ EXIF を読まない。
+    nonisolated static func planSources(
+        _ files: [FileItem], levels: Set<AdvancedCopyPlanner.Level>, fast: Bool
+    ) async -> [AdvancedCopyPlanner.Source] {
+        let needsMetadata = levels.contains(where: \.needsMetadata)
+        var exifData: [URL: ExifMetadata] = [:]
+        if !fast || needsMetadata {
+            let imageURLs = files.map(\.url).filter {
+                FileConstants.allowedImageExtensions.contains($0.pathExtension.lowercased())
+            }
+            if !imageURLs.isEmpty { exifData = await ExifReader.shared.readExifBatch(from: imageURLs) }
+        }
+        return files.map { file in
+            let metadata = exifData[file.url]
+            let date = metadata?.dateTimeOriginal ?? file.creationDate
+                ?? (try? FileManager.default.attributesOfItem(atPath: file.url.path)[.creationDate] as? Date)
+            return AdvancedCopyPlanner.Source(file: file, date: date, metadata: metadata)
+        }
+    }
+
     /// ⌘A：1件でもコピーから外れていれば全件をコピーに入れ、全件入っていれば全件外す。
     func selectAllFiles() {
         selectedFileIDs = selectedFileIDs.isSuperset(of: allFileIDs) ? [] : allFileIDs
     }
 
-    @Published var organizeByDate: Bool = true
+    /// 「Organize into Folders」。切るとコピー先の直下へそのまま入れる。
+    @Published var organizeIntoFolders: Bool = true
+    /// フォルダ分けの段（保存する）。初期値は今までと同じ Date だけ。
+    @Published var folderLevels: Set<AdvancedCopyPlanner.Level> = AdvancedCopyViewModel.savedFolderLevels() {
+        didSet {
+            UserDefaults.standard.set(folderLevels.map(\.rawValue).sorted(), forKey: Self.folderLevelsKey)
+        }
+    }
     @Published var splitEvents: Bool = false
+    static let folderLevelsKey = "advancedCopyFolderLevels"
+
+    private static func savedFolderLevels() -> Set<AdvancedCopyPlanner.Level> {
+        guard let saved = UserDefaults.standard.stringArray(forKey: folderLevelsKey) else { return [.date] }
+        return Set(saved.compactMap(AdvancedCopyPlanner.Level.init(rawValue:)))
+    }
+
+    /// 実際に使う段（親を切っていれば無し）。
+    var activeFolderLevels: Set<AdvancedCopyPlanner.Level> { organizeIntoFolders ? folderLevels : [] }
+
     @Published var eventSplitGap: Int = UserDefaults.standard.integer(forKey: "advancedCopyEventSplitGap") == 0 ? 30 : UserDefaults.standard.integer(forKey: "advancedCopyEventSplitGap") {
         didSet {
             UserDefaults.standard.set(eventSplitGap, forKey: "advancedCopyEventSplitGap")
@@ -443,7 +376,9 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         )
 
         // Construct a unique key for the current options that affect folder structure
-        let currentOptions = "\(organizeByDate)-\(splitEvents)-\(eventSplitGap)-\(dateFormat)"
+        let levels = activeFolderLevels
+        let currentOptions =
+            "\(levels.map(\.rawValue).sorted())-\(splitEvents)-\(eventSplitGap)-\(dateFormat)"
         let currentSignature = filesSignature
 
         // Check cache (selection no longer affects the structure)
@@ -455,7 +390,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
             return
         }
 
-        guard organizeByDate, !files.isEmpty else {
+        guard !levels.isEmpty, !files.isEmpty else {
             virtualFolders = []
             virtualFolderFileMapping = [:]
             self.lastProcessedDestination = destination
@@ -475,150 +410,23 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         let currentGap = eventSplitGap
 
         previewTask = Task.detached(priority: .userInitiated) {
-            if Task.isCancelled { return }
-
-            let filesToProcess = currentFiles
-            Logger.shared.log(
-                "AdvancedCopyViewModel: Generating preview for \(filesToProcess.count) files.")
-
-            if filesToProcess.isEmpty {
-                await MainActor.run {
-                    self.virtualFolders = []
-                    self.virtualFolderFileMapping = [:]
-                    self.isLoading = false
-                }
-                return
-            }
-
-            let formatter = DateFormatter()
-            formatter.dateFormat = currentDateFormat
-
-            func getDetachedDate(for url: URL) async -> Date? {
-                if let date = await ExifReader.shared.readExif(from: url)?.dateTimeOriginal {
-                    return date
-                }
-                return try? FileManager.default.attributesOfItem(atPath: url.path)[.creationDate]
-                    as? Date
-            }
-
-            let imageFiles = filesToProcess.filter {
-                let ext = $0.url.pathExtension.lowercased()
-                return FileConstants.allowedImageExtensions.contains(ext)
-            }
-
-            // Optimization: If too many files, skip Exif for preview and use FileSystem date.
-            let useFastPreview = filesToProcess.count > 1000
-            if useFastPreview {
-                Logger.shared.log(
-                    "AdvancedCopyViewModel: Large dataset (\(filesToProcess.count) items). Using FileSystem dates for preview."
-                )
-            }
-
-            var exifData: [URL: ExifMetadata] = [:]
-            if !useFastPreview {
-                let imageURLs = imageFiles.map { $0.url }
-                if !imageURLs.isEmpty {
-                    await MainActor.run {
-                        self.processingStage = "Reading Metadata (\(imageURLs.count))..."
-                    }
-                    Logger.shared.log(
-                        "AdvancedCopyViewModel: Batch reading Exif for \(imageURLs.count) files.")
-                    exifData = await ExifReader.shared.readExifBatch(from: imageURLs)
-                }
-            }
-
-            var filesWithDates: [(FileItem, Date)] = []
-            for file in filesToProcess {
-                if Task.isCancelled { return }
-                var date: Date?
-                if let meta = exifData[file.url], let dt = meta.dateTimeOriginal {
-                    date = dt
-                } else if let creation = file.creationDate {
-                    date = creation
-                } else {
-                    date = await getDetachedDate(for: file.url)
-                }
-                filesWithDates.append((file, date ?? Date.distantPast))
-            }
-
-            // Group files by destination folder name
-            var folderNameToFiles: [String: [FileItem]] = [:]
-
-            if currentSplitEvents {
-                let sortedFiles = filesWithDates.sorted { $0.1 < $1.1 }
-
-                var eventStartDate: Date?
-                var lastDate: Date?
-                var currentEventFiles: [FileItem] = []
-
-                func closeEvent() {
-                    if let start = eventStartDate, !currentEventFiles.isEmpty {
-                        formatter.dateFormat = "yyyy-MM-dd_HHmm"
-                        let name = formatter.string(from: start)
-                        folderNameToFiles[name, default: []].append(contentsOf: currentEventFiles)
-                    }
-                    currentEventFiles = []
-                }
-
-                for (file, date) in sortedFiles {
-                    if Task.isCancelled { return }
-                    if date == Date.distantPast { continue }
-
-                    if let last = lastDate {
-                        let gap = date.timeIntervalSince(last)
-                        if gap > Double(currentGap * 60) {
-                            closeEvent()
-                            eventStartDate = date
-                        }
-                    } else {
-                        eventStartDate = date
-                    }
-                    currentEventFiles.append(file)
-                    lastDate = date
-                }
-                closeEvent()
-            } else {
-                for (file, date) in filesWithDates {
-                    if Task.isCancelled { return }
-                    if date != Date.distantPast {
-                        let name = formatter.string(from: date)
-                        folderNameToFiles[name, default: []].append(file)
-                    }
-                }
-            }
-
             defer {
                 Task { @MainActor in
-                    if !Task.isCancelled {
-                        self.isLoading = false
-                    }
+                    if !Task.isCancelled { self.isLoading = false }
                 }
             }
-
+            // 1000 件を超えるときは、カメラ・レンズの段が無ければ EXIF を読まずにファイルの日付で出す。
+            let fast = currentFiles.count > 1000
+            if !fast || levels.contains(where: \.needsMetadata) {
+                await MainActor.run { self.processingStage = "Reading Metadata (\(currentFiles.count))..." }
+            }
+            let sources = await Self.planSources(currentFiles, levels: levels, fast: fast)
             if Task.isCancelled { return }
-
-            Logger.shared.log("AdvancedCopyViewModel: Generated folder names: \(folderNameToFiles.keys)")
-
-            // Build virtualFolders and the URL → file-IDs mapping in one pass.
-            var createdFolders: [FileItem] = []
-            var mapping: [URL: Set<String>] = [:]
-
-            for (name, fileItems) in folderNameToFiles {
-                if Task.isCancelled { return }
-                let url = destination.appendingPathComponent(name).standardizedFileURL
-                mapping[url] = Set(fileItems.map { $0.id })
-
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
-                    var item = FileItem(url: url, isDirectory: true, isAvailable: true)
-                    item.isConflict = true
-                    createdFolders.append(item)
-                } else {
-                    createdFolders.append(FileItem(url: url, isDirectory: true, isAvailable: false))
-                }
-            }
-
-            let result = createdFolders.sorted { $0.name < $1.name }
+            let groups = AdvancedCopyPlanner.plan(
+                sources, levels: levels, splitEvents: currentSplitEvents, gapMinutes: currentGap,
+                dayFormat: currentDateFormat)
+            if Task.isCancelled { return }
+            let (result, mapping) = Self.previewFolders(groups, destination: destination)
 
             await MainActor.run {
                 guard !Task.isCancelled else { return }
@@ -630,22 +438,41 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                 self.lastProcessedDestination = destination
                 self.lastProcessedOptions = currentOptions
                 self.lastProcessedFilesSignature = currentSignature
-                let conflictCount = result.filter { $0.isConflict }.count
                 Logger.shared.log(
-                    "AdvancedCopyViewModel: Preview updated with \(result.count) virtual folders (\(conflictCount) conflicts)."
+                    "AdvancedCopyViewModel: Preview updated with \(mapping.count) destination folders."
                 )
             }
         }
     }
 
-    private var filesSignature: Int = 0
-
-    private func getDate(for url: URL) async -> Date? {
-        if let date = await ExifReader.shared.readExif(from: url)?.dateTimeOriginal {
-            return date
+    /// コピー先のツリーに出す予定のフォルダと、いちばん下のフォルダ → ファイルの対応。
+    /// いちばん下のフォルダは、まだ無ければ灰色、既にあれば赤（`isConflict`）。途中の段は、まだ無ければ
+    /// 灰色、既にあれば普通のフォルダとして出す（入れ子の予定を開いて見られるように、一覧に入れておく）。
+    nonisolated static func previewFolders(
+        _ groups: [(path: String, files: [FileItem])], destination: URL
+    ) -> (folders: [FileItem], mapping: [URL: Set<String>]) {
+        var mapping: [URL: Set<String>] = [:]
+        var folders: [String: FileItem] = [:]
+        func exists(_ url: URL) -> Bool {
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
         }
-        return try? FileManager.default.attributesOfItem(atPath: url.path)[.creationDate] as? Date
+        for group in groups where !group.path.isEmpty {
+            let leaf = destination.appendingPathComponent(group.path).standardizedFileURL
+            mapping[leaf, default: []].formUnion(group.files.map(\.id))
+            var item = FileItem(url: leaf, isDirectory: true, isAvailable: exists(leaf))
+            item.isConflict = item.isAvailable
+            folders[leaf.path] = item
+            var parent = leaf.deletingLastPathComponent()
+            while parent.path.count > destination.standardizedFileURL.path.count, folders[parent.path] == nil {
+                folders[parent.path] = FileItem(url: parent, isDirectory: true, isAvailable: exists(parent))
+                parent = parent.deletingLastPathComponent()
+            }
+        }
+        return (folders.values.sorted { $0.url.path < $1.url.path }, mapping)
     }
+
+    private var filesSignature: Int = 0
 
     private let fileSystemService = FileSystemService.shared
 
@@ -858,7 +685,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         statusMessage = "Copying \(filesToCopy.count) items..."
 
         // Capture values for detached task
-        let organizeByDate = self.organizeByDate
+        let levels = self.activeFolderLevels
         let splitEvents = self.splitEvents
         let eventSplitGap = self.eventSplitGap
         let addToCatalog = self.addToCatalog
@@ -871,43 +698,24 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
             var copiedURLs: [URL] = []
             var lastUpdate = Date()
 
-            // 1. Batch read Exif for ALL images to speed up date analysis
-            let imageFiles = filesToCopy.filter {
-                let ext = $0.url.pathExtension.lowercased()
-                return FileConstants.allowedImageExtensions.contains(ext)
-            }
-
-            var exifData: [URL: ExifMetadata] = [:]
-            if !imageFiles.isEmpty {
-                await MainActor.run {
-                    self.statusMessage = "Reading Metadata (\(imageFiles.count))..."
-                }
-                let imageURLs = imageFiles.map { $0.url }
-                exifData = await ExifReader.shared.readExifBatch(from: imageURLs)
-            }
-
-            // 撮影日時（EXIF）→ ファイルの作成日時の順で使う。どちらも無ければ「日付不明」にまとめる。
-            func getDate(for file: FileItem) -> Date? {
-                if let date = exifData[file.url]?.dateTimeOriginal { return date }
-                if let creation = file.creationDate { return creation }
-                return try? FileManager.default.attributesOfItem(atPath: file.url.path)[.creationDate] as? Date
-            }
-
-            let events: [(folderName: String, files: [FileItem])]
-            if organizeByDate {
-                await MainActor.run { self.statusMessage = "Analyzing dates..." }
-                events = AdvancedCopyPlanner.groups(
-                    for: filesToCopy.map { ($0, getDate(for: $0)) }, splitEvents: splitEvents,
-                    gapMinutes: eventSplitGap, dayFormat: dayFormat)
-            } else {
+            // 振り分け（日付・カメラ・レンズ）に使う情報を読む。段が無ければ読まない。
+            let events: [(path: String, files: [FileItem])]
+            if levels.isEmpty {
                 events = [("", filesToCopy)]
+            } else {
+                await MainActor.run { self.statusMessage = "Reading Metadata (\(filesToCopy.count))..." }
+                let sources = await Self.planSources(filesToCopy, levels: levels, fast: false)
+                await MainActor.run { self.statusMessage = "Analyzing dates..." }
+                events = AdvancedCopyPlanner.plan(
+                    sources, levels: levels, splitEvents: splitEvents, gapMinutes: eventSplitGap,
+                    dayFormat: dayFormat)
             }
 
             var skipped = 0
             var failures: [String] = []
             for event in events {
                 let targetFolder =
-                    event.folderName.isEmpty ? destURL : destURL.appendingPathComponent(event.folderName)
+                    event.path.isEmpty ? destURL : destURL.appendingPathComponent(event.path)
                 do {
                     try FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
                 } catch {

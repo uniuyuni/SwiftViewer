@@ -169,7 +169,7 @@ final class AdvancedCopyFileGridTests: XCTestCase {
         addTeardownBlock { window.orderOut(nil); window.contentView = nil }
 
         // 日付の読み取り（実際の予定作り）は動かさず、予定はこのテストで与える。
-        model.organizeByDate = false
+        model.organizeIntoFolders = false
         model.destinationRootFolders = [FileItem(url: root, isDirectory: true)]
         model.selectedDestinationFolder = root
         model.virtualFolderFileMapping = [existing: Set(model.files.prefix(2).map(\.id)),

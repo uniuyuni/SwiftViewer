@@ -35,7 +35,8 @@ public struct AdvancedCopyView: View {
             await viewModel.loadRootFolders()
         }
         // Trigger preview updates explicitly when options change
-        .onChange(of: viewModel.organizeByDate) { _, _ in viewModel.updatePreview() }
+        .onChange(of: viewModel.organizeIntoFolders) { _, _ in viewModel.updatePreview() }
+        .onChange(of: viewModel.folderLevels) { _, _ in viewModel.updatePreview() }
         .onChange(of: viewModel.splitEvents) { _, _ in viewModel.updatePreview() }
         .onChange(of: viewModel.eventSplitGap) { _, _ in viewModel.updatePreview() }
         .onChange(of: viewModel.dateFormat) { _, _ in viewModel.updatePreview() }
@@ -244,18 +245,24 @@ public struct AdvancedCopyView: View {
                 
                 Divider()
                 
-                Toggle("Organize by Date (YYYY-MM-DD)", isOn: $viewModel.organizeByDate)
-                
-                if viewModel.organizeByDate {
-                    Toggle("Split events", isOn: $viewModel.splitEvents)
-                        .padding(.leading)
-                    
-                    if viewModel.splitEvents {
-                        HStack {
-                            Stepper("Gap: \(viewModel.eventSplitGap) min", value: $viewModel.eventSplitGap, in: 1...1440)
+                // フォルダ分け：入れた段だけが、この並びの順に階層になる（docs/advanced-copy-folder-split.md）。
+                Toggle("Organize into Folders", isOn: $viewModel.organizeIntoFolders)
+
+                if viewModel.organizeIntoFolders {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(AdvancedCopyPlanner.Level.allCases, id: \.self) { level in
+                            Toggle(level.title, isOn: levelBinding(level))
                         }
-                        .padding(.leading)
+                        if viewModel.folderLevels.contains(.date) {
+                            Toggle("Split events", isOn: $viewModel.splitEvents)
+                                .padding(.leading)
+                            if viewModel.splitEvents {
+                                Stepper("Gap: \(viewModel.eventSplitGap) min", value: $viewModel.eventSplitGap, in: 1...1440)
+                                    .padding(.leading, 40)
+                            }
+                        }
                     }
+                    .padding(.leading)
                 }
             }
             .padding()
@@ -263,6 +270,14 @@ public struct AdvancedCopyView: View {
         }
     }
     
+    private func levelBinding(_ level: AdvancedCopyPlanner.Level) -> Binding<Bool> {
+        Binding(
+            get: { viewModel.folderLevels.contains(level) },
+            set: { isOn in
+                if isOn { viewModel.folderLevels.insert(level) } else { viewModel.folderLevels.remove(level) }
+            })
+    }
+
     private var footerView: some View {
         HStack {
             Button("Close") {

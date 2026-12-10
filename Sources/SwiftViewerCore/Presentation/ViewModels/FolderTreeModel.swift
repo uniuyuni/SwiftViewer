@@ -98,6 +98,8 @@ final class FolderTreeModel {
 
     /// 予定のフォルダ（親のパスごと）。読み込んだ子フォルダに混ぜて出す。
     private var virtualByParent: [String: [FileItem]] = [:]
+    /// 予定のフォルダの親。入れ子の予定（`カメラ/レンズ/日付` など）が見えるよう自動で開く（保存しない）。
+    private var virtualParents: Set<String> = []
     private(set) var accessories: [String: Accessory] = [:]
 
     /// 下位フォルダを含めた件数も数えて出す（「下位フォルダの内容を含める」が入っているとき）。
@@ -191,18 +193,23 @@ final class FolderTreeModel {
 
     /// 読むまでは「子がある」として開閉印を出し、読んで空なら消す。
     func isExpandable(_ node: FolderNode) -> Bool {
-        if node.isPlaceholder || !node.item.isAvailable { return false }
+        if node.isPlaceholder { return false }
+        // まだ無い予定のフォルダは、下に予定のフォルダがあるときだけ開ける。
+        if !node.item.isAvailable { return !node.children.isEmpty }
         return node.state != .loaded || !node.children.isEmpty
     }
 
-    func isExpanded(_ node: FolderNode) -> Bool { expandedFolders.contains(node.url.path) }
+    func isExpanded(_ node: FolderNode) -> Bool {
+        expandedFolders.contains(node.url.path) || virtualParents.contains(node.url.path)
+    }
 
     // MARK: - 開閉
 
     /// ユーザー操作（または復元）でノードが開いた。
     func didExpand(_ node: FolderNode) {
         guard !node.isPlaceholder, node.item.isAvailable else { return }
-        expandedFolders.insert(node.url.path)
+        // 予定のフォルダを見せるために自動で開いたものは、開いた状態として保存しない。
+        if !virtualParents.contains(node.url.path) { expandedFolders.insert(node.url.path) }
         if node.state == .notLoaded || node.isStale { load(node) }
     }
 
@@ -255,12 +262,16 @@ final class FolderTreeModel {
         let newChildren = items.map { item -> FolderNode in
             // 「まだ無い」と「ある」が入れ替わったノードは作り直す（読み込みの状態が違うため）。
             guard let existing = old[item.url.path], existing.item.isAvailable == item.isAvailable else {
-                return FolderNode(rootIndex: node.rootIndex, item: item, parent: node)
+                let child = FolderNode(rootIndex: node.rootIndex, item: item, parent: node)
+                // まだ無い予定のフォルダは読まないので、下の予定をここで入れる。
+                if !item.isAvailable { rebuildChildren(of: child) }
+                return child
             }
             if existing.item.isConflict != item.isConflict {
                 existing.item = item
                 flagsChanged = true
             }
+            if !existing.item.isAvailable, rebuildChildren(of: existing) { flagsChanged = true }
             return existing
         }
         let changed = node.state != .loaded || flagsChanged
@@ -300,8 +311,9 @@ final class FolderTreeModel {
         }
         let affected = Set(grouped.keys).union(virtualByParent.keys)
         virtualByParent = grouped
+        virtualParents = Set(grouped.keys)
         for path in affected {
-            for node in instantiatedNodes(atPath: path) where node.state == .loaded && node.item.isAvailable {
+            for node in instantiatedNodes(atPath: path) where node.state == .loaded {
                 if rebuildChildren(of: node) { onChange?(.reload(node, children: true)) }
             }
         }
