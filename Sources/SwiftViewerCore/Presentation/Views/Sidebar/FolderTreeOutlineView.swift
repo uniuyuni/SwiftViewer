@@ -766,7 +766,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             let name = node.name
             // メニューが閉じてからダイアログを出す。
             guard let rename = actions.rename else { return }
-            DispatchQueue.main.async {
+            TextInputAlert.presentLater {
                 if let newName = TextInputAlert.run(title: "Rename Folder", text: name, confirmTitle: "Rename") {
                     rename(url, newName)
                 }
@@ -775,7 +775,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
 
         @objc private func newFolder(_ sender: NSMenuItem) {
             guard let node = sender.representedObject as? FolderNode, let create = actions.createFolder else { return }
-            DispatchQueue.main.async { [weak self] in
+            TextInputAlert.presentLater { [weak self] in
                 guard let self,
                       let name = TextInputAlert.run(
                         title: "New Folder", placeholder: "Folder Name", confirmTitle: "Create") else { return }

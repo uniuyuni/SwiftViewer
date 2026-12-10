@@ -33,6 +33,11 @@ public struct CatalogPackage: Codable, Equatable {
         }
     }
     
+    /// 新しく作るカタログの場所。旧形式の拡張子 .svdata が付いていれば外す。
+    static func newCatalogLocation(for url: URL) -> URL {
+        url.pathExtension.lowercased() == "svdata" ? url.deletingPathExtension() : url
+    }
+
     static func legacyLocation(for defaultURL: URL) -> URL {
         defaultURL.appendingPathExtension("svdata")
     }

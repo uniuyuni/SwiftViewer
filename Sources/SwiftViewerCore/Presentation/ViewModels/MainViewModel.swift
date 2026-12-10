@@ -441,13 +441,11 @@ public class MainViewModel: ObservableObject {
     func createNewCatalog() {
         let panel = NSSavePanel()
         panel.title = "Create New Catalog"
-        if let type = UTType(filenameExtension: "svdata") {
-            panel.allowedContentTypes = [type]
-        }
+        // カタログは拡張子の無い普通のフォルダ（既定の「SwiftViewer Catalog」と同じ）。旧形式の .svdata は付けない。
         panel.nameFieldStringValue = "New Catalog"
 
         if panel.runModal() == .OK, let url = panel.url {
-            CatalogService.shared.createCatalog(at: url)
+            CatalogService.shared.createCatalog(at: CatalogPackage.newCatalogLocation(for: url))
             NotificationCenter.default.post(name: .requestPresentCatalogManager, object: nil)
         }
     }

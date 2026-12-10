@@ -2,6 +2,13 @@ import XCTest
 @testable import SwiftViewerCore
 
 final class CatalogDirectoryMigrationTests: XCTestCase {
+    /// 新しく作るカタログは拡張子の無いフォルダ（旧形式の .svdata を付けない）。
+    func testNewCatalogLocationDropsLegacyExtension() {
+        let folder = URL(fileURLWithPath: "/tmp/My Catalog", isDirectory: true)
+        XCTAssertEqual(CatalogPackage.newCatalogLocation(for: folder.appendingPathExtension("svdata")).path, folder.path)
+        XCTAssertEqual(CatalogPackage.newCatalogLocation(for: folder).path, folder.path)
+    }
+
     func testStartupMovesWholeDirectoryAndReopensRememberedCatalog() throws {
         let destination = try makeDestination()
         let legacy = CatalogPackage(url: CatalogPackage.legacyLocation(for: destination))
