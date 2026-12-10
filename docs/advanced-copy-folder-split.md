@@ -1,6 +1,6 @@
 # 詳細コピーのフォルダ分け（カメラ・レンズ・年・月）設計案
 
-状態：**案（ユーザーの確認待ち）**。2026-12-11、ブランチ `claude/project-thread-0dqiyf`。
+状態：**承認済み（2026-12-11、§4 はすべて推奨どおり）**。2026-12-11、ブランチ `claude/project-thread-0dqiyf`。
 
 ## 1. 依頼（ユーザー、2026-12-11）
 
@@ -67,6 +67,10 @@
 4. **同じ値の省略**は「完全に同じ（大文字小文字は無視）」だけでよいか。`Canon` と `Canon EOS R5` のような「含む」関係はまとめない案にしている。
 5. **親の名前**：英語表示の決まりに合わせて「Organize into Folders」でよいか。
 
-## 5. 決まったこと
+## 5. 決まったこと（ユーザー、2026-12-11「全部推奨で」）
 
-（確認後に記入）
+1. 値が無いときは `Unknown Camera Make`・`Unknown Camera Model`・`Unknown Lens Make`・`Unknown Lens Model` のフォルダに入れる（案 A）。
+2. Year・Month と Date を両方入れても Date は `yyyy-MM-dd` のまま。
+3. Month だけでも Year を自動では入れない。
+4. 同じ値とみなすのは、大文字小文字と前後の空白を無視して完全に同じときだけ。
+5. 親は「Organize into Folders」。
