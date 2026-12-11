@@ -17,7 +17,7 @@
 - 2.127（ユーザー指摘：画面を Library にしたのに既定のフォルダ名がカタログのまま）：既定のフォルダを `~/Pictures/SwiftViewer Library` に。起動時、新しい場所が無ければ以前の既定（`SwiftViewer Catalog`、無ければ `SwiftViewer Catalog.svdata`）を DB・WAL・オフラインプレビューごと改名し、覚えていた場所がそれなら新しい場所を開く。新しい場所が既にあれば両方残す。改名に失敗したら旧名のまま開く（`CatalogPackage.legacyNames`・`migrateDefaultDirectory`）。フォルダの中の `Catalog.sqlite` の名前と Lightroom プラグインの名前は変えていない。テストは `CatalogDirectoryMigrationTests` を 2 つの旧名で確認する形に。全体テスト（`SKIP_SLOW=1`）1 回目は `FileSystemMonitorTests` の 2 件（監視の時間依存。単独では 8 件成功）が落ちて例外で中断、2 回目は 408 件、失敗 0、スキップ 12、84 秒。リリース構成で 2.127 のアプリと ZIP を作り直し、署名検証を通した。
 - 2.125〜2.126 のテスト：`AdvancedCopyPlannerTests` を新しい振り分けに書き換え＋4 件（段の順と同じ値の省略、似ているだけの値・置き換え、不明の日付・段なし、カメラごとのイベントと年越し）、`FolderTreeModelTests` に 1 件（入れ子の予定）、`CatalogManagerTests` 2 件（最近の Library、新しい名前）。全体テスト（`SKIP_SLOW=1`）408 件、失敗 1（`RawMetadataTests.testRawMetadataImmutability` の一時フォルダ削除の権限エラー。既知の不安定テストで単独では成功）、スキップ 12、約 2.5 分、キャッシュなし。一時テストで詳細コピーのオプション欄とカタログ管理画面を画像にして並びを確認（コミットしていない）。
 - 未確認：実機でのカーソルの点滅、レンズの行のダブルクリックとダイアログ、詳細コピーの入れ子の予定フォルダの表示と実際のコピー、カタログ管理画面の操作（Open Recent・+／−・右クリック）。
-- 次の手順：ユーザーの実機確認。push・main へのマージは未指示。
+- 次の手順：ユーザーの実機確認。2026-12-11 にユーザーの指示で main へ統合して push 済み（7fffa01）。
 
 ## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
 
