@@ -444,7 +444,7 @@ public class MainViewModel: ObservableObject {
     func createNewCatalog() {
         let panel = NSSavePanel()
         panel.title = "New Library"
-        // Library（カタログのフォルダ）は拡張子の無い普通のフォルダ（既定の「SwiftViewer Catalog」と同じ）。
+        // Library（カタログのフォルダ）は拡張子の無い普通のフォルダ（既定の「SwiftViewer Library」と同じ）。
         // 旧形式の .svdata は付けない。
         panel.nameFieldStringValue = "New Library"
 

@@ -25,18 +25,17 @@ public class CatalogService {
     }
 
     static func startupLocation(defaultURL: URL, previousURL: URL?) -> URL {
-        let legacyURL = CatalogPackage.legacyLocation(for: defaultURL)
-        let migrated: Bool
+        let movedFrom: URL?
         do {
-            migrated = try CatalogPackage.migrateDefaultDirectory(to: defaultURL)
+            movedFrom = try CatalogPackage.migrateDefaultDirectory(to: defaultURL)
         } catch {
-            migrated = false
+            movedFrom = nil
             Logger.shared.log("既定のカタログフォルダの名前を変更できませんでした: \(error)")
         }
 
         let manager = FileManager.default
         if let previousURL, previousURL.isFileURL {
-            let moved = migrated && previousURL.standardizedFileURL.path == legacyURL.standardizedFileURL.path
+            let moved = movedFrom?.standardizedFileURL.path == previousURL.standardizedFileURL.path
             let url = moved ? defaultURL : previousURL
             var isDirectory: ObjCBool = false
             if manager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
@@ -48,7 +47,10 @@ public class CatalogService {
         if manager.fileExists(atPath: defaultURL.path, isDirectory: &isDirectory), isDirectory.boolValue {
             return defaultURL
         }
-        if manager.fileExists(atPath: CatalogPackage(url: legacyURL).databaseURL.path) {
+        // 改名できなかった以前の既定のフォルダが残っていれば、それを開く（新しく空のものを作らない）。
+        if let legacyURL = CatalogPackage.legacyLocations(for: defaultURL).first(where: {
+            manager.fileExists(atPath: CatalogPackage(url: $0).databaseURL.path)
+        }) {
             return legacyURL
         }
         return defaultURL
