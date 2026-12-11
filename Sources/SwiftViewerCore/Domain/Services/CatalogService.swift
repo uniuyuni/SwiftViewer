@@ -5,6 +5,9 @@ public class CatalogService {
     public static let shared = CatalogService()
     
     private let lastOpenedCatalogKey = "LastOpenedCatalogPath"
+    /// 最近開いた Library（カタログのフォルダ）。新しい順のパス。
+    static let recentLibrariesKey = "RecentCatalogLibraries"
+    static let recentLibrariesLimit = 10
     public private(set) var currentPackage: CatalogPackage?
     /// 最後にカタログを開けなかったときの説明（画面ができる前の起動時の失敗も後から表示できるように残す）。
     public private(set) var lastOpenFailureMessage: String?
@@ -22,18 +25,17 @@ public class CatalogService {
     }
 
     static func startupLocation(defaultURL: URL, previousURL: URL?) -> URL {
-        let legacyURL = CatalogPackage.legacyLocation(for: defaultURL)
-        let migrated: Bool
+        let movedFrom: URL?
         do {
-            migrated = try CatalogPackage.migrateDefaultDirectory(to: defaultURL)
+            movedFrom = try CatalogPackage.migrateDefaultDirectory(to: defaultURL)
         } catch {
-            migrated = false
+            movedFrom = nil
             Logger.shared.log("既定のカタログフォルダの名前を変更できませんでした: \(error)")
         }
 
         let manager = FileManager.default
         if let previousURL, previousURL.isFileURL {
-            let moved = migrated && previousURL.standardizedFileURL.path == legacyURL.standardizedFileURL.path
+            let moved = movedFrom?.standardizedFileURL.path == previousURL.standardizedFileURL.path
             let url = moved ? defaultURL : previousURL
             var isDirectory: ObjCBool = false
             if manager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
@@ -45,7 +47,10 @@ public class CatalogService {
         if manager.fileExists(atPath: defaultURL.path, isDirectory: &isDirectory), isDirectory.boolValue {
             return defaultURL
         }
-        if manager.fileExists(atPath: CatalogPackage(url: legacyURL).databaseURL.path) {
+        // 改名できなかった以前の既定のフォルダが残っていれば、それを開く（新しく空のものを作らない）。
+        if let legacyURL = CatalogPackage.legacyLocations(for: defaultURL).first(where: {
+            manager.fileExists(atPath: CatalogPackage(url: $0).databaseURL.path)
+        }) {
             return legacyURL
         }
         return defaultURL
@@ -83,7 +88,23 @@ public class CatalogService {
         currentPackage = package
         ThumbnailCacheService.shared.updateCacheDirectory(to: package.thumbnailsURL)
         UserDefaults.standard.set(package.url.absoluteString, forKey: lastOpenedCatalogKey)
+        let recents = UserDefaults.standard.stringArray(forKey: Self.recentLibrariesKey) ?? []
+        UserDefaults.standard.set(Self.recents(recents, adding: package.url), forKey: Self.recentLibrariesKey)
         Logger.shared.log("Opened catalog at: \(package.url.path)")
+    }
+
+    /// 最近開いた Library の一覧に `url` を先頭で足す（同じ場所は 1 つ、上限 `recentLibrariesLimit`）。
+    static func recents(_ paths: [String], adding url: URL) -> [String] {
+        let path = url.standardizedFileURL.path
+        return Array(([path] + paths.filter { $0 != path }).prefix(recentLibrariesLimit))
+    }
+
+    /// 最近開いた Library のうち、今もあるもの（今開いているものを除く）。
+    public var recentLibraryURLs: [URL] {
+        let current = currentPackage?.url.standardizedFileURL.path
+        return (UserDefaults.standard.stringArray(forKey: Self.recentLibrariesKey) ?? [])
+            .filter { $0 != current && FileManager.default.fileExists(atPath: $0) }
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
     private static func reportOpenFailure(url: URL, error: Error) {

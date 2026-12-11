@@ -33,7 +33,7 @@ enum InspectorFields {
 
     static let cameraMake = InspectorField(label: "Make", value: { $0.cameraMake }, fallback: "-")
     static let cameraModel = InspectorField(label: "Model", value: { $0.cameraModel }, fallback: "-")
-    /// レンズ（編集欄）の後に並ぶカメラの行。
+    /// レンズの行（`LensEditing`）の後に並ぶカメラの行。
     static let cameraAfterLens: [InspectorField] = [
         InspectorField(label: "Software", value: { $0.software }, fallback: "-"),
         InspectorField(label: "Serial", value: { $0.serialNumber }, fallback: "-"),
@@ -76,6 +76,48 @@ enum InspectorFields {
                 all.dropFirst().allSatisfy({ field.value($0) == first })
             else { return nil }
             return (field.label, first, field.lineLimit)
+        }
+    }
+}
+
+/// インスペクターのレンズの行。普段は他の行と同じ表示で、値が無いファイルだけ
+/// 行のダブルクリックで入力できる（既にある値は変えない。複数選択では値が無いものだけに入れる）。
+enum LensEditing {
+    enum Field: CaseIterable {
+        case make, model
+
+        var label: String { self == .make ? "Lens Make" : "Lens Name" }
+
+        /// 空白だけの値は「無い」とみなす。
+        func value(_ exif: ExifMetadata) -> String? {
+            let raw = self == .make ? exif.lensMake : exif.lensModel
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        func update(_ text: String) -> MainViewModel.LensMetadataField {
+            self == .make ? .lensMake(text) : .lensModel(text)
+        }
+    }
+
+    static let mixed = "Multiple"
+
+    /// 表示する値。1 件なら値か "-"。複数なら全部同じ値ならそれ、全部無ければ "-"、混在は "Multiple"。
+    /// 読み込み前のファイルが混じる間は分からないので "…"。
+    static func displayValue(_ field: Field, _ metadata: [ExifMetadata?]) -> String {
+        guard metadata.allSatisfy({ $0 != nil }) else { return "…" }
+        let values = Set(metadata.compactMap { $0.map(field.value) })
+        if values.count > 1 { return mixed }
+        return values.first.flatMap { $0 } ?? "-"
+    }
+
+    /// 入力を入れるファイル：メタデータが読めていて、その項目が無く、編集できるもの。
+    static func targets(
+        _ items: [FileItem], field: Field, metadata: (FileItem) -> ExifMetadata?, isEditable: (FileItem) -> Bool
+    ) -> [FileItem] {
+        items.filter { item in
+            guard isEditable(item), let exif = metadata(item) else { return false }
+            return field.value(exif) == nil
         }
     }
 }

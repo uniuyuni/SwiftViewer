@@ -1,14 +1,8 @@
 import CoreData
 import SwiftUI
 
-private struct PendingLensBatchApply {
-    let items: [FileItem]
-    let field: MainViewModel.LensMetadataField
-}
-
 struct InspectorView: View {
     @ObservedObject var viewModel: MainViewModel
-    @State private var pendingLensBatch: PendingLensBatchApply?
 
     init(viewModel: MainViewModel) {
         self.viewModel = viewModel
@@ -52,28 +46,6 @@ struct InspectorView: View {
                 .foregroundColor(Color(nsColor: .separatorColor)),
             alignment: .leading
         )
-        .confirmationDialog(
-            "レンズ情報の一括更新",
-            isPresented: Binding(
-                get: { pendingLensBatch != nil },
-                set: { if !$0 { pendingLensBatch = nil } }
-            ),
-            titleVisibility: .visible,
-            presenting: pendingLensBatch
-        ) { pending in
-            Button("Fix") {
-                viewModel.applyLensMetadata(for: pending.items, field: pending.field)
-                pendingLensBatch = nil
-            }
-            .keyboardShortcut(.defaultAction)
-            Button("キャンセル", role: .cancel) {
-                pendingLensBatch = nil
-            }
-        } message: { pending in
-            Text(
-                "選択中の \(pending.items.count) 件にレンズ情報を反映します。RAW はファイルへ書き込みません（カタログに登録がある場合はカタログのみ更新）。JPEG 等は ExifTool で埋め込みます。"
-            )
-        }
     }
 
     private var editableSelection: [FileItem] {
@@ -164,12 +136,7 @@ struct InspectorView: View {
                 Text("Camera").font(.subheadline).bold()
                 fieldRows(InspectorFields.commonRows(
                     [InspectorFields.cameraMake, InspectorFields.cameraModel], in: metadata))
-                MultiLensBatchSection(
-                    selection: selection,
-                    viewModel: viewModel,
-                    isEditableItem: { isEditable($0) },
-                    pendingLensBatch: $pendingLensBatch
-                )
+                lensRows(selection)
                 fieldRows(InspectorFields.commonRows(InspectorFields.cameraAfterLens, in: metadata))
             }
 
@@ -274,6 +241,49 @@ struct InspectorView: View {
         }
     }
 
+    /// レンズの行。値が無いファイルがあるときだけ、ダブルクリックで入力のダイアログを出す。
+    private func lensRows(_ items: [FileItem]) -> some View {
+        let metadata = items.map { viewModel.metadataCache[$0.url.standardizedFileURL] }
+        return ForEach(LensEditing.Field.allCases, id: \.self) { field in
+            let targets = LensEditing.targets(
+                items, field: field, metadata: { viewModel.metadataCache[$0.url.standardizedFileURL] },
+                isEditable: { isEditable($0) })
+            HStack {
+                Text(field.label)
+                Spacer()
+                Text(LensEditing.displayValue(field, metadata))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                guard !targets.isEmpty else { return }
+                editLens(field, targets: targets, selectedCount: items.count)
+            }
+            .help(targets.isEmpty ? "" : "Double-click to enter the \(field.label.lowercased())")
+        }
+    }
+
+    private func editLens(_ field: LensEditing.Field, targets: [FileItem], selectedCount: Int) {
+        var notes: [String] = []
+        if selectedCount > 1 {
+            notes.append("Applies to the \(targets.count) of \(selectedCount) selected items that have no \(field.label.lowercased()).")
+        }
+        if targets.contains(where: isRAW) {
+            notes.append("RAW files are updated in the catalog only.")
+        }
+        if targets.contains(where: { !isRAW($0) }), !viewModel.isExifToolAvailable {
+            notes.append("ExifTool was not found, so the value will not be written into the files.")
+        }
+        TextInputAlert.presentLater {
+            guard let text = TextInputAlert.run(
+                title: field.label, message: notes.isEmpty ? nil : notes.joined(separator: "\n"),
+                placeholder: field.label, confirmTitle: "Set")
+            else { return }
+            viewModel.applyLensMetadata(for: targets, field: field.update(text))
+        }
+    }
+
     private func singleRows(_ fields: [InspectorField], _ exif: ExifMetadata) -> some View {
         fieldRows(fields.compactMap { f in f.singleValue(exif).map { (f.label, $0, f.lineLimit) } })
     }
@@ -332,13 +342,7 @@ struct InspectorView: View {
             Group {
                 Text("Camera").font(.subheadline).bold()
                 singleRows([InspectorFields.cameraMake, InspectorFields.cameraModel], exif)
-                SingleLensMetadataEditor(
-                    viewModel: viewModel,
-                    item: item,
-                    exif: exif,
-                    enabled: isEditable(item),
-                    isRAW: isRAW(item)
-                )
+                lensRows([item])
                 singleRows(InspectorFields.cameraAfterLens, exif)
             }
 
@@ -521,188 +525,6 @@ private struct PreviewCursorLabels: View {
             Text("RGB: (\(c.r), \(c.g), \(c.b))")
         } else {
             Text("RGB: -")
-        }
-    }
-}
-
-// MARK: - Lens metadata editing
-
-private struct SingleLensMetadataEditor: View {
-    @ObservedObject var viewModel: MainViewModel
-    let item: FileItem
-    let exif: ExifMetadata
-    let enabled: Bool
-    let isRAW: Bool
-    @State private var draftMake: String = ""
-    @State private var draftModel: String = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Lens make")
-                    .frame(minWidth: 76, alignment: .leading)
-                TextField("", text: $draftMake)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(!enabled)
-                Button("Fix") {
-                    viewModel.applyLensMetadata(for: [item], field: .lensMake(draftMake))
-                }
-                .disabled(!enabled)
-            }
-            HStack(alignment: .firstTextBaseline) {
-                Text("Lens name")
-                    .frame(minWidth: 76, alignment: .leading)
-                TextField("", text: $draftModel)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(!enabled)
-                Button("Fix") {
-                    viewModel.applyLensMetadata(for: [item], field: .lensModel(draftModel))
-                }
-                .disabled(!enabled)
-            }
-            if !viewModel.isExifToolAvailable, enabled, !isRAW {
-                Text("ExifTool が見つかりません。埋め込みへの書き込みはスキップされます。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .onAppear {
-            sync(from: exif)
-        }
-        .onChange(of: item.id) { _, _ in
-            sync(from: exif)
-        }
-    }
-
-    private func sync(from exif: ExifMetadata) {
-        draftMake = exif.lensMake ?? ""
-        draftModel = exif.lensModel ?? ""
-    }
-}
-
-private struct MultiLensBatchSection: View {
-    let selection: [FileItem]
-    @ObservedObject var viewModel: MainViewModel
-    let isEditableItem: (FileItem) -> Bool
-    @Binding var pendingLensBatch: PendingLensBatchApply?
-    @State private var draftMake: String = ""
-    @State private var draftModel: String = ""
-
-    private var anyLensEditable: Bool {
-        selection.contains(where: isEditableItem)
-    }
-
-    private var selectionSignature: String {
-        selection.map(\.id).sorted().joined(separator: ",")
-    }
-
-    /// Includes cached lens strings so drafts refresh after a batch apply.
-    private var lensSnapshot: String {
-        selection
-            .map { item in
-                let m = cached(item)
-                return "\(item.id)|\(m?.lensMake ?? "\u{FFFC}")|\(m?.lensModel ?? "\u{FFFC}")"
-            }
-            .joined(separator: ";")
-    }
-
-    private func cached(_ item: FileItem) -> ExifMetadata? {
-        viewModel.metadataCache[item.url.standardizedFileURL]
-    }
-
-    private var lensMakeIsUniform: Bool {
-        guard let first = selection.first else { return true }
-        let ref = cached(first)?.lensMake
-        return selection.allSatisfy { cached($0)?.lensMake == ref }
-    }
-
-    private var lensModelIsUniform: Bool {
-        guard let first = selection.first else { return true }
-        let ref = cached(first)?.lensModel
-        return selection.allSatisfy { cached($0)?.lensModel == ref }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Lens (batch)").font(.subheadline).bold()
-
-            HStack(alignment: .firstTextBaseline) {
-                Text("Lens make")
-                    .frame(minWidth: 76, alignment: .leading)
-                TextField("", text: $draftMake)
-                    .textFieldStyle(.roundedBorder)
-                Button("Fix") {
-                    pendingLensBatch = PendingLensBatchApply(
-                        items: selection,
-                        field: .lensMake(draftMake)
-                    )
-                }
-                .disabled(!anyLensEditable)
-            }
-            if !lensMakeIsUniform {
-                Text("（値が複数あります）")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack(alignment: .firstTextBaseline) {
-                Text("Lens name")
-                    .frame(minWidth: 76, alignment: .leading)
-                TextField("", text: $draftModel)
-                    .textFieldStyle(.roundedBorder)
-                Button("Fix") {
-                    pendingLensBatch = PendingLensBatchApply(
-                        items: selection,
-                        field: .lensModel(draftModel)
-                    )
-                }
-                .disabled(!anyLensEditable)
-            }
-            if !lensModelIsUniform {
-                Text("（値が複数あります）")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !viewModel.isExifToolAvailable, anyLensEditable {
-                Text("ExifTool がない場合、JPEG 等への埋め込みは行われません。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-
-            if !anyLensEditable {
-                Text("フォルダモードの RAW のみが選ばれているため、レンズ情報は更新できません。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .opacity(anyLensEditable ? 1.0 : 0.55)
-        .onAppear {
-            syncDrafts()
-        }
-        .onChange(of: selectionSignature) { _, _ in
-            syncDrafts()
-        }
-        .onChange(of: lensSnapshot) { _, _ in
-            syncDrafts()
-        }
-    }
-
-    private func syncDrafts() {
-        guard let first = selection.first else {
-            draftMake = ""
-            draftModel = ""
-            return
-        }
-        if lensMakeIsUniform {
-            draftMake = cached(first)?.lensMake ?? ""
-        } else {
-            draftMake = ""
-        }
-        if lensModelIsUniform {
-            draftModel = cached(first)?.lensModel ?? ""
-        } else {
-            draftModel = ""
         }
     }
 }

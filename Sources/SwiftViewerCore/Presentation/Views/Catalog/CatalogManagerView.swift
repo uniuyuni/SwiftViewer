@@ -1,206 +1,198 @@
+import AppKit
 import CoreData
 import SwiftUI
 
+/// カタログ管理（docs/catalog-manager-redesign.md）。ディスク上のフォルダを「Library」、その中の
+/// 写真をまとめる単位を「Catalog」と呼び分ける。上の帯が Library、下の表がその中の Catalog。
+/// 行を選んだだけでは切り替えず、Open（またはダブルクリック）で切り替えて閉じる。
 struct CatalogManagerView: View {
     @StateObject private var viewModel = CatalogViewModel()
-    @State private var newCatalogName = ""
-    @State private var isCreating = false
     @Binding var selectedCatalog: Catalog?
     var isImporting: Bool = false
-    
-    @State private var showDeleteAlert = false
-    @State private var catalogToDelete: Catalog?
-    
-    @State private var showRenameAlert = false
-    @State private var catalogToRename: Catalog?
-    @State private var renameText = ""
-    
+
+    @State private var selection: NSManagedObjectID?
+    @State private var sortOrder = [KeyPathComparator(\Row.name, comparator: .localizedStandard)]
+    @State private var catalogToDelete: Row?
+
     @Environment(\.dismiss) private var dismiss
-    
-    var body: some View {
-        content
-            .frame(width: 400, height: 500)
-            .onReceive(NotificationCenter.default.publisher(for: .coreDataStackChanged)) { _ in
-                viewModel.reloadFromCurrentStore()
-            }
+
+    struct Row: Identifiable {
+        let id: NSManagedObjectID
+        let catalog: Catalog
+        let name: String
+        let photos: Int
+        let modified: Date
     }
-    
-    private var content: some View {
+
+    private var rows: [Row] {
+        viewModel.catalogs.map { catalog in
+            Row(id: catalog.objectID, catalog: catalog, name: catalog.name ?? "Untitled",
+                photos: viewModel.photoCounts[catalog.objectID] ?? 0, modified: catalog.modifiedDate ?? .distantPast)
+        }
+        .sorted(using: sortOrder)
+    }
+
+    private func row(_ id: NSManagedObjectID?) -> Row? {
+        guard let id else { return nil }
+        return rows.first { $0.id == id }
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
-            headerView
+            libraryHeader
             Divider()
-            catalogList
+            catalogTable
             Divider()
-            footerView
+            footer
+        }
+        .frame(minWidth: 520, idealWidth: 580, minHeight: 380, idealHeight: 460)
+        .onAppear { selection = selectedCatalog?.objectID }
+        .onReceive(NotificationCenter.default.publisher(for: .coreDataStackChanged)) { _ in
+            viewModel.reloadFromCurrentStore()
+            selection = nil
+        }
+        .alert("Delete Catalog?", isPresented: Binding(
+            get: { catalogToDelete != nil }, set: { if !$0 { catalogToDelete = nil } }),
+            presenting: catalogToDelete
+        ) { row in
+            Button("Delete", role: .destructive) { delete(row) }
+            Button("Cancel", role: .cancel) {}
+        } message: { row in
+            Text("""
+                The \(row.photos.formatted()) photos registered in '\(row.name)' will be removed from this catalog, \
+                along with its collections. The original files are not deleted. This cannot be undone.
+                """)
         }
     }
 
-    
-    private var headerView: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                HStack(spacing: 12) {
-                    Button {
-                        NotificationCenter.default.post(name: .requestNewCatalog, object: nil)
-                    } label: {
-                        Label("New", systemImage: "plus")
-                    }
-                    .disabled(isImporting)
+    // MARK: - Library
 
-                    Button {
-                        NotificationCenter.default.post(name: .requestOpenCatalog, object: nil)
-                    } label: {
-                        Label("Open", systemImage: "folder")
+    private var libraryHeader: some View {
+        let library = CatalogService.shared.currentPackage?.url
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "books.vertical")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Library").font(.caption).foregroundStyle(.secondary)
+                    Text(library?.deletingPathExtension().lastPathComponent ?? "No Library").font(.headline)
+                    if let library {
+                        Text((library.path as NSString).abbreviatingWithTildeInPath)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
-                    .disabled(isImporting)
                 }
-
                 Spacer()
-                Text("Manage Catalogs")
-                    .font(.headline)
-                Spacer()
-                Button("Done") {
-                    dismiss()
+                if let library {
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([library]) }
                 }
             }
+            HStack {
+                Button("New Library…") { NotificationCenter.default.post(name: .requestNewCatalog, object: nil) }
+                Button("Open Library…") { NotificationCenter.default.post(name: .requestOpenCatalog, object: nil) }
+                let recents = CatalogService.shared.recentLibraryURLs
+                if !recents.isEmpty {
+                    Menu("Open Recent") {
+                        ForEach(recents, id: \.self) { url in
+                            Button(url.deletingPathExtension().lastPathComponent) {
+                                NotificationCenter.default.post(name: .requestOpenCatalog, object: url)
+                            }
+                            .help((url.path as NSString).abbreviatingWithTildeInPath)
+                        }
+                    }
+                    .fixedSize()
+                }
+            }
+            .disabled(isImporting)
         }
         .padding()
         .background(Color(nsColor: .windowBackgroundColor))
     }
-    
-    private var footerView: some View {
-        HStack {
-            ImeAwareTextField(
-                placeholder: "New Catalog Name",
-                text: $newCatalogName,
-                onSubmit: { createCatalog() }
-            )
-            Button("Create") {
-                createCatalog()
-            }
-            .disabled(newCatalogName.isEmpty)
-        }
 
+    // MARK: - Catalogs
+
+    private var catalogTable: some View {
+        Table(rows, selection: $selection, sortOrder: $sortOrder) {
+            TableColumn("Name", value: \.name, comparator: .localizedStandard) { row in
+                HStack(spacing: 6) {
+                    Image(systemName: row.id == selectedCatalog?.objectID ? "checkmark" : "book.closed")
+                        .foregroundStyle(row.id == selectedCatalog?.objectID ? Color.accentColor : .secondary)
+                        .frame(width: 16)
+                    Text(row.name)
+                }
+            }
+            TableColumn("Photos", value: \.photos) { row in
+                Text(row.photos.formatted()).monospacedDigit()
+            }
+            .width(min: 60, ideal: 80, max: 120)
+            TableColumn("Modified", value: \.modified) { row in
+                Text(row.modified, format: .dateTime.year().month().day())
+            }
+            .width(min: 80, ideal: 110, max: 160)
+        }
+        .contextMenu(forSelectionType: NSManagedObjectID.self) { ids in
+            if let row = row(ids.first) {
+                Button("Open") { open(row) }
+                Button("Rename…") { rename(row) }
+                Divider()
+                Button("Delete…", role: .destructive) { catalogToDelete = row }
+            }
+        } primaryAction: { ids in
+            if let row = row(ids.first) { open(row) }
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button { addCatalog() } label: { Image(systemName: "plus") }
+                .help("New Catalog")
+            Button { catalogToDelete = row(selection) } label: { Image(systemName: "minus") }
+                .help("Delete Catalog")
+                .disabled(row(selection) == nil)
+            Spacer()
+            Button("Done") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+            Button("Open") { if let row = row(selection) { open(row) } }
+                .keyboardShortcut(.defaultAction)
+                .disabled(row(selection) == nil)
+        }
         .padding()
-        .alert("Rename Catalog", isPresented: $showRenameAlert, presenting: catalogToRename) { catalog in
-            TextField("New Name", text: $renameText)
-            Button("Rename") {
-                viewModel.renameCatalog(catalog, newName: renameText)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { catalog in
-            Text("Enter a new name for '\(catalog.name ?? "Untitled")'.")
-        }
     }
-    
-    private var catalogList: some View {
-        List(viewModel.catalogs, id: \.id) { catalog in
-            HStack {
-                Image(systemName: "book.closed")
-                Text(catalog.name ?? "Untitled")
-                Spacer()
-                if selectedCatalog?.objectID == catalog.objectID {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(.blue)
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                selectedCatalog = catalog
-            }
-            .contextMenu {
-                Button("Rename") {
-                    catalogToRename = catalog
-                    renameText = catalog.name ?? ""
-                    showRenameAlert = true
-                }
-                Button("Delete", role: .destructive) {
-                    catalogToDelete = catalog
-                    showDeleteAlert = true
-                }
-            }
-        }
-        .listStyle(.plain)
-        .alert("Delete Catalog?", isPresented: $showDeleteAlert, presenting: catalogToDelete) { catalog in
-            Button("Delete", role: .destructive) {
-                viewModel.deleteCatalog(catalog)
-                if selectedCatalog?.objectID == catalog.objectID {
-                    selectedCatalog = nil
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { catalog in
-            Text("Are you sure you want to delete '\(catalog.name ?? "Untitled")'? This action cannot be undone.")
-        }
-    }
-    
-    private func createCatalog() {
-        let trimmed = newCatalogName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let created = viewModel.createCatalog(name: trimmed) {
-            selectedCatalog = created
-        }
-        newCatalogName = ""
-    }
-}
 
-// MARK: - IME誤作動対策つき TextField（Returnで作成）
-//
-// 日本語IMEの変換確定(Enter)で誤って onSubmit が走らないよう、
-// 「markedText（変換中テキスト）が無い」ことを確認してから Return を処理する。
-private struct ImeAwareTextField: NSViewRepresentable {
-    let placeholder: String
-    @Binding var text: String
-    let onSubmit: () -> Void
-    
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, onSubmit: onSubmit)
+    // MARK: - Actions
+
+    private func open(_ row: Row) {
+        selectedCatalog = row.catalog
+        dismiss()
     }
-    
-    func makeNSView(context: Context) -> NSTextField {
-        let tf = NSTextField(string: text)
-        tf.placeholderString = placeholder
-        tf.isBezeled = true
-        tf.bezelStyle = .roundedBezel
-        tf.isBordered = true
-        tf.drawsBackground = true
-        tf.delegate = context.coordinator
-        return tf
+
+    private func addCatalog() {
+        let suggested = CatalogViewModel.newCatalogName(existing: viewModel.catalogs.compactMap(\.name))
+        TextInputAlert.presentLater {
+            guard let name = TextInputAlert.run(
+                title: "New Catalog", text: suggested, placeholder: "Catalog Name", confirmTitle: "Create")
+            else { return }
+            if let created = viewModel.createCatalog(name: name) { selection = created.objectID }
+        }
     }
-    
-    func updateNSView(_ nsView: NSTextField, context: Context) {
-        if nsView.stringValue != text {
-            nsView.stringValue = text
+
+    private func rename(_ row: Row) {
+        TextInputAlert.presentLater {
+            guard let name = TextInputAlert.run(
+                title: "Rename Catalog", text: row.name, placeholder: "Catalog Name", confirmTitle: "Rename"),
+                name != row.name
+            else { return }
+            viewModel.renameCatalog(row.catalog, newName: name)
         }
-        nsView.placeholderString = placeholder
     }
-    
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        @Binding var text: String
-        let onSubmit: () -> Void
-        
-        init(text: Binding<String>, onSubmit: @escaping () -> Void) {
-            _text = text
-            self.onSubmit = onSubmit
-        }
-        
-        func controlTextDidChange(_ obj: Notification) {
-            guard let tf = obj.object as? NSTextField else { return }
-            text = tf.stringValue
-        }
-        
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            // Returnキーを押した時だけ処理（IME変換確定中のEnterは hasMarkedText() で弾く）
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
-                if textView.hasMarkedText() {
-                    return false // IME変換確定として扱う（誤作動防止）
-                }
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return false }
-                onSubmit()
-                return true
-            }
-            return false
-        }
+
+    private func delete(_ row: Row) {
+        let wasCurrent = selectedCatalog?.objectID == row.id
+        viewModel.deleteCatalog(row.catalog)
+        if selection == row.id { selection = nil }
+        if wasCurrent { selectedCatalog = nil }
     }
 }

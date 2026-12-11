@@ -1,8 +1,23 @@
 # SwiftViewer ステータス
 
 - テストの規則（ユーザー指示、2026-12-07）：全体テストでも、変更範囲外の重いテスト（取り込み・HEIC 生成・カタログ耐久・並行処理・性能計測）は外す。`SKIP_SLOW=1 ./run_tests.sh` で外せる（対象は `run_tests.sh` の `SLOW_SUITES`）。変更がそれらの領域に触れるときは外さない。
-- バージョン **2.122**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
+- バージョン **2.127**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
+
+## カーソルの点滅・.svdata・インスペクターのレンズ欄・詳細コピーのフォルダ分け案・カタログ管理画面の案（2026-12-11、ブランチ `claude/project-thread-0dqiyf`、2.123〜2.124）
+
+- 依頼（ユーザー、5 点）：(1) フォルダ作成ダイアログのカーソルを点滅させる、(2) 詳細コピーにカメラ・レンズ・年・月のフォルダ分け、(3) インスペクターのレンズメーカー・レンズ名を通常表示に戻し、情報が無いときだけダブルクリックで入力（複数選択も）、(4) 新しいカタログのフォルダに古い .svdata が付く、(5) カタログ管理画面の刷新。
+- (1) 原因：フォルダツリーの右クリックから `DispatchQueue.main.async` の中で `runModal` していたため、モーダルの間メインキューが止まり、入力欄のカーソル（NSTextInsertionIndicator）の点滅アニメーションが始まらない。単体の AppKit アプリで比べて確認（GCD の中：カーソルの層の不透明度がずっと 0、`RunLoop.main.perform`：0 と 1 を行き来）。`TextInputAlert.presentLater` で後回しにする形に変えた（New Folder・Rename・レンズの入力）。単体テストは swift test がメインキューの中で動くため書けず、入れていない。
+- (4) `createNewCatalog` の保存パネルが .svdata の種類を指定していた。指定を外し、名前に .svdata と打っても外す（`CatalogPackage.newCatalogLocation`）。開くときは旧 .svdata も今までどおり開ける。
+- (3) レンズの行は `LensEditing`（`InspectorFields.swift`）。表示は他の行と同じ（1 件は値か「-」、複数は共通の値・「-」・「Multiple」、読み込み前は「…」）。ダブルクリックは、読み込み済みで値が無く（空白だけも無い扱い）編集できるファイルがあるときだけ。複数選択では値が無いファイルにだけ入れる。決定（推測、ユーザーに伝えた）：一度入った値はもう変えられない。前の編集欄・一括の確認ダイアログは削除。
+- (2)・(5)：設計書 [docs/advanced-copy-folder-split.md](docs/advanced-copy-folder-split.md)・[docs/catalog-manager-redesign.md](docs/catalog-manager-redesign.md)。ユーザーは「全部推奨で」承認（§5 に記録）。EGM のスキルはこの環境に無く、EGM レビューはしていない。
+- 2.125（(2) 詳細コピーのフォルダ分け）：「Organize into Folders」の下に Camera Make・Camera Model・Lens Make・Lens Model・Year・Month・Date（＋Split events）。振り分けは `AdvancedCopyPlanner.plan`（写真ごとの相対パス）1 つにまとめ、コピー・予定フォルダ・Unselect existing files の 3 か所で使う（3 重の処理を削除）。値が無いと `Unknown …`、前の段と同じ値（大文字小文字無視）の段は省く、イベントはカメラ・レンズのグループの中で区切り年・月はイベントの最初の 1 枚。段の選択は `advancedCopyFolderLevels` に保存（初期値 Date のみ＝今までと同じ）。コピー先ツリーは入れ子の予定フォルダを出し、予定の親を自動で開く（`FolderTreeModel.virtualParents`、保存しない）。プレビューは 1000 件超でもカメラ・レンズの段があれば EXIF を読む（遅くなりうる）。
+- 2.126（(5) カタログ管理画面）：ディスク上のフォルダを「Library」、中を「Catalog」と呼び分け。上の帯に Library の名前・場所・Show in Finder・New Library…・Open Library…・Open Recent（`RecentCatalogLibraries`、10 件）。下は表（Name・Photos・Modified、並べ替え可）、右クリックで Open・Rename…・Delete…、ダブルクリックと Return で切り替えて閉じる、`+`／`−`、削除の確認に枚数。設計との差は設計書 §6。
+- テスト：`CatalogDirectoryMigrationTests` に 1 件（.svdata を外す）、`InspectorCommonFieldsTests` に 2 件（レンズの表示・入力先）。全体テスト（`SKIP_SLOW=1`）401 件、失敗 0、スキップ 12、約 2 分、キャッシュなし。リリース構成で 2.124 のアプリと ZIP を作り直し、署名検証を通した。
+- 2.127（ユーザー指摘：画面を Library にしたのに既定のフォルダ名がカタログのまま）：既定のフォルダを `~/Pictures/SwiftViewer Library` に。起動時、新しい場所が無ければ以前の既定（`SwiftViewer Catalog`、無ければ `SwiftViewer Catalog.svdata`）を DB・WAL・オフラインプレビューごと改名し、覚えていた場所がそれなら新しい場所を開く。新しい場所が既にあれば両方残す。改名に失敗したら旧名のまま開く（`CatalogPackage.legacyNames`・`migrateDefaultDirectory`）。フォルダの中の `Catalog.sqlite` の名前と Lightroom プラグインの名前は変えていない。テストは `CatalogDirectoryMigrationTests` を 2 つの旧名で確認する形に。全体テスト（`SKIP_SLOW=1`）1 回目は `FileSystemMonitorTests` の 2 件（監視の時間依存。単独では 8 件成功）が落ちて例外で中断、2 回目は 408 件、失敗 0、スキップ 12、84 秒。リリース構成で 2.127 のアプリと ZIP を作り直し、署名検証を通した。
+- 2.125〜2.126 のテスト：`AdvancedCopyPlannerTests` を新しい振り分けに書き換え＋4 件（段の順と同じ値の省略、似ているだけの値・置き換え、不明の日付・段なし、カメラごとのイベントと年越し）、`FolderTreeModelTests` に 1 件（入れ子の予定）、`CatalogManagerTests` 2 件（最近の Library、新しい名前）。全体テスト（`SKIP_SLOW=1`）408 件、失敗 1（`RawMetadataTests.testRawMetadataImmutability` の一時フォルダ削除の権限エラー。既知の不安定テストで単独では成功）、スキップ 12、約 2.5 分、キャッシュなし。一時テストで詳細コピーのオプション欄とカタログ管理画面を画像にして並びを確認（コミットしていない）。
+- 未確認：実機でのカーソルの点滅、レンズの行のダブルクリックとダイアログ、詳細コピーの入れ子の予定フォルダの表示と実際のコピー、カタログ管理画面の操作（Open Recent・+／−・右クリック）。
+- 次の手順：ユーザーの実機確認。push・main へのマージは未指示。
 
 ## 詳細コピーにも新しいフォルダツリー・下位フォルダの件数・スイッチの入れ替え（2026-12-08、ブランチ `claude/project-thread-x2lk5i`、2.119）
 
@@ -24,7 +39,7 @@
 - 2.122（ユーザー指摘への対応）：Collections・Catalogs・Photos も独立した枠にして、6 つの枠の開閉・高さ変更を統一（`SidebarListPane`、カタログモード以外では Collections の枠を出さない）。見出しを少し暗い帯に（`Color.black.opacity(0.12)`）。境目の線が元の位置に残る不具合を修正：子の frame を自分で動かしたあと `needsDisplay` だけでは古い線が消えず、`needsLayout` を立てると消える（`SplitDividerRefresh`、サイドバーの枠とプレビューの左右分割の両方）。2.121 の高さの移行処理は削除。
 - 2.122 のテスト：`SplitDividerRedrawTests`（境目を動かしたあとウインドウを撮り、古い位置に線が無いこと。修正前は失敗を確認）。全体テスト（`SKIP_SLOW=1`）398 件、失敗 0、スキップ 12、50 秒、キャッシュなし。テストのウインドウでサイドバー全体を撮り、フォルダモード・カタログモードの枠の並びと見出しを確認（一時テスト、コミットしていない）。
 - 2.122 の未確認：実機での境目のドラッグと線の消え方、プレビューの開閉アニメーション中の線、見出しの暗さの好み（明るい外観を含む）。
-- 次の手順：ユーザーの実機確認（2.122 のサイドバー・プレビューの境目）。push・main へのマージは未指示。
+- 次の手順：ユーザーの実機確認（2.122 のサイドバー・プレビューの境目）。2.124 はこのブランチの上に積んだ（ブランチ `claude/project-thread-0dqiyf`）。
 
 ## フォルダツリーを QuadFinder 並みにする 1 段目（2026-12-07、ブランチ `claude/project-thread-x9lo6s`、2.113〜2.118）
 
@@ -362,7 +377,7 @@
 
 - リストは1ファイル1行で、サムネイル、ファイル名、ファイルサイズ、EXIF作成日、星評価、お気に入り、フラグ、カラーラベルを表示する。属性ヘッダーで昇順と降順を切り替えられる。EXIF日付がない項目は末尾に並ぶ。
 - 添付のPNGから macOS 用の全アイコンサイズを再生成した。
-- 既定のカタログは `~/Pictures/SwiftViewer Catalog` に保存する。起動時に旧 `SwiftViewer Catalog.svdata` を、DB、WAL、オフラインプレビューを含むフォルダごと改名する。移行先が既にある場合は既存フォルダを保持する。
+- 既定のカタログは `~/Pictures/SwiftViewer Library` に保存する（2.127 から。2.126 までは `SwiftViewer Catalog`。起動時に旧名のフォルダを改名する）。以前の記録：既定のカタログは `~/Pictures/SwiftViewer Catalog` に保存する。起動時に旧 `SwiftViewer Catalog.svdata` を、DB、WAL、オフラインプレビューを含むフォルダごと改名する。移行先が既にある場合は既存フォルダを保持する。
 - インスペクターの単一選択にICCプロファイル名・色空間名を追加した。情報は選択中の元ファイルから取得し、取得できない値は「—」で表示する。
 - 400ptと650ptでリストを描画し、見出しと列位置を確認した。テスト用フォルダで改名の再実行と衝突時のデータ保持を確認した。実カタログでの起動確認は未実施。次回の確認は2.85で実カタログを開き、既定フォルダの改名と再表示を確かめる。
 - デバッグとリリースのビルドが成功。全358件のうち失敗0件、20件スキップ。追加した並べ替え・カタログ移行・Display P3の6件はすべて成功。初回の制限環境ではHEICのエンコードが失敗したため、通常の実行環境で全体テストを再実行した。

@@ -2,9 +2,24 @@ import XCTest
 @testable import SwiftViewerCore
 
 final class CatalogDirectoryMigrationTests: XCTestCase {
+    /// 新しく作るカタログは拡張子の無いフォルダ（旧形式の .svdata を付けない）。
+    func testNewCatalogLocationDropsLegacyExtension() {
+        let folder = URL(fileURLWithPath: "/tmp/My Catalog", isDirectory: true)
+        XCTAssertEqual(CatalogPackage.newCatalogLocation(for: folder.appendingPathExtension("svdata")).path, folder.path)
+        XCTAssertEqual(CatalogPackage.newCatalogLocation(for: folder).path, folder.path)
+    }
+
+    /// 以前の既定の「SwiftViewer Catalog」（2.126 まで）と「… .svdata」は、どちらも新しい
+    /// 「SwiftViewer Library」へフォルダごと改名し、覚えていた場所が古ければ新しい場所を開く。
     func testStartupMovesWholeDirectoryAndReopensRememberedCatalog() throws {
+        for legacyName in CatalogPackage.legacyNames {
+            try checkMove(from: legacyName)
+        }
+    }
+
+    private func checkMove(from legacyName: String) throws {
         let destination = try makeDestination()
-        let legacy = CatalogPackage(url: CatalogPackage.legacyLocation(for: destination))
+        let legacy = CatalogPackage(url: destination.deletingLastPathComponent().appendingPathComponent(legacyName))
         try legacy.ensureDirectoryStructure()
         let contents = [
             "Catalog.sqlite": Data("DB".utf8),
@@ -28,7 +43,7 @@ final class CatalogDirectoryMigrationTests: XCTestCase {
 
     func testStartupPreservesBothCatalogsWhenDestinationExists() throws {
         let destination = try makeDestination()
-        let legacy = CatalogPackage(url: CatalogPackage.legacyLocation(for: destination))
+        let legacy = CatalogPackage(url: CatalogPackage.legacyLocations(for: destination)[0])
         let current = CatalogPackage(url: destination)
         try legacy.ensureDirectoryStructure()
         try current.ensureDirectoryStructure()
@@ -47,6 +62,6 @@ final class CatalogDirectoryMigrationTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
-        return root.appendingPathComponent("SwiftViewer Catalog", isDirectory: true)
+        return root.appendingPathComponent(CatalogPackage.defaultName, isDirectory: true)
     }
 }

@@ -3,10 +3,20 @@ import AppKit
 
 /// 1 行の文字入力つきダイアログ。空白だけの入力やキャンセルは nil。
 enum TextInputAlert {
+    /// メニューが閉じてから（またはクリックの処理が終わってから）ダイアログを出す。`DispatchQueue.main.async` の中で `runModal` すると、
+    /// モーダルの間メインキューが止まり、入力欄のカーソルが点滅しない（2.123、単体の AppKit で確認）。
+    /// ランループで後回しにすれば、モーダル中もメインキューが動く。
+    static func presentLater(_ body: @escaping @MainActor () -> Void) {
+        RunLoop.main.perform(inModes: [.default]) { MainActor.assumeIsolated { body() } }
+    }
+
     @MainActor
-    static func run(title: String, text: String = "", placeholder: String = "", confirmTitle: String) -> String? {
+    static func run(
+        title: String, message: String? = nil, text: String = "", placeholder: String = "", confirmTitle: String
+    ) -> String? {
         let alert = NSAlert()
         alert.messageText = title
+        if let message { alert.informativeText = message }
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         field.stringValue = text
         field.placeholderString = placeholder

@@ -409,7 +409,10 @@ public class MainViewModel: ObservableObject {
 
         NotificationCenter.default.publisher(for: .requestOpenCatalog)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.openCatalog() }
+            // object に URL があれば（最近開いた Library）その場所を、無ければパネルで選ぶ。
+            .sink { [weak self] note in
+                if let url = note.object as? URL { self?.openLibrary(at: url) } else { self?.openCatalog() }
+            }
             .store(in: &cancellables)
     }
 
@@ -440,43 +443,45 @@ public class MainViewModel: ObservableObject {
 
     func createNewCatalog() {
         let panel = NSSavePanel()
-        panel.title = "Create New Catalog"
-        if let type = UTType(filenameExtension: "svdata") {
-            panel.allowedContentTypes = [type]
-        }
-        panel.nameFieldStringValue = "New Catalog"
+        panel.title = "New Library"
+        // Library（カタログのフォルダ）は拡張子の無い普通のフォルダ（既定の「SwiftViewer Library」と同じ）。
+        // 旧形式の .svdata は付けない。
+        panel.nameFieldStringValue = "New Library"
 
         if panel.runModal() == .OK, let url = panel.url {
-            CatalogService.shared.createCatalog(at: url)
+            CatalogService.shared.createCatalog(at: CatalogPackage.newCatalogLocation(for: url))
             NotificationCenter.default.post(name: .requestPresentCatalogManager, object: nil)
         }
     }
 
     func openCatalog() {
         let panel = NSOpenPanel()
-        panel.title = "Open Catalog"
+        panel.title = "Open Library"
         panel.allowedContentTypes = [.folder, UTType(filenameExtension: "svdata")].compactMap { $0 }
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
 
-        if panel.runModal() == .OK, let url = panel.url {
-            Task { @MainActor in
-                do {
-                    try await CatalogService.shared.openCatalogSafely(at: url)
-                    NotificationCenter.default.post(
-                        name: .requestPresentCatalogManager,
-                        object: nil
-                    )
-                } catch {
-                    // Message must be English (User Request)
-                    let alert = NSAlert()
-                    alert.alertStyle = .critical
-                    alert.messageText = "Cannot Open Catalog"
-                    alert.informativeText =
-                        "This catalog package appears to be corrupted or incompatible and cannot be opened.\n\nPlease choose another catalog."
-                    alert.addButton(withTitle: "OK")
-                    alert.runModal()
-                }
+        if panel.runModal() == .OK, let url = panel.url { openLibrary(at: url) }
+    }
+
+    /// Library（カタログのフォルダ）を開く。開けなければ知らせて、今のまま。
+    func openLibrary(at url: URL) {
+        Task { @MainActor in
+            do {
+                try await CatalogService.shared.openCatalogSafely(at: url)
+                NotificationCenter.default.post(
+                    name: .requestPresentCatalogManager,
+                    object: nil
+                )
+            } catch {
+                // Message must be English (User Request)
+                let alert = NSAlert()
+                alert.alertStyle = .critical
+                alert.messageText = "Cannot Open Library"
+                alert.informativeText =
+                    "This library appears to be missing, corrupted or incompatible and cannot be opened.\n\nPlease choose another library."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
             }
         }
     }

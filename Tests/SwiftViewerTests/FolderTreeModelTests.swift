@@ -151,6 +151,33 @@ final class FolderTreeModelTests: XCTestCase {
         XCTAssertFalse(existingNode.item.isConflict)
     }
 
+    /// 入れ子の予定のフォルダ（まだ無いフォルダの下の予定）は開いて見られ、親は自動で開く（保存はしない）。
+    func testNestedVirtualFoldersAreExpandableAndAutoExpanded() async throws {
+        try makeDirs(["Other"])
+        let model = FolderTreeModel(defaults: defaults)
+        model.setRoots([FileItem(url: tmp, isDirectory: true)])
+        let root = try XCTUnwrap(model.roots.first)
+        await model.load(root).value
+
+        let camera = tmp.appendingPathComponent("FUJIFILM")
+        let leaf = camera.appendingPathComponent("2026-12-10")
+        let groups: [(path: String, files: [FileItem])] = [("FUJIFILM/2026-12-10", [])]
+        model.setVirtualFolders(AdvancedCopyViewModel.previewFolders(groups, destination: tmp).folders)
+
+        let cameraNode = try XCTUnwrap(root.children.first { $0.url.path == camera.standardizedFileURL.path })
+        XCTAssertFalse(cameraNode.item.isAvailable)
+        XCTAssertTrue(model.isExpandable(cameraNode), "下に予定があれば開ける")
+        XCTAssertTrue(model.isExpanded(cameraNode))
+        XCTAssertTrue(model.isExpanded(root), "予定のフォルダの親は自動で開く")
+        XCTAssertEqual(cameraNode.children.map(\.url.path), [leaf.standardizedFileURL.path])
+        XCTAssertFalse(model.isExpandable(cameraNode.children[0]))
+        model.didExpand(root)
+        XCTAssertFalse(model.expandedFolders.contains(root.url.path), "自動で開いた分は保存しない")
+
+        model.setVirtualFolders([])
+        XCTAssertFalse(root.children.contains { $0.url.path == camera.standardizedFileURL.path })
+    }
+
     /// 「下位フォルダを含める」が入っているときだけ「直下 (下位込み)」と出す。上限で止めたら「+」。
     /// フォルダの中身が変わったら、そのフォルダと祖先の下位込みの件数を数え直す。
     func testSubfolderCountsAreShownInParenthesesOnlyWhenIncluded() async throws {
