@@ -36,7 +36,11 @@ local function exportCatalog(file, catalog, progress)
         })
         for _, photo in ipairs(chunk) do
             local row = rows[photo]
-            if row and row.path and row.path ~= "" and not row.isVirtualCopy then
+            -- 仮想コピーの path は元の写真のファイル。写真の一覧には元の写真だけを書き、コレクションの
+            -- メンバーは元のファイルにまとめる（仮想コピーだけを入れたコレクションから写真が消えないように）。
+            if row and row.path and row.path ~= "" and row.isVirtualCopy then
+                paths[photo] = row.path
+            elseif row and row.path and row.path ~= "" then
                 local label = colors[row.colorNameForLabel]
                 if not label and row.label and row.label ~= "" then
                     label = row.label
@@ -62,9 +66,11 @@ local function exportCatalog(file, catalog, progress)
                 if groupCount > 0 then write(',') end
                 write('{"name":', jsonString(prefix .. group:getName()), ',"paths":[')
                 local hasMember = false
+                local written = {}
                 for _, photo in ipairs(group:getPhotos()) do
                     local path = paths[photo]
-                    if path then
+                    if path and not written[path] then
+                        written[path] = true
                         if hasMember then write(',') end
                         write(jsonString(path))
                         hasMember = true

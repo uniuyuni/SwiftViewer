@@ -61,8 +61,11 @@ struct MediaCollectionView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.viewModel = viewModel
         let modeChanged = coordinator.mode != mode
+        // サムネイルのキャッシュが捨てられたら、表示中のセルも作り直す。
+        let cacheCleared = coordinator.thumbnailCacheGeneration != viewModel.thumbnailCacheGeneration
+        coordinator.thumbnailCacheGeneration = viewModel.thumbnailCacheGeneration
         coordinator.apply(items: viewModel.fileItems, mode: mode, thumbnailSize: viewModel.thumbnailSize,
-                          force: false)
+                          force: cacheCleared)
         coordinator.refreshVisibleCells()
         if modeChanged || coordinator.lastScrolledFile != viewModel.currentFile?.id {
             if modeChanged {
@@ -85,6 +88,7 @@ struct MediaCollectionView: NSViewRepresentable {
         private var itemIDs: [String] = []
         private var thumbnailSize: CGFloat = 0
         var lastScrolledFile: String?
+        var thumbnailCacheGeneration = 0
         /// 見えていない項目のサムネイルを先に作る。
         let prefetcher = ThumbnailPrefetcher()
         var boundsObserver: NSObjectProtocol?
@@ -284,7 +288,7 @@ struct MediaCollectionView: NSViewRepresentable {
             return MediaGridCellState(
                 name: item.name,
                 thumbnailSize: thumbnailSize,
-                isSelected: viewModel.selectedFiles.contains(item),
+                isSelected: viewModel.isSelected(item),
                 isCurrent: viewModel.currentFile?.id == item.id,
                 showsOverlay: !(viewModel.isPhotosMode && isRaw),
                 colorLabel: colorName.flatMap(Self.labelColor),
@@ -330,7 +334,7 @@ struct MediaCollectionView: NSViewRepresentable {
 
         func menu(at index: Int) -> NSMenu? {
             guard let item = item(at: index) else { return nil }
-            let targets = viewModel.selectedFiles.contains(item) ? Array(viewModel.selectedFiles) : [item]
+            let targets = viewModel.isSelected(item) ? Array(viewModel.selectedFiles) : [item]
             let menu = NSMenu()
             if viewModel.appMode == .catalog && !viewModel.isPhotosMode && !viewModel.collections.isEmpty {
                 let submenu = NSMenu()
@@ -580,6 +584,13 @@ final class MediaCollectionNSView: NSCollectionView {
     override func draggingSession(_ session: NSDraggingSession,
                                   sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         context == .outsideApplication ? [.copy, .generic] : [.copy, .move, .generic]
+    }
+
+    override func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint,
+                                  operation: NSDragOperation) {
+        super.draggingSession(session, endedAt: screenPoint, operation: operation)
+        // 残すと、後の Finder からのドロップが、この写真の移動になってしまう。
+        DragState.shared.clear()
     }
 }
 

@@ -74,7 +74,9 @@ public class CatalogService {
         let package = CatalogPackage(url: url)
         Task { @MainActor in
             do {
-                try await PersistenceController.shared.switchToCatalogAsync(at: package.databaseURL)
+                try await PersistenceController.shared.switchToCatalogAsync(at: package.databaseURL) {
+                    ThumbnailCacheService.shared.updateCacheDirectory(to: package.thumbnailsURL)
+                }
                 self.activate(package)
             } catch {
                 Logger.shared.log("Failed to open catalog at \(url.path): \(error)")
@@ -86,7 +88,6 @@ public class CatalogService {
     private func activate(_ package: CatalogPackage) {
         lastOpenFailureMessage = nil
         currentPackage = package
-        ThumbnailCacheService.shared.updateCacheDirectory(to: package.thumbnailsURL)
         UserDefaults.standard.set(package.url.absoluteString, forKey: lastOpenedCatalogKey)
         let recents = UserDefaults.standard.stringArray(forKey: Self.recentLibrariesKey) ?? []
         UserDefaults.standard.set(Self.recents(recents, adding: package.url), forKey: Self.recentLibrariesKey)
@@ -126,7 +127,9 @@ public class CatalogService {
         }
 
         // 先にストアが読めるかを確認（成功した場合のみ状態を更新）
-        try await PersistenceController.shared.switchToCatalogAsync(at: package.databaseURL)
+        try await PersistenceController.shared.switchToCatalogAsync(at: package.databaseURL) {
+            ThumbnailCacheService.shared.updateCacheDirectory(to: package.thumbnailsURL)
+        }
         
         activate(package)
     }

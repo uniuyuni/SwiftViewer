@@ -158,6 +158,8 @@ final class CatalogMixedDurabilityTests: XCTestCase {
             try store.save(pixels, for: previewID)
             model.cleanup()
             try catalogs.deleteCatalog(catalog)
+            // オフライン画像はメインスレッドの外でまとめて消すので、終わるまで待つ。
+            for _ in 0..<500 where store.contains(previewID) { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertFalse(store.contains(previewID))
             XCTAssertEqual(try catalogs.fetchCatalogs().count, 1)
             XCTAssertEqual(try media.fetchMediaItems(in: other).count, 1)

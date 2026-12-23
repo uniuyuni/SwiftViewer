@@ -49,7 +49,7 @@ final class RegressionTests: XCTestCase {
         XCTAssertEqual(sortedExif.first?.url, url2, "Should sort by EXIF date")
     }
     
-    func testCatalogDeletion_RemovesThumbnails() throws {
+    func testCatalogDeletion_RemovesThumbnails() async throws {
         let restoreCache = try useTemporaryThumbnailCache()
         defer { restoreCache() }
         // Setup Core Data
@@ -74,6 +74,8 @@ final class RegressionTests: XCTestCase {
         try repository.deleteCatalog(catalog)
         
         // Verify Thumbnail is gone
+        // オフライン画像はメインスレッドの外でまとめて消すので、終わるまで待つ。
+        for _ in 0..<500 where store.contains(id) { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(store.contains(id), "Thumbnail should be deleted after catalog deletion")
     }
     

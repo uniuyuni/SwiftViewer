@@ -13,7 +13,11 @@ public struct MainWindow: View {
 
     
     /// このビューを表示しているウインドウ（キー監視で、他のウインドウの入力を扱わないため）。
-    private final class WindowRef { weak var window: NSWindow? }
+    private final class WindowRef {
+        weak var window: NSWindow?
+        /// このウインドウのキー監視（閉じたら外す）。
+        var keyMonitor: Any?
+    }
     @State private var windowRef = WindowRef()
 
     public init() {}
@@ -39,6 +43,21 @@ public struct MainWindow: View {
         return true
     }
     
+    /// フルスクリーンの矢印キー。メインウインドウの修飾なしの入力だけを扱う。扱ったら true。
+    static func handleFullScreenArrowKey(_ event: NSEvent, window: NSWindow?, viewModel: MainViewModel) -> Bool {
+        guard event.type == .keyDown, event.window === window,
+              event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty,
+              !(event.window?.firstResponder is NSText) else { return false }
+        switch event.keyCode {
+        case 123: viewModel.selectPrevious()
+        case 124: viewModel.selectNext()
+        case 126: viewModel.moveUp()
+        case 125: viewModel.moveDown()
+        default: return false
+        }
+        return true
+    }
+
     public var body: some View {
         mainContent
             .task {
@@ -70,25 +89,15 @@ public struct MainWindow: View {
                 .hidden()
             )
             .onAppear {
-                NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                guard windowRef.keyMonitor == nil else { return }
+                // 監視はアプリに残るので、ViewModel は弱く持ち、ウインドウを閉じたら外す。
+                windowRef.keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
+                    [weak viewModel, weak windowRef] event in
+                    guard let viewModel, let windowRef else { return event }
                     // Full Screen Navigation
-                    if viewModel.isFullScreen {
-                        switch event.keyCode {
-                        case 123: // Left Arrow
-                            Task { @MainActor in viewModel.selectPrevious() }
-                            return nil
-                        case 124: // Right Arrow
-                            Task { @MainActor in viewModel.selectNext() }
-                            return nil
-                        case 126: // Up Arrow
-                            Task { @MainActor in viewModel.moveUp() }
-                            return nil
-                        case 125: // Down Arrow
-                            Task { @MainActor in viewModel.moveDown() }
-                            return nil
-                        default:
-                            break
-                        }
+                    if viewModel.isFullScreen,
+                       Self.handleFullScreenArrowKey(event, window: windowRef.window, viewModel: viewModel) {
+                        return nil
                     }
                     
                     // 一覧の矢印キー（修飾なし・⇧・⌘）。このウインドウのキー入力だけを扱う。
@@ -124,6 +133,10 @@ public struct MainWindow: View {
                     }
                     return event
                 }
+            }
+            .onDisappear {
+                if let monitor = windowRef.keyMonitor { NSEvent.removeMonitor(monitor) }
+                windowRef.keyMonitor = nil
             }
     }
 
@@ -252,6 +265,8 @@ public struct MainWindow: View {
             .keyboardShortcut(.tab, modifiers: .shift)
             .hidden()
         
+        // 写真ライブラリのオリジナルは書き換えないので、評価などのキーは無効にする。
+        Group {
         // Favorite and Flag shortcuts (Catalog only)
         Button("Toggle Favorite") {
             let items = viewModel.selectedFiles.isEmpty ? (viewModel.currentFile.map { [$0] } ?? []) : Array(viewModel.selectedFiles)
@@ -321,6 +336,9 @@ public struct MainWindow: View {
             .keyboardShortcut("5", modifiers: [])
             .hidden()
             
+        }
+        .disabled(viewModel.isPhotosMode)
+
         // Full Screen Shortcuts
         Button("Toggle Full Screen") { viewModel.toggleFullScreen() }
             .keyboardShortcut("f", modifiers: [])

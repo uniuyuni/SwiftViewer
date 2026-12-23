@@ -14,6 +14,8 @@ class FileOperationService {
     }
 
     func deleteFile(at url: URL) throws {
+        // 写真ライブラリの中のオリジナルは、このアプリからは消さない。
+        if FileTransfer.isInsidePhotosLibrary(url) { throw FileTransfer.TransferError.insidePhotosLibrary(url) }
         try FileManager.default.trashItem(at: url, resultingItemURL: nil)
     }
 
@@ -34,6 +36,9 @@ enum FileTransfer {
         case intoItself(URL)
         case copyFailed(URL, Int32)
         case cancelled
+        case insidePhotosLibrary(URL)
+        /// コピーはできたが、移動元をゴミ箱へ入れられなかった（移動は成功扱いの警告）。
+        case sourceNotTrashed(URL, String)
 
         var errorDescription: String? {
             switch self {
@@ -45,6 +50,10 @@ enum FileTransfer {
                 return "「\(url.lastPathComponent)」をコピーできませんでした（\(String(cString: strerror(code)))）。"
             case .cancelled:
                 return "取り消しました。"
+            case .insidePhotosLibrary(let url):
+                return "「\(url.lastPathComponent)」は写真ライブラリの中にあるため、移動・名前の変更・削除はできません。"
+            case .sourceNotTrashed(let url, let reason):
+                return "「\(url.lastPathComponent)」はコピーしましたが、元のファイルをゴミ箱に入れられませんでした（\(reason)）。"
             }
         }
     }
@@ -56,6 +65,17 @@ enum FileTransfer {
         if dest == src { return true }
         let prefix = src.hasSuffix("/") ? src : src + "/"
         return dest.hasPrefix(prefix)
+    }
+
+    /// `url` が写真ライブラリ（.photoslibrary）の中にあるか。ライブラリそのものは含めない。
+    static func isInsidePhotosLibrary(_ url: URL) -> Bool {
+        url.standardizedFileURL.deletingLastPathComponent().pathComponents
+            .contains { $0.lowercased().hasSuffix(".photoslibrary") }
+    }
+
+    /// フォルダ名として使えるか（作成・名前の変更で共通）。`a/b` は別の階層になるので使えない。
+    static func isValidFolderName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains(":")
     }
 
     static func sameVolume(_ a: URL, _ b: URL) -> Bool {
@@ -78,20 +98,31 @@ enum FileTransfer {
     }
 
     /// `source` を `folder` の中へ移動し、移動先の URL を返す。
+    ///
+    /// 別ボリュームへの移動で、コピー後に移動元をゴミ箱へ入れられないときは、移動は成功として
+    /// `onWarning` で知らせる（失敗にすると、再試行が `destinationExists` で通らなくなる）。
+    /// `sameVolume` と `trash` はテスト用。
     @discardableResult
     static func move(
-        _ source: URL, into folder: URL, progress: ((Double) -> Void)? = nil
+        _ source: URL, into folder: URL, progress: ((Double) -> Void)? = nil,
+        onWarning: ((Error) -> Void)? = nil, sameVolume isSameVolume: Bool? = nil,
+        trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
     ) throws -> URL {
+        if isInsidePhotosLibrary(source) { throw TransferError.insidePhotosLibrary(source) }
         let destination = folder.appendingPathComponent(source.lastPathComponent)
         try checkDestination(source: source, folder: folder, destination: destination)
-        if sameVolume(source, folder) {
+        if isSameVolume ?? sameVolume(source, folder) {
             // moveItem は行き先が既にあれば失敗するので、上書きは起きない。
             try FileManager.default.moveItem(at: source, to: destination)
             progress?(1)
         } else {
             try copyItem(from: source, to: destination, progress: progress)
             // コピーが全部終わってから、移動元を戻せる形で片付ける。
-            try FileManager.default.trashItem(at: source, resultingItemURL: nil)
+            do {
+                try trash(source)
+            } catch {
+                onWarning?(TransferError.sourceNotTrashed(source, error.localizedDescription))
+            }
         }
         return destination
     }
@@ -181,14 +212,59 @@ enum FileTransfer {
         var flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL | COPYFILE_NOFOLLOW_SRC)
         if isDir.boolValue { flags |= copyfile_flags_t(COPYFILE_RECURSIVE) }
 
-        let result = copyfile(source.path, destination.path, state, flags)
+        // 行き先の名前へ直接は書かず、同じフォルダの一時名へコピーしてから置く。失敗時に消すのは
+        // 自分が作った一時ファイルだけになる（確認の後で別のプロセスが作ったファイルを消さない）。
+        let temporary = destination.deletingLastPathComponent()
+            .appendingPathComponent(".swiftviewer-copy-\(UUID().uuidString)")
+        let result = copyfile(source.path, temporary.path, state, flags)
         if result != 0 {
             let code = errno
-            // 途中まで作ったコピーは行き先に残さない（行き先は事前に無かったことを確認済み）。
-            try? FileManager.default.removeItem(at: destination)
+            removeTemporary(temporary)
             if Task.isCancelled || code == ECANCELED { throw TransferError.cancelled }
             throw TransferError.copyFailed(source, code)
         }
+        do {
+            try place(temporary, at: destination)
+        } catch {
+            removeTemporary(temporary)
+            throw error
+        }
         progress?(1)
+    }
+
+    /// 一時名のコピーを、上書きせずに行き先の名前へ置く。
+    static func place(_ temporary: URL, at destination: URL) throws {
+        // ロックされた（uchg）ファイルは名前を変えられないので、置く間だけ外す（カメラで保護した写真など）。
+        var info = stat()
+        let locked = UInt32(UF_IMMUTABLE | UF_APPEND)
+        let flags = lstat(temporary.path, &info) == 0 ? info.st_flags : 0
+        if flags & locked != 0 { _ = lchflags(temporary.path, flags & ~locked) }
+
+        var placed = renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0
+        var code = placed ? 0 : errno
+        if !placed, code == ENOTSUP || code == EINVAL {
+            // RENAME_EXCL を使えないボリューム（exFAT・SMB など）。moveItem も行き先があれば失敗する。
+            do {
+                try FileManager.default.moveItem(at: temporary, to: destination)
+                placed = true
+            } catch {
+                code = FileManager.default.fileExists(atPath: destination.path) ? EEXIST : EIO
+            }
+        }
+        if flags & locked != 0 { _ = lchflags(placed ? destination.path : temporary.path, flags) }
+        guard placed else {
+            if code == EEXIST { throw TransferError.destinationExists(destination) }
+            throw TransferError.copyFailed(destination, code)
+        }
+    }
+
+    private static func removeTemporary(_ url: URL) {
+        if (try? FileManager.default.removeItem(at: url)) != nil { return }
+        // ロックされたファイルまでコピーしていると消せないので、フラグを外して消し直す。
+        _ = lchflags(url.path, 0)
+        if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil) {
+            for case let item as URL in enumerator { _ = lchflags(item.path, 0) }
+        }
+        try? FileManager.default.removeItem(at: url)
     }
 }

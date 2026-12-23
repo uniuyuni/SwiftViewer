@@ -598,7 +598,7 @@ struct CollectionDropDelegate: DropDelegate {
         guard viewModel.appMode == .catalog, viewModel.currentCatalog != nil else { return false }
         
         // 1) 内部ドラッグ（グリッド等）: DragState のURLを起点に、複数選択ならまとめて追加
-        if DragState.shared.isValid, let draggedURL = DragState.shared.currentDragSource {
+        if let draggedURL = DragState.shared.source() {
             let isDraggedIncludedInSelection = viewModel.selectedFiles.contains(where: { $0.url == draggedURL })
             let itemsToAdd: [FileItem]
             

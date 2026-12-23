@@ -12,6 +12,17 @@ public protocol MediaRepositoryProtocol {
 public class MediaRepository: MediaRepositoryProtocol {
     private let context: NSManagedObjectContext
     private static let importWriter = CatalogImportWriter()
+    /// 取り込みで一度にコンテキストへ持つ件数（保存してから解放する）。テストで小さくする。
+    static var importBatchSize = 2_000
+
+    private struct ImportSummary {
+        var imageIDs: [NSManagedObjectID] = []
+        var added = 0
+        /// Lightroom の値を反映した既存の記録。
+        var updated = 0
+        /// Lightroom と違う値がカタログにあったので、カタログの値を残した既存の記録。
+        var kept = 0
+    }
 
     private actor CatalogImportWriter {
         func write<T>(in context: NSManagedObjectContext, _ changes: () throws -> T) throws -> T {
@@ -79,13 +90,13 @@ public class MediaRepository: MediaRepositoryProtocol {
                     exif.focalLength = metadata.focalLength ?? 0
                     exif.aperture = metadata.aperture ?? 0
                     exif.shutterSpeed = metadata.shutterSpeed
-                    exif.iso = Int32(metadata.iso ?? 0)
+                    exif.iso = Int32(clamping: metadata.iso ?? 0)
                     exif.dateTimeOriginal = metadata.dateTimeOriginal
                     
                     item.exifData = exif
-                    item.width = Int32(metadata.width ?? 0)
-                    item.height = Int32(metadata.height ?? 0)
-                    item.orientation = Int16(metadata.orientation ?? 1)
+                    item.width = Int32(clamping: metadata.width ?? 0)
+                    item.height = Int32(clamping: metadata.height ?? 0)
+                    item.orientation = Int16(clamping: metadata.orientation ?? 1)
                     
                     if let date = metadata.dateTimeOriginal {
                         item.captureDate = date
@@ -100,12 +111,15 @@ public class MediaRepository: MediaRepositoryProtocol {
     
     // New method for background import
     public func importMediaItems(from urls: [URL], to catalogID: NSManagedObjectID, progress: (@Sendable (Double) -> Void)? = nil) async throws -> [NSManagedObjectID] {
-        try await importMediaItems(from: urls, migration: nil, to: catalogID, progress: progress)
+        try await importMediaItems(from: urls, migration: nil, to: catalogID, progress: progress).imageIDs
     }
 
     struct LightroomImportResult {
         let itemIDs: [NSManagedObjectID]
         let previews: LightroomOfflinePreviewImport.Report?
+        let added: Int
+        let updated: Int
+        let kept: Int
     }
 
     func importLightroomCatalog(
@@ -119,11 +133,11 @@ public class MediaRepository: MediaRepositoryProtocol {
         }
         try export.validate()
         guard let source = export.catalogPath else {
-            let ids = try await importMediaItems(from: [], migration: export, to: catalogID, progress: progress)
-            return LightroomImportResult(itemIDs: ids, previews: nil)
+            let summary = try await importMediaItems(from: [], migration: export, to: catalogID, progress: progress)
+            return Self.result(summary, previews: nil)
         }
 
-        let ids = try await importMediaItems(from: [], migration: export, to: catalogID) { progress?($0 * 0.8) }
+        let summary = try await importMediaItems(from: [], migration: export, to: catalogID) { progress?($0 * 0.8) }
         let destination = catalogID.persistentStore?.url?.deletingLastPathComponent()
         let report: LightroomOfflinePreviewImport.Report
         do {
@@ -135,11 +149,19 @@ public class MediaRepository: MediaRepositoryProtocol {
         } catch {
             // メタデータは保存済み。同じ移行データを再指定すればプレビュー作成を再開できる。
             // 1 件ではなく、プレビューを作れなかった全件を失敗として数える。
-            return LightroomImportResult(
-                itemIDs: ids, previews: .init(failed: max(ids.count, 1), firstError: error.localizedDescription))
+            return Self.result(summary, previews: .init(
+                failed: max(summary.imageIDs.count, 1), firstError: error.localizedDescription))
         }
         if !Task.isCancelled { progress?(1) }
-        return LightroomImportResult(itemIDs: ids, previews: report)
+        return Self.result(summary, previews: report)
+    }
+
+    private static func result(
+        _ summary: ImportSummary, previews: LightroomOfflinePreviewImport.Report?
+    ) -> LightroomImportResult {
+        LightroomImportResult(
+            itemIDs: summary.imageIDs, previews: previews,
+            added: summary.added, updated: summary.updated, kept: summary.kept)
     }
 
     private func lightroomPreviewItems(
@@ -169,7 +191,7 @@ public class MediaRepository: MediaRepositoryProtocol {
     private func importMediaItems(
         from urls: [URL], migration: LightroomCatalogExport?, to catalogID: NSManagedObjectID,
         progress: (@Sendable (Double) -> Void)?
-    ) async throws -> [NSManagedObjectID] {
+    ) async throws -> ImportSummary {
         let coordinator = context.performAndWait { context.persistentStoreCoordinator }
         guard let coordinator, catalogID.persistentStore?.persistentStoreCoordinator === coordinator else {
             throw NSError(domain: "MediaRepository", code: 404, userInfo: [
@@ -203,9 +225,11 @@ public class MediaRepository: MediaRepositoryProtocol {
         }
         let filesToImport = files.filter { !existing.contains($0.path) }
         progress?(0.1)
-        guard !filesToImport.isEmpty || !(migration?.collections.isEmpty ?? true) else {
+        // Lightroom の値は、登録済みの写真にも反映する。
+        let existingExported = exportedPhotos.filter { existing.contains($0.key.path) }
+        guard !filesToImport.isEmpty || !existingExported.isEmpty || !(migration?.collections.isEmpty ?? true) else {
             progress?(1)
-            return []
+            return ImportSummary()
         }
 
         let imageURLs = filesToImport.filter {
@@ -215,76 +239,119 @@ public class MediaRepository: MediaRepositoryProtocol {
         let exifDataMap = try await Self.readImportMetadata(for: imageURLs, progress: progress)
         try Task.checkCancellation()
 
+        let batchSize = max(1, Self.importBatchSize)
         let cancellation = ImportCancellation()
         let result = try await withTaskCancellationHandler {
             try await Self.importWriter.write(in: bgContext) {
+                func targetCatalog() throws -> Catalog {
+                    guard let catalog = try bgContext.existingObject(with: catalogID) as? Catalog,
+                          !catalog.isDeleted else { throw CocoaError(.managedObjectReferentialIntegrity) }
+                    return catalog
+                }
                 try cancellation.check()
-                guard let catalog = try bgContext.existingObject(with: catalogID) as? Catalog,
-                      !catalog.isDeleted else { throw CocoaError(.managedObjectReferentialIntegrity) }
+                _ = try targetCatalog()
                 // 同じカタログへの並行取り込みが先に保存した写真を再確認する。
                 let existingPaths = try Self.existingPaths(in: bgContext, catalogID: catalogID, candidates: filesToImport)
 
-                var savedCount = 0
-            
-                var importedItems: [MediaItem] = []
-                var migratedItems: [String: MediaItem] = [:]
-            
-                for (index, url) in filesToImport.enumerated() {
-                    if index.isMultiple(of: 500) {
+                var summary = ImportSummary()
+                // 分けて保存した分。中止や失敗のときは消して、何も取り込んでいない状態に戻す。
+                var savedIDs: [NSManagedObjectID] = []
+                do {
+                    var index = 0
+                    for batch in filesToImport.chunked(into: batchSize) {
                         try cancellation.check()
-                        progress?(0.8 + 0.15 * Double(index) / Double(filesToImport.count))
-                    }
-                    guard !existingPaths.contains(url.path) else { continue }
-                
-                    let item = MediaItem(context: bgContext)
-                    item.id = UUID()
-                    item.originalPath = url.path
-                    item.fileName = url.lastPathComponent
-                    item.catalog = catalog
-                    item.importDate = Date()
-                    let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-                    item.fileExists = attributes != nil
-                    item.fileSize = (attributes?[.size] as? Int64) ?? 0
-                    item.captureDate = attributes?[.creationDate] as? Date
-                    item.modifiedDate = (attributes?[.modificationDate] as? Date) ?? Date()
-                    item.colorLabel = exifDataMap[url]?.colorLabel ?? FileSystemService.shared.getColorLabel(from: url)
-                
-                    // Determine type
-                    let ext = url.pathExtension.lowercased()
-                    if FileConstants.allowedVideoExtensions.contains(ext) {
-                        item.mediaType = "video"
-                    } else {
-                        item.mediaType = "image"
-                    
-                        // Use pre-loaded EXIF
-                        if let metadata = exifDataMap[url] {
-                            Self.applyExifMetadata(metadata, to: item, in: bgContext)
+                        let catalog = try targetCatalog()
+                        var items: [MediaItem] = []
+                        var images: [MediaItem] = []
+                        for url in batch {
+                            if index.isMultiple(of: 500) {
+                                try cancellation.check()
+                                progress?(0.8 + 0.15 * Double(index) / Double(filesToImport.count))
+                            }
+                            index += 1
+                            guard !existingPaths.contains(url.path) else { continue }
+
+                            let item = MediaItem(context: bgContext)
+                            item.id = UUID()
+                            item.originalPath = url.path
+                            item.fileName = url.lastPathComponent
+                            item.catalog = catalog
+                            item.importDate = Date()
+                            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+                            item.fileExists = attributes != nil
+                            item.fileSize = (attributes?[.size] as? Int64) ?? 0
+                            item.captureDate = attributes?[.creationDate] as? Date
+                            item.modifiedDate = (attributes?[.modificationDate] as? Date) ?? Date()
+                            item.colorLabel = exifDataMap[url]?.colorLabel ?? FileSystemService.shared.getColorLabel(from: url)
+
+                            // Determine type
+                            let ext = url.pathExtension.lowercased()
+                            if FileConstants.allowedVideoExtensions.contains(ext) {
+                                item.mediaType = "video"
+                            } else {
+                                item.mediaType = "image"
+
+                                // Use pre-loaded EXIF
+                                if let metadata = exifDataMap[url] {
+                                    Self.applyExifMetadata(metadata, to: item, in: bgContext)
+                                    // 新しい記録なので、ファイルに書かれた評価などをそのまま使う。
+                                    Self.applyUserMetadata(metadata, to: item)
+                                }
+
+                                if item.fileExists { images.append(item) }
+                            }
+                            if let photo = exportedPhotos[url] {
+                                item.rating = Int16(min(max(photo.rating, 0), 5))
+                                item.colorLabel = photo.label
+                                item.flagStatus = Int16(min(max(photo.flag, -1), 1))
+                            }
+                            items.append(item)
                         }
-                    
-                        if item.fileExists { importedItems.append(item) }
+                        if bgContext.hasChanges { try bgContext.save() }
+                        savedIDs += items.map(\.objectID)
+                        summary.imageIDs += images.map(\.objectID)
+                        summary.added += items.count
+                        bgContext.reset()
                     }
-                    if let photo = exportedPhotos[url] {
-                        item.rating = Int16(min(max(photo.rating, 0), 5))
-                        item.colorLabel = photo.label
-                        item.flagStatus = Int16(min(max(photo.flag, -1), 1))
-                        migratedItems[url.path] = item
+
+                    if let migration {
+                        let request = MediaItem.fetchRequest()
+                        for paths in existingExported.keys.map(\.path).chunked(into: 400) {
+                            request.predicate = NSPredicate(
+                                format: "catalog == %@ AND originalPath IN %@", catalogID, paths)
+                            for item in try bgContext.fetch(request) {
+                                guard let path = item.originalPath,
+                                      let photo = existingExported[URL(fileURLWithPath: path).standardizedFileURL]
+                                else { continue }
+                                let (changed, differs) = Self.fillLightroomValues(photo, into: item)
+                                if changed { summary.updated += 1 }
+                                if differs { summary.kept += 1 }
+                            }
+                        }
+                        try Self.importCollections(
+                            migration.collections, in: bgContext, catalog: try targetCatalog(),
+                            supportedPaths: Set(files.map(\.path)))
                     }
-                    savedCount += 1
-                }
 
-                if let migration {
-                    try Self.importCollections(
-                        migration.collections, in: bgContext, catalog: catalog, newItems: migratedItems,
-                        supportedPaths: Set(files.map(\.path)))
+                    try cancellation.check()
+                    progress?(0.95)
+                    if bgContext.hasChanges { try bgContext.save() }
+                    print("カタログに \(summary.added) 件を保存しました。")
+                    return summary
+                } catch {
+                    bgContext.rollback()
+                    for chunk in savedIDs.chunked(into: batchSize) {
+                        chunk.forEach { bgContext.delete(bgContext.object(with: $0)) }
+                        do {
+                            try bgContext.save()
+                        } catch {
+                            bgContext.rollback()
+                            Logger.shared.log("中止した取り込みの記録を削除できませんでした: \(error)")
+                        }
+                        bgContext.reset()
+                    }
+                    throw error
                 }
-
-                try cancellation.check()
-                progress?(0.95)
-                if bgContext.hasChanges {
-                    try bgContext.save()
-                    print("カタログに \(savedCount) 件を保存しました。")
-                }
-                return importedItems.map(\.objectID)
             }
         } onCancel: {
             cancellation.cancel()
@@ -293,14 +360,57 @@ public class MediaRepository: MediaRepositoryProtocol {
         return result
     }
 
-    static func applyExifMetadata(_ metadata: ExifMetadata, to item: MediaItem, in context: NSManagedObjectContext) {
-        // ファイルに値が書かれているものだけを反映する。書かれていない項目（RAW や、Lightroom から
-        // 移行した評価・フラグなどカタログにしかない値）は、カタログの値を残す。
+    /// 登録済みの記録の、まだ値が無い項目に Lightroom の評価・ラベル・フラグを入れる。
+    /// このアプリで付けた値は上書きしない（同じ JSON はプレビュー作成の再開にも使う）。
+    private static func fillLightroomValues(
+        _ photo: LightroomCatalogExport.Photo, into item: MediaItem
+    ) -> (changed: Bool, differs: Bool) {
+        var changed = false
+        var differs = false
+        let rating = Int16(min(max(photo.rating, 0), 5))
+        if rating != 0, rating != item.rating {
+            if item.rating == 0 { item.rating = rating; changed = true } else { differs = true }
+        }
+        if let label = photo.label, !label.isEmpty, label != item.colorLabel {
+            if item.colorLabel?.isEmpty != false { item.colorLabel = label; changed = true } else { differs = true }
+        }
+        let flag = Int16(min(max(photo.flag, -1), 1))
+        if flag != 0, flag != item.flagStatus {
+            if item.flagStatus == 0 {
+                item.flagStatus = flag
+                item.isFlagged = true
+                changed = true
+            } else {
+                differs = true
+            }
+        }
+        return (changed, differs)
+    }
+
+    /// ファイルに書かれた評価・ラベル・フラグ・お気に入りを反映する。新しく取り込む記録と、
+    /// 利用者がファイル側を選んだ場合だけに使う（カタログにしかない値を黙って消さないため）。
+    static func applyUserMetadata(_ metadata: ExifMetadata, to item: MediaItem) {
         if let rating = metadata.rating { item.rating = Int16(min(max(rating, 0), 5)) }
         item.colorLabel = metadata.colorLabel ?? item.colorLabel
         if let favorite = metadata.isFavorite { item.isFavorite = favorite }
         if let flag = metadata.flagStatus { item.flagStatus = Int16(min(max(flag, -1), 1)) }
+    }
 
+    /// `catalogID` の記録の `exifData` を、使わない大きなデータ（`rawProps`）を読まずに先読みする。
+    /// 返り値を保持している間、`item.exifData` はデータベースを読み直さない。
+    static func prefetchExif(catalogID: NSManagedObjectID, in context: NSManagedObjectContext) throws -> [ExifData] {
+        let request = NSFetchRequest<ExifData>(entityName: "ExifData")
+        request.predicate = NSPredicate(format: "mediaItem.catalog == %@", catalogID)
+        request.returnsObjectsAsFaults = false
+        if let entity = context.persistentStoreCoordinator?.managedObjectModel.entitiesByName["ExifData"] {
+            request.propertiesToFetch = entity.attributesByName.keys.filter { $0 != "rawProps" }
+        }
+        return try context.fetch(request)
+    }
+
+    static func applyExifMetadata(_ metadata: ExifMetadata, to item: MediaItem, in context: NSManagedObjectContext) {
+        // 撮影情報だけを反映する。評価などは利用者のデータなので `applyUserMetadata` で別に扱う
+        // （多くのカメラは Rating=0 を書き込むため、ここで反映するとカタログの評価が消える）。
         let exif = item.exifData ?? ExifData(context: context)
         if exif.id == nil { exif.id = UUID() }
         exif.cameraMake = metadata.cameraMake
@@ -332,10 +442,6 @@ public class MediaRepository: MediaRepositoryProtocol {
         exif.altitude = metadata.altitude ?? 0.0
         exif.imageDirection = metadata.imageDirection ?? 0.0
 
-        if let raw = metadata.rawProps {
-            exif.rawProps = try? JSONSerialization.data(withJSONObject: raw, options: [])
-        }
-
         item.exifData = exif
         item.width = Int32(clamping: metadata.width ?? 0)
         item.height = Int32(clamping: metadata.height ?? 0)
@@ -348,17 +454,15 @@ public class MediaRepository: MediaRepositoryProtocol {
 
     private static func importCollections(
         _ groups: [LightroomCatalogExport.Group], in context: NSManagedObjectContext,
-        catalog: Catalog, newItems: [String: MediaItem], supportedPaths: Set<String>
+        catalog: Catalog, supportedPaths: Set<String>
     ) throws {
         guard !groups.isEmpty else { return }
         let request = MediaItem.fetchRequest()
         request.predicate = NSPredicate(format: "catalog == %@", catalog)
-        var items = newItems
-        if supportedPaths.count > newItems.count {
-            for item in try context.fetch(request) {
-                guard let path = item.originalPath, supportedPaths.contains(path), items[path] == nil else { continue }
-                items[path] = item
-            }
+        var items: [String: MediaItem] = [:]
+        for item in try context.fetch(request) {
+            guard let path = item.originalPath, supportedPaths.contains(path), items[path] == nil else { continue }
+            items[path] = item
         }
         let collectionRequest = NSFetchRequest<Collection>(entityName: "Collection")
         collectionRequest.predicate = NSPredicate(format: "catalog == %@ AND type == %@", catalog, "regular")
@@ -411,10 +515,16 @@ public class MediaRepository: MediaRepositoryProtocol {
             }
             var metadata: [URL: ExifMetadata] = [:]
             var completed = 0
+            // rawProps は使わないので、全件分をメモリに残さない。
+            func withoutRawProps(_ value: ExifMetadata) -> ExifMetadata {
+                var value = value
+                value.rawProps = nil
+                return value
+            }
             while let (count, result) = try await group.next() {
                 try Task.checkCancellation()
                 completed += count
-                metadata.merge(result) { _, new in new }
+                metadata.merge(result.mapValues(withoutRawProps)) { _, new in new }
                 progress?(0.1 + 0.7 * Double(completed) / Double(urls.count))
                 if let chunk = remaining.next() {
                     group.addTask { (chunk.count, await ExifReader.shared.readExifBatch(from: chunk)) }

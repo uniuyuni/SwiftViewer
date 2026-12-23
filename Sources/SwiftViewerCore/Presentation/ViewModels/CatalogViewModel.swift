@@ -7,6 +7,8 @@ class CatalogViewModel: ObservableObject {
     @Published var currentCatalog: Catalog?
     /// カタログごとの写真の数（一覧の Photos 列。中身を読まずに数だけ数える）。
     @Published private(set) var photoCounts: [NSManagedObjectID: Int] = [:]
+    /// 保存に失敗したときの説明（管理画面が出す）。
+    @Published var errorMessage: String?
     
     private var repository: CatalogRepositoryProtocol
 
@@ -54,7 +56,7 @@ class CatalogViewModel: ObservableObject {
             currentCatalog = newCatalog
             return newCatalog
         } catch {
-            print("Failed to create catalog: \(error)")
+            report("カタログを作成できませんでした。", error)
             return nil
         }
     }
@@ -67,7 +69,7 @@ class CatalogViewModel: ObservableObject {
                 currentCatalog = nil
             }
         } catch {
-            print("Failed to delete catalog: \(error)")
+            report("カタログを削除できませんでした。", error)
         }
     }
     
@@ -76,7 +78,12 @@ class CatalogViewModel: ObservableObject {
             try repository.renameCatalog(catalog, newName: newName)
             loadCatalogs()
         } catch {
-            print("Failed to rename catalog: \(error)")
+            report("カタログの名前を変更できませんでした。", error)
         }
+    }
+
+    private func report(_ message: String, _ error: Error) {
+        Logger.shared.log("\(message) \(error)")
+        errorMessage = "\(message)\n\(error.localizedDescription)"
     }
 }

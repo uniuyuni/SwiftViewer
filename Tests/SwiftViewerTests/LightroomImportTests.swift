@@ -53,9 +53,14 @@ final class LightroomImportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: photo), jpeg)
 
         live.rating = 2
+        unavailable.rating = 0
         try context.save()
-        let repeated = try await repository.importLightroomCatalog(at: manifest, to: catalogID).itemIDs
-        XCTAssertTrue(repeated.isEmpty)
+        let repeated = try await repository.importLightroomCatalog(at: manifest, to: catalogID)
+        XCTAssertTrue(repeated.itemIDs.isEmpty)
+        // 登録済みでも値の無い項目には Lightroom の値を入れ、このアプリで付けた値は残す。
+        XCTAssertEqual(repeated.added, 0)
+        XCTAssertEqual(repeated.updated, 1)
+        XCTAssertEqual(repeated.kept, 1)
 
         try await persistence.switchToCatalogAsync(at: database)
         let reopened = persistence.currentContext
@@ -63,6 +68,7 @@ final class LightroomImportTests: XCTestCase {
         let reopenedItems = try MediaRepository(context: reopened).fetchMediaItems(in: reopenedCatalog)
         XCTAssertEqual(reopenedItems.count, 2)
         XCTAssertEqual(reopenedItems.first { $0.originalPath == photo.path }?.rating, 2)
+        XCTAssertEqual(reopenedItems.first { $0.originalPath == offline.path }?.rating, 3)
         let groups = try CollectionRepository(context: reopened).getCollections(in: reopenedCatalog)
         XCTAssertEqual(groups.count, 2)
         XCTAssertEqual(groups.first { $0.name == "旅行 / 選択" }?.mediaItems?.count, 2)

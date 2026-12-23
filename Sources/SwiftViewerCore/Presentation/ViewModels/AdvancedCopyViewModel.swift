@@ -725,15 +725,17 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                     continue
                 }
 
-                for file in event.files {
-                    switch AdvancedCopyPlanner.copy(file.url, into: targetFolder) {
-                    case .copied(let url): copiedURLs.append(url)
-                    case .alreadyPresent: skipped += 1
-                    case .failed(let reason):
-                        failures.append(reason)
-                        Logger.shared.log("AdvancedCopy: copy failed: \(reason)")
+                for group in AdvancedCopyPlanner.pairGroups(event.files.map(\.url)) {
+                    for outcome in AdvancedCopyPlanner.copy(group: group, into: targetFolder) {
+                        switch outcome {
+                        case .copied(let url): copiedURLs.append(url)
+                        case .alreadyPresent: skipped += 1
+                        case .failed(let reason):
+                            failures.append(reason)
+                            Logger.shared.log("AdvancedCopy: copy failed: \(reason)")
+                        }
                     }
-                    current += 1
+                    current += Double(group.count)
 
                     // Throttle updates to avoid flooding Main Thread (max 10 updates/sec)
                     let now = Date()
@@ -819,6 +821,11 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     }
     
     func createFolder(at parentURL: URL, name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard FileTransfer.isValidFolderName(name) else {
+            statusMessage = "「\(name)」はフォルダ名に使えません。"
+            return
+        }
         let newURL = parentURL.appendingPathComponent(name)
         do {
             try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: false)

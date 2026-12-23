@@ -116,12 +116,15 @@ public class PersistenceController {
                     DispatchQueue.main.async {
                         self.container = fallback
                         self.container.viewContext.automaticallyMergesChangesFromParent = true
+                        self.container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
                     }
                 }
             }
         }
         
         container.viewContext.automaticallyMergesChangesFromParent = true
+        // 同じ記録を複数のコンテキストで直したときは、保存する側（利用者の操作）の値を項目ごとに優先する。
+        container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
     }
     
     public func switchToCatalog(at url: URL) {
@@ -138,7 +141,10 @@ public class PersistenceController {
     }
     
     /// カタログDBへ切り替え（失敗時はthrow。成功時のみ container を差し替え、通知を発火する）
-    public func switchToCatalogAsync(at url: URL) async throws {
+    /// `beforeNotify` は、切り替えの通知を受けた画面が使うもの（オフライン画像の保存先など）を先に合わせる。
+    public func switchToCatalogAsync(
+        at url: URL, beforeNotify: (@MainActor @Sendable () -> Void)? = nil
+    ) async throws {
         // 切り替える前に今のカタログの変更を保存する。保存できなければ切り替えない（変更を捨てない）。
         let current = container
         try await MainActor.run {
@@ -155,6 +161,7 @@ public class PersistenceController {
         newContainer.persistentStoreDescriptions = [description]
         
         newContainer.viewContext.automaticallyMergesChangesFromParent = true
+        newContainer.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
 
         // 1) ストアを確実にロード（失敗時はthrow）
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -171,6 +178,7 @@ public class PersistenceController {
         await MainActor.run {
             self.container = newContainer
             self.currentStoreURL = url
+            beforeNotify?()
             NotificationCenter.default.post(name: .coreDataStackChanged, object: nil)
         }
     }
@@ -182,6 +190,7 @@ public class PersistenceController {
     public func newBackgroundContext() -> NSManagedObjectContext {
         let context = container.newBackgroundContext()
         context.automaticallyMergesChangesFromParent = true
+        context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
         return context
     }
     

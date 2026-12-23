@@ -51,6 +51,13 @@ struct CatalogManagerView: View {
             viewModel.reloadFromCurrentStore()
             selection = nil
         }
+        .alert("エラー", isPresented: Binding(
+            get: { viewModel.errorMessage != nil }, set: { if !$0 { viewModel.errorMessage = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.errorMessage ?? "")
+        }
         .alert("Delete Catalog?", isPresented: Binding(
             get: { catalogToDelete != nil }, set: { if !$0 { catalogToDelete = nil } }),
             presenting: catalogToDelete
@@ -139,6 +146,7 @@ struct CatalogManagerView: View {
                 Button("Rename…") { rename(row) }
                 Divider()
                 Button("Delete…", role: .destructive) { catalogToDelete = row }
+                    .disabled(isImporting)
             }
         } primaryAction: { ids in
             if let row = row(ids.first) { open(row) }
@@ -149,9 +157,10 @@ struct CatalogManagerView: View {
         HStack(spacing: 8) {
             Button { addCatalog() } label: { Image(systemName: "plus") }
                 .help("New Catalog")
+                .disabled(isImporting)
             Button { catalogToDelete = row(selection) } label: { Image(systemName: "minus") }
                 .help("Delete Catalog")
-                .disabled(row(selection) == nil)
+                .disabled(row(selection) == nil || isImporting)
             Spacer()
             Button("Done") { dismiss() }
                 .keyboardShortcut(.cancelAction)

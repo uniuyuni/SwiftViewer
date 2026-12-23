@@ -120,6 +120,8 @@ final class FileSystemMonitorTests: XCTestCase {
         let lock = NSLock()
         
         let expectation = self.expectation(description: "Wait for delayed resume and event")
+        // 停止中の変更は再開時に知らせるので、その後の書き込みと合わせて 2 回呼ばれることがある。
+        expectation.assertForOverFulfill = false
         
         // Start monitoring
         monitor.startMonitoring(url: tempDir) {
@@ -132,7 +134,7 @@ final class FileSystemMonitorTests: XCTestCase {
         // Suspend
         monitor.suspend()
         
-        // Resume after a delay, then touch the directory so a new event fires (events while suspended are dropped)
+        // Resume after a delay, then touch the directory so a new event fires (events while suspended are reported on resume)
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
             self.monitor.resume()
             let bumpFile = self.tempDir.appendingPathComponent("after_resume.txt")

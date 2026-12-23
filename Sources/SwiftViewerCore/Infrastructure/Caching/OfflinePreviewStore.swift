@@ -159,6 +159,27 @@ final class OfflinePreviewStore: @unchecked Sendable {
         }
     }
 
+    /// まとめて削除する（1 トランザクション）。1 件ずつの自動コミットは件数分の同期書き込みになる。
+    /// 件数が多いと時間がかかるので、メインスレッドの外で呼ぶ。
+    func delete(ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        lock.withLock {
+            do {
+                guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw databaseError() }
+                for id in ids {
+                    try withStatement("DELETE FROM previews WHERE id=?", id: id) { statement in
+                        guard sqlite3_step(statement) == SQLITE_DONE else { throw databaseError() }
+                    }
+                }
+                guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw databaseError() }
+                for id in ids { invalidateThumbnail(for: id) }
+            } catch {
+                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                Logger.shared.log("OfflinePreviewStore: batch delete failed: \(error)")
+            }
+        }
+    }
+
     func removeOrphans(validIDs: () throws -> Set<UUID>) throws {
         try lock.withLock {
             guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw databaseError() }

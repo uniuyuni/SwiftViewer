@@ -41,8 +41,32 @@ final class ThumbnailDiskCache: @unchecked Sendable {
     }
 
     private func fileURL(forKey key: String) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent(String(digest.prefix(40)))
+        // キーが「パス\0…」の形なら、ファイル名の先頭をパスから決め、ファイル単位で消せるようにする。
+        let prefix = key.firstIndex(of: "\0").map { Self.pathPrefix(String(key[..<$0])) } ?? ""
+        return directory.appendingPathComponent(prefix + String(Self.digest(key).prefix(40)))
+    }
+
+    private static func digest(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func pathPrefix(_ path: String) -> String {
+        String(digest(path).prefix(16)) + "-"
+    }
+
+    /// 指定したファイルのサムネイルを、大きさや更新日時を問わずすべて消す。
+    func removeEntries(for urls: [URL]) {
+        let prefixes = Set(urls.map { Self.pathPrefix($0.path) })
+        guard !prefixes.isEmpty else { return }
+        // 書き込みと同じ直列キューで消すので、書き込み待ちの分も残らない。
+        ioQueue.sync {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            for name in names where prefixes.contains(String(name.prefix(17))) {
+                do { try FileManager.default.removeItem(at: directory.appendingPathComponent(name)) } catch {
+                    Logger.shared.log("ThumbnailDiskCache: failed to remove \(name): \(error)")
+                }
+            }
+        }
     }
 
     func contains(_ key: String) -> Bool {

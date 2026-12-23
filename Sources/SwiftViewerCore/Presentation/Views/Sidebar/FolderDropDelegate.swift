@@ -64,7 +64,7 @@ struct FolderDropDelegate: DropDelegate {
         let modifiers = NSEvent.modifierFlags
         let option = modifiers.contains(.option)
         let command = modifiers.contains(.command)
-        guard DragState.shared.isValid, let source = DragState.shared.currentDragSource else {
+        guard let source = DragState.shared.source() else {
             return FolderDropOperation.resolve(
                 sources: [], target: targetFolder.url, sameVolume: nil, option: option, command: command)
         }
@@ -72,13 +72,14 @@ struct FolderDropDelegate: DropDelegate {
             dragged: source, selected: viewModel.selectedFiles.map(\.url))
         return FolderDropOperation.resolve(
             sources: sources, target: targetFolder.url,
-            sameVolume: FolderDropOperation.sameVolume(sources: [source], target: targetFolder.url),
+            // 全部が行き先と同じボリュームのときだけ移動にする。
+            sameVolume: FolderDropOperation.sameVolume(
+                sources: Array(Set(sources.map { $0.deletingLastPathComponent() })), target: targetFolder.url),
             option: option, command: command)
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        let internalOperation = DragState.shared.isValid && DragState.shared.currentDragSource != nil
-            ? proposedOperation() : nil
+        let internalOperation = DragState.shared.source() != nil ? proposedOperation() : nil
         if internalOperation == .forbidden {
             DragState.shared.clear()
             return false

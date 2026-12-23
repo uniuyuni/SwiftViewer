@@ -468,7 +468,8 @@ class ExifReader {
         case let v as Int:
             return v > 0 ? v : nil
         case let v as Double:
-            let i = Int(v)
+            // Int(v) は 1e30・NaN・無限大で異常終了するので、範囲外は nil にする。
+            guard let i = Int(exactly: v.rounded(.towardZero)) else { return nil }
             return i > 0 ? i : nil
         case let arr as [Any]:
             return arr.compactMap { parseISO($0) }.last
@@ -504,7 +505,8 @@ class ExifReader {
         // Helper to safely extract Int
         func getInt(_ key: String) -> Int? {
             if let val = output[key] as? Int { return val }
-            if let val = output[key] as? Double { return Int(val) }
+            // Int(val) は範囲外の値（壊れた xmp:Rating の 1e30 など）で異常終了する。
+            if let val = output[key] as? Double { return Int(exactly: val.rounded(.towardZero)) }
             if let val = output[key] as? String { return Int(val) }
             return nil
         }
@@ -578,13 +580,11 @@ class ExifReader {
         meta.altitude = getDouble("GPSAltitude")
         meta.imageDirection = getDouble("GPSImgDirection")
         
-        // Rating: composite "Rating" is often 0 or stale while XMP has the real stars — prefer XMP (matches writeMetadata)
-        let ratingFromXMP = getInt("XMP:Rating") ?? getInt("XMP-xmp:Rating")
-        let ratingGeneric = getInt("Rating")
-        meta.rating = ratingFromXMP ?? ratingGeneric
+        // Rating: ExifTool は -G を付けずに呼ぶので、キーにグループ名は付かない。
+        meta.rating = getInt("Rating")
         
         // Label
-        if let label = output["Label"] as? String ?? output["XMP:Label"] as? String {
+        if let label = output["Label"] as? String {
             meta.colorLabel = label
         } else if let urgency = getInt("Urgency") {
              switch urgency {
@@ -638,16 +638,23 @@ class ExifReader {
     /// Coerce values from ImageIO/CFPropertyList (e.g. IPTC) to an integer star rating.
     fileprivate static func intFromPropertyValue(_ value: Any) -> Int? {
         if let i = value as? Int { return i }
-        if let d = value as? Double { return Int(d) }
+        if let d = value as? Double { return Int(exactly: d.rounded(.towardZero)) }
         if let n = value as? NSNumber { return n.intValue }
         if let s = value as? String, let i = Int(s.trimmingCharacters(in: .whitespaces)) { return i }
         return nil
     }
 
-    private func parseDate(_ dateString: String) -> Date? {
+    /// EXIF の日時は西暦固定。端末の暦（和暦・仏暦）の影響を受けないようにする。タイムゾーンは端末の設定のまま。
+    private static let exifDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        return formatter.date(from: dateString)
+        return formatter
+    }()
+
+    func parseDate(_ dateString: String) -> Date? {
+        Self.exifDateFormatter.date(from: dateString)
     }
     
     private func formatShutterSpeed(_ time: Double) -> String? {

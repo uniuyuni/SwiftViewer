@@ -32,8 +32,10 @@ public class MainViewModel: ObservableObject {
             // それを確定済みの選択として、範囲選択の起点をカレントに合わせる。
             // 評価・ラベルなどの変更で同じ項目を差し替えただけ（ID の集合が同じ）なら、
             // 確定済みの選択と起点・モードはそのまま保ち、中身だけ新しい値にする。
+            let ids = Set(selectedFiles.map(\.id))
+            selectedIDs = ids
             guard !isApplyingSelection else { return }
-            if Set(oldValue.map(\.id)) == Set(selectedFiles.map(\.id)) {
+            if Set(oldValue.map(\.id)) == ids {
                 let latest = Dictionary(selectedFiles.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 selectionBase = Set(selectionBase.map { latest[$0.id] ?? $0 })
                 if let anchor = selectionAnchor, let updated = latest[anchor.id] { selectionAnchor = updated }
@@ -56,13 +58,10 @@ public class MainViewModel: ObservableObject {
     private(set) var selectionMode: SelectionMode = .add
     private var isApplyingSelection = false
 
-    /// 選択中の項目を、属性を変えた新しい値に差し替える（1 回の代入で行い、選択の確定や起点を崩さない）。
-    private func replaceSelected(_ oldItem: FileItem, with newItem: FileItem) {
-        var selection = selectedFiles
-        selection.remove(oldItem)
-        selection.insert(newItem)
-        selectedFiles = selection
-    }
+    /// 選択中の ID。`FileItem` の `==` は評価などの属性も比べるので、選択の判定は ID で行う。
+    private var selectedIDs: Set<String> = []
+    func isSelected(_ item: FileItem) -> Bool { selectedIDs.contains(item.id) }
+
     @Published var currentFile: FileItem? {  // The most recently selected item (for DetailView)
         didSet {
             if let url = currentFile?.url {
@@ -116,13 +115,13 @@ public class MainViewModel: ObservableObject {
             var previous = oldValue
             previous.visibleColumns = filterCriteria.visibleColumns
             if previous != filterCriteria, !isFilterDisabled {
-                applyFilter()
+                applyFilterForChange()
             }
         }
     }
     @Published var isFilterDisabled: Bool = false {
         didSet {
-            if oldValue != isFilterDisabled { applyFilter() }
+            if oldValue != isFilterDisabled { applyFilterForChange() }
         }
     }
     @Published var collections: [Collection] = []
@@ -282,6 +281,7 @@ public class MainViewModel: ObservableObject {
             self.isExifToolAvailable = MetadataService.shared.isExifToolAvailable()
         }
 
+        persistsSort = !inMemory
         loadSettings()
     }
 
@@ -291,11 +291,12 @@ public class MainViewModel: ObservableObject {
         if isTesting { return }
 
         // Load default sort order
-        if let savedSort = UserDefaults.standard.string(forKey: "defaultSortOrder"),
+        if persistsSort, let savedSort = UserDefaults.standard.string(forKey: "defaultSortOrder"),
             let order = SortOption(rawValue: savedSort)
         {
             self.sortOption = order
         }
+        if persistsSort { isSortAscending = UserDefaults.standard.object(forKey: "isSortAscending") as? Bool ?? true }
 
         includeSubfolders = UserDefaults.standard.bool(forKey: "includeSubfolders")
         folderTree.includesSubfolderCounts = includeSubfolders
@@ -614,8 +615,14 @@ public class MainViewModel: ObservableObject {
         }
     }
 
-    @Published var sortOption: SortOption = .name
-    @Published var isSortAscending: Bool = true
+    @Published var sortOption: SortOption = .name {
+        didSet { if persistsSort { UserDefaults.standard.set(sortOption.rawValue, forKey: "defaultSortOrder") } }
+    }
+    @Published var isSortAscending: Bool = true {
+        didSet { if persistsSort { UserDefaults.standard.set(isSortAscending, forKey: "isSortAscending") } }
+    }
+    /// 並び順を保存・復元するか（メモリ上のモデル＝テストでは、前の利用の並びを持ち込まない）。
+    private var persistsSort = false
 
     public enum SortOption: String, CaseIterable, Identifiable, Sendable {
         case name = "Name"
@@ -749,7 +756,7 @@ public class MainViewModel: ObservableObject {
         isFilterDisabled = false
 
         // Apply filter immediately to show items in selected folder
-        applyFilter()
+        applyFilterForChange()
     }
 
     // ...
@@ -798,6 +805,7 @@ public class MainViewModel: ObservableObject {
             do {
                 let ids: [NSManagedObjectID]
                 let previews: LightroomOfflinePreviewImport.Report?
+                var lightroomCounts = ""
                 if fromLightroom {
                     guard let migrationRepository = repository as? MediaRepository else {
                         throw LightroomCatalogExport.ImportError.invalid("このカタログでは Lightroom からの取り込みを利用できません。")
@@ -806,6 +814,8 @@ public class MainViewModel: ObservableObject {
                         at: urls[0], to: catalogID, progress: updateProgress)
                     ids = result.itemIDs
                     previews = result.previews
+                    lightroomCounts = "（新規 \(result.added) 件、更新 \(result.updated) 件"
+                        + (result.kept > 0 ? "、カタログの値を残した \(result.kept) 件" : "") + "）"
                 } else {
                     ids = try await repository.importMediaItems(from: urls, to: catalogID, progress: updateProgress)
                     previews = nil
@@ -834,6 +844,7 @@ public class MainViewModel: ObservableObject {
                             + (previews.firstError.map { " \($0)" } ?? "")
                         if let error = previews.firstError { Logger.shared.log("オフラインプレビューの保存に失敗: \(error)") }
                     }
+                    importStatusMessage += lightroomCounts
                 }
             } catch is CancellationError {
                 importStatusMessage = "取り込みを中止しました"
@@ -887,12 +898,13 @@ public class MainViewModel: ObservableObject {
 
     func renameFolder(url: URL, newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != ".", trimmed != "..", !trimmed.contains("/"),
-            !trimmed.contains(":")
-        else {
+        guard FileTransfer.isValidFolderName(trimmed) else {
             errorMessage = "「\(newName)」はフォルダ名に使えません。"
             showError = true
             return
+        }
+        guard !FileTransfer.isInsidePhotosLibrary(url) else {
+            return presentError(FileTransfer.TransferError.insidePhotosLibrary(url).localizedDescription)
         }
         let newURL = url.deletingLastPathComponent().appendingPathComponent(trimmed)
 
@@ -1015,7 +1027,10 @@ public class MainViewModel: ObservableObject {
                     }
                 }
             } catch {
+                context.rollback()
                 Logger.shared.log("Failed to create collection: \(error)")
+                let message = "コレクションを作成できませんでした。\n\(error.localizedDescription)"
+                Task { @MainActor in self.presentError(message) }
             }
         }
     }
@@ -1026,7 +1041,8 @@ public class MainViewModel: ObservableObject {
             try collectionRepository.renameCollection(collection, to: newName)
             loadCollections(for: catalog)
         } catch {
-            print("Failed to rename collection: \(error)")
+            Logger.shared.log("Failed to rename collection: \(error)")
+            presentError("コレクションの名前を変更できませんでした。\n\(error.localizedDescription)")
         }
     }
 
@@ -1048,7 +1064,8 @@ public class MainViewModel: ObservableObject {
             let mediaItems = try persistenceController.container.viewContext.fetch(request)
             try collectionRepository.addMediaItems(mediaItems, to: collection)
         } catch {
-            print("Failed to add to collection: \(error)")
+            Logger.shared.log("Failed to add to collection: \(error)")
+            presentError("コレクションに追加できませんでした。\n\(error.localizedDescription)")
         }
     }
 
@@ -1062,7 +1079,8 @@ public class MainViewModel: ObservableObject {
                 fileItems = []
             }
         } catch {
-            print("Failed to delete collection: \(error)")
+            Logger.shared.log("Failed to delete collection: \(error)")
+            presentError("コレクションを削除できませんでした。\n\(error.localizedDescription)")
         }
     }
 
@@ -1085,7 +1103,8 @@ public class MainViewModel: ObservableObject {
                 openCollection(collection)
             }
         } catch {
-            print("Failed to remove from collection: \(error)")
+            Logger.shared.log("Failed to remove from collection: \(error)")
+            presentError("コレクションから外せませんでした。\n\(error.localizedDescription)")
         }
     }
 
@@ -1102,54 +1121,73 @@ public class MainViewModel: ObservableObject {
     }
 
     func deleteSelectedFiles() {
-        let itemsToDelete = selectedFiles
-        for item in itemsToDelete {
-            deleteFile(item)
-        }
+        guard !isPhotosMode else { return deleteItems([]) }
+        deleteItems(Array(selectedFiles))
         selectedFiles.removeAll()
         currentFile = nil
     }
 
     func deleteFile(_ item: FileItem) {
-        do {
-            if appMode == .catalog || currentCollection != nil {
-                guard let catalog = currentCollection?.catalog ?? currentCatalog else { return }
-                let context = persistenceController.container.viewContext
-                let request = MediaItem.fetchRequest()
-                if let uuid = item.uuid {
-                    request.predicate = NSPredicate(format: "catalog == %@ AND id == %@", catalog, uuid as CVarArg)
-                } else {
-                    request.predicate = NSPredicate(format: "catalog == %@ AND originalPath == %@", catalog, item.url.path)
-                }
-                guard let media = try context.fetch(request).first else { return }
-                let uuid = media.id
-                let id = media.objectID
-                context.delete(media)
-                do {
-                    try context.save()
-                } catch {
-                    context.rollback()
-                    throw error
-                }
-                ThumbnailGenerationService.shared.cancelGeneration(for: [id])
-                if let uuid { ThumbnailCacheService.shared.deleteThumbnail(for: uuid) }
-                allMediaItems.removeAll { $0.objectID == id }
-                applyFilter()
-            } else {
-                // Folder mode: Delete from disk
-                try FileOperationService.shared.deleteFile(at: item.url)
-                // Remove from list
-                if let index = fileItems.firstIndex(where: { $0.id == item.id }) {
-                    fileItems.remove(at: index)
-                }
-                // カタログの記録はここでは消さない。ゴミ箱から戻せば評価などもそのまま使え、
-                // 戻さなければ次のカタログ同期で（確認のうえ）削除される。
-            }
+        deleteItems([item])
+    }
 
-        } catch {
-            errorMessage = error.localizedDescription
-            showError = true
+    /// カタログ表示ではカタログから外し、フォルダ表示ではゴミ箱へ入れる。失敗はまとめて知らせる。
+    private func deleteItems(_ items: [FileItem]) {
+        // 写真ライブラリのオリジナルは消さない。
+        if isPhotosMode { return presentError("写真ライブラリの写真は、このアプリからは削除できません。") }
+        var failures: [Error] = []
+        if appMode == .catalog || currentCollection != nil {
+            guard let catalog = currentCollection?.catalog ?? currentCatalog else { return }
+            let context = persistenceController.container.viewContext
+            var deleted: [NSManagedObjectID] = []
+            var previews: [UUID] = []
+            do {
+                for item in items {
+                    let request = MediaItem.fetchRequest()
+                    if let uuid = item.uuid {
+                        request.predicate = NSPredicate(format: "catalog == %@ AND id == %@", catalog, uuid as CVarArg)
+                    } else {
+                        request.predicate = NSPredicate(format: "catalog == %@ AND originalPath == %@", catalog, item.url.path)
+                    }
+                    guard let media = try context.fetch(request).first else { continue }
+                    if let uuid = media.id { previews.append(uuid) }
+                    deleted.append(media.objectID)
+                    context.delete(media)
+                }
+                try context.save()
+                ThumbnailGenerationService.shared.cancelGeneration(for: deleted)
+                deleteOfflinePreviews(previews)
+                let ids = Set(deleted)
+                allMediaItems.removeAll { ids.contains($0.objectID) }
+                applyFilter()
+            } catch {
+                context.rollback()
+                failures.append(error)
+            }
+        } else {
+            // Folder mode: Delete from disk
+            for item in items {
+                do {
+                    try FileOperationService.shared.deleteFile(at: item.url)
+                    // Remove from list
+                    if let index = fileItems.firstIndex(where: { $0.id == item.id }) {
+                        fileItems.remove(at: index)
+                    }
+                    // カタログの記録はここでは消さない。ゴミ箱から戻せば評価などもそのまま使え、
+                    // 戻さなければ次のカタログ同期で（確認のうえ）削除される。
+                } catch {
+                    failures.append(error)
+                }
+            }
         }
+        reportFileOperationFailures(failures, action: "削除", total: items.count)
+    }
+
+    /// オフライン画像をまとめて削除する。保存先は今のカタログのものを先に確定し、削除は UI の外で行う。
+    private func deleteOfflinePreviews(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let store = ThumbnailCacheService.shared.offlinePreviews()
+        Task.detached(priority: .utility) { store?.delete(ids: ids) }
     }
 
     private func loadCollections(for catalog: Catalog) {
@@ -1158,6 +1196,19 @@ public class MainViewModel: ObservableObject {
         } catch {
             print("Failed to load collections: \(error)")
             collections = []
+        }
+    }
+
+    private var filterTask: Task<Void, Never>?
+
+    /// 絞り込み条件やフォルダを変えたとき。大きいカタログは、読み込みと同じく UI の外で作り直す。
+    private func applyFilterForChange() {
+        filterTask?.cancel()
+        if appMode == .catalog, selectedPhotosGroupID == nil, let catalogID = currentCatalog?.objectID,
+           allMediaItems.count > 5_000 {
+            filterTask = Task { await refreshCatalogAfterImport(catalogID) }
+        } else {
+            applyFilter()
         }
     }
 
@@ -1853,7 +1904,8 @@ public class MainViewModel: ObservableObject {
                 let result = try await context.perform {
                     let request = MediaItem.fetchRequest()
                     request.predicate = NSPredicate(format: "catalog == %@", catalogID)
-                    request.relationshipKeyPathsForPrefetching = ["exifData"]
+                    let exif = try MediaRepository.prefetchExif(catalogID: catalogID, in: context)
+                    defer { withExtendedLifetime(exif) {} }
                     let all = try context.fetch(request)
                     let tree = Self.buildCatalogTree(paths: all.compactMap(\.originalPath))
                     let scoped: [MediaItem]
@@ -2058,13 +2110,16 @@ public class MainViewModel: ObservableObject {
         cancelSortKeyLoad()
         sortKeyCache = [:]
         folderRefreshTask?.cancel()
-        FileSystemMonitor.shared.stopMonitoring()
+        filterTask?.cancel()
+        fileSystemMonitor.stopMonitoring()
     }
 
     private var folderRefreshTask: Task<Void, Never>?
+    /// ウインドウごとの監視（共有すると、後から開いたウインドウが監視先を奪う）。
+    nonisolated let fileSystemMonitor = FileSystemMonitor()
 
     // Internal for testing
-    func loadFiles(in folder: FileItem) {
+    func loadFiles(in folder: FileItem, automatic: Bool = false) {
         loadingTask?.cancel()
         cancelMetadataLoad()
         cancelSortKeyLoad()
@@ -2085,6 +2140,17 @@ public class MainViewModel: ObservableObject {
                 items = try FileSystemService.shared.getFiles(in: folderURL, recursive: recursive, fetchMetadata: false)
             } catch {
                 Logger.shared.log("フォルダ内のファイルを取得できませんでした: \(error)")
+                await MainActor.run {
+                    guard !Task.isCancelled, self.currentFolder?.url == folderURL else { return }
+                    if automatic {
+                        // 監視による読み直しの一時的な失敗では、今の一覧と選択を残す。
+                        self.isLoading = false
+                        self.startMetadataLoad(for: self.allFiles)
+                    } else {
+                        self.presentError("フォルダを開けませんでした。\n\(error.localizedDescription)")
+                    }
+                }
+                if automatic { return }
                 items = []
             }
             guard !Task.isCancelled else { return }
@@ -2149,7 +2215,7 @@ public class MainViewModel: ObservableObject {
             }
         }
 
-        FileSystemMonitor.shared.startMonitoring(url: folderURL) { [weak self] in
+        fileSystemMonitor.startMonitoring(url: folderURL, recursive: recursive) { [weak self] in
             Task { @MainActor in
                 guard let self, !self.isUpdatingMetadata, self.currentFolder?.url == folderURL else { return }
                 self.scheduleFolderRefresh(folderURL)
@@ -2175,7 +2241,7 @@ public class MainViewModel: ObservableObject {
                 needsFolderRefreshAfterMove = true
                 return
             }
-            loadFiles(in: current)
+            loadFiles(in: current, automatic: true)
             // 今のフォルダの子フォルダの増減を、ツリーのそのノードにも反映する。
             folderTree.reload(url: current.url)
             fileSystemRefreshID = UUID()
@@ -2460,20 +2526,23 @@ public class MainViewModel: ObservableObject {
     }
 
     /// 1 件移動する。成功したら移動先を返す。カタログのパスと一覧の更新は `finishMoves` でまとめて行う。
+    /// `warnings` は、移動はできたが移動元が残ったときの説明。
     private func performMoveFile(
         _ item: FileItem, to folderURL: URL, progressHandler: ((Double) -> Void)? = nil
-    ) async -> Result<URL, Error> {
+    ) async -> (result: Result<URL, Error>, warnings: [Error]) {
         let source = item.url
-        do {
-            let destination = try await Task.detached(priority: .userInitiated) {
-                try FileTransfer.move(source, into: folderURL, progress: progressHandler)
-            }.value
-            Logger.shared.log("Moved \(item.name) to \(destination.path)")
-            return .success(destination)
-        } catch {
-            Logger.shared.log("Failed to move \(item.name): \(error)")
-            return .failure(error)
-        }
+        return await Task.detached(priority: .userInitiated) {
+            var warnings: [Error] = []
+            do {
+                let destination = try FileTransfer.move(
+                    source, into: folderURL, progress: progressHandler, onWarning: { warnings.append($0) })
+                Logger.shared.log("Moved \(item.name) to \(destination.path)")
+                return (.success(destination), warnings)
+            } catch {
+                Logger.shared.log("Failed to move \(item.name): \(error)")
+                return (.failure(error), warnings)
+            }
+        }.value
     }
 
     /// 複数のファイルを続けて移動する。ファイル操作は UI の外でまとめて行い、進捗の表示は 0.1 秒に 1 回までにする。
@@ -2481,7 +2550,7 @@ public class MainViewModel: ObservableObject {
     /// 同じボリューム内の移動（名前の付け替えだけ）でも 1 件あたり約 0.1 秒かかっていた。
     private func moveFiles(
         _ items: [FileItem], to folderURL: URL
-    ) async -> (moves: [(from: URL, to: URL)], failures: [Error]) {
+    ) async -> (moves: [(from: URL, to: URL)], failures: [Error], warnings: [Error]) {
         let report: @Sendable (String, Double) -> Void = { [weak self] message, progress in
             Task { @MainActor in
                 self?.blockingOperationMessage = message
@@ -2492,14 +2561,15 @@ public class MainViewModel: ObservableObject {
             let throttle = ProgressThrottle(interval: 0.1)
             var moves: [(from: URL, to: URL)] = []
             var failures: [Error] = []
+            var warnings: [Error] = []
             let total = Double(max(items.count, 1))
             for (index, item) in items.enumerated() {
                 let message = "Moving \(item.name)..."
                 if throttle.shouldReport() { report(message, Double(index) / total) }
                 do {
-                    let destination = try FileTransfer.move(item.url, into: folderURL) { fraction in
+                    let destination = try FileTransfer.move(item.url, into: folderURL, progress: { fraction in
                         if throttle.shouldReport() { report(message, (Double(index) + fraction) / total) }
-                    }
+                    }, onWarning: { warnings.append($0) })
                     Logger.shared.log("Moved \(item.name) to \(destination.path)")
                     moves.append((item.url, destination))
                 } catch {
@@ -2507,7 +2577,7 @@ public class MainViewModel: ObservableObject {
                     failures.append(error)
                 }
             }
-            return (moves, failures)
+            return (moves, failures, warnings)
         }.value
     }
 
@@ -2547,14 +2617,25 @@ public class MainViewModel: ObservableObject {
         if let current = currentFolder { scheduleFolderRefresh(current.url) }
     }
 
-    /// 失敗した項目をまとめてエラー表示する。
-    private func reportFileOperationFailures(_ failures: [Error], action: String, total: Int) {
-        guard !failures.isEmpty else { return }
-        let lines = failures.prefix(10).map { "・" + $0.localizedDescription }
-        var message = "\(total) 件中 \(failures.count) 件を\(action)できませんでした。\n" + lines.joined(separator: "\n")
-        if failures.count > 10 { message += "\n…ほか \(failures.count - 10) 件" }
-        errorMessage = message
+    /// エラーを表示する。表示中のものがあれば消さずに足す（移動の失敗とカタログ更新の失敗が続くことがある）。
+    private func presentError(_ message: String) {
+        errorMessage = showError ? errorMessage + "\n\n" + message : message
         showError = true
+    }
+
+    /// 失敗した項目をまとめてエラー表示する。`warnings` は、できたが知らせる必要があること。
+    private func reportFileOperationFailures(
+        _ failures: [Error], action: String, total: Int, warnings: [Error] = []
+    ) {
+        func lines(_ errors: [Error]) -> String {
+            var lines = errors.prefix(10).map { "・" + $0.localizedDescription }
+            if errors.count > 10 { lines.append("…ほか \(errors.count - 10) 件") }
+            return lines.joined(separator: "\n")
+        }
+        if !failures.isEmpty {
+            presentError("\(total) 件中 \(failures.count) 件を\(action)できませんでした。\n" + lines(failures))
+        }
+        if !warnings.isEmpty { presentError(lines(warnings)) }
     }
 
     /// ブロッキング表示の進捗を、任意のスレッドから更新する。
@@ -2651,11 +2732,11 @@ public class MainViewModel: ObservableObject {
     func moveFile(_ item: FileItem, to folderURL: URL) {
         beginMoves()
         Task {
-            let result = await performMoveFile(item, to: folderURL)
+            let (result, warnings) = await performMoveFile(item, to: folderURL)
             await finishMoves((try? result.get()).map { [(item.url, $0)] } ?? [])
-            if case .failure(let error) = result {
-                reportFileOperationFailures([error], action: "移動", total: 1)
-            }
+            var failures: [Error] = []
+            if case .failure(let error) = result { failures = [error] }
+            reportFileOperationFailures(failures, action: "移動", total: 1, warnings: warnings)
         }
     }
 
@@ -2680,13 +2761,13 @@ public class MainViewModel: ObservableObject {
 
         beginMoves()
         Task { @MainActor in
-            let (moves, failures) = await self.moveFiles(items, to: dest)
+            let (moves, failures, warnings) = await self.moveFiles(items, to: dest)
             await self.finishMoves(moves)
 
             self.isBlockingOperation = false
             self.fileSystemRefreshID = UUID()
             NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
-            reportFileOperationFailures(failures, action: "移動", total: items.count)
+            reportFileOperationFailures(failures, action: "移動", total: items.count, warnings: warnings)
         }
     }
 
@@ -2709,15 +2790,15 @@ public class MainViewModel: ObservableObject {
 
         beginMoves()
         Task {
-            let result = await performMoveFile(
+            let (result, warnings) = await performMoveFile(
                 item, to: dest, progressHandler: blockingProgressHandler(index: 0, total: 1))
             await finishMoves((try? result.get()).map { [(item.url, $0)] } ?? [])
             self.isBlockingOperation = false
             self.fileSystemRefreshID = UUID()
             NotificationCenter.default.post(name: .refreshFileSystem, object: nil)
-            if case .failure(let error) = result {
-                reportFileOperationFailures([error], action: "移動", total: 1)
-            }
+            var failures: [Error] = []
+            if case .failure(let error) = result { failures = [error] }
+            reportFileOperationFailures(failures, action: "移動", total: 1, warnings: warnings)
         }
     }
 
@@ -2748,9 +2829,7 @@ public class MainViewModel: ObservableObject {
         }
         ThumbnailGenerationService.shared.cancelGeneration(for: removed.map(\.0))
         guard currentCatalog?.objectID == catalogID else { return }
-        for (_, uuid) in removed {
-            if let uuid { ThumbnailCacheService.shared.deleteThumbnail(for: uuid) }
-        }
+        deleteOfflinePreviews(removed.compactMap(\.1))
         if let selected = selectedCatalogFolder?.url.path, selected == path || selected.hasPrefix(prefix) {
             selectedCatalogFolder = nil
         }
@@ -2767,7 +2846,7 @@ public class MainViewModel: ObservableObject {
         guard !fileItems.isEmpty else { return }
 
         var newIndex = 0
-        if let current = currentFile, let index = fileItems.firstIndex(of: current) {
+        if let current = currentFile, let index = fileItems.firstIndex(where: { $0.id == current.id }) {
             newIndex = index + offset
         } else {
             // If no selection, select first (or last if moving up?)
@@ -2836,83 +2915,55 @@ public class MainViewModel: ObservableObject {
 
     // MARK: - Metadata Editing Overloads
 
-    func updateRating(for item: FileItem, rating: Int) {
-        // RAW Restriction: Only allow if in Catalog mode
-        if appMode == .folders
-            && FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
-        {
-            Logger.shared.log(
-                "MainViewModel: Skipped rating update for RAW file in Folders mode: \(item.name)")
-            return
-        }
+    /// 編集してよい項目。写真ライブラリの表示ではオリジナルを書き換えないので全て除き、
+    /// フォルダ表示では RAW を除く（画面にもカタログにもファイルにも反映しない）。
+    private func editableItems(_ items: [FileItem]) -> [FileItem] {
+        if isPhotosMode { return [] }
+        guard appMode == .folders else { return items }
+        return items.filter { !FileConstants.rawExtensions.contains($0.url.pathExtension.lowercased()) }
+    }
 
-        // Update Metadata Cache
-        if var meta = metadataCache[item.url.standardizedFileURL] {
-            meta.rating = rating
-            metadataCache[item.url.standardizedFileURL] = meta
+    /// 一覧・選択・カレントとメタデータのキャッシュの、該当する項目をまとめて書き換える。
+    /// 配列はそれぞれ 1 回だけ代入する（件数が多いと、1 件ずつの代入は件数の 2 乗の時間がかかる）。
+    private func applyEdit(
+        to items: [FileItem], _ edit: (inout FileItem) -> Void, metadata editMetadata: (inout ExifMetadata) -> Void
+    ) {
+        let ids = Set(items.map(\.id))
+        func edited(_ item: FileItem) -> FileItem {
+            guard ids.contains(item.id) else { return item }
+            var item = item
+            edit(&item)
+            return item
+        }
+        if allFiles.contains(where: { ids.contains($0.id) }) { allFiles = allFiles.map(edited) }
+        if fileItems.contains(where: { ids.contains($0.id) }) { fileItems = fileItems.map(edited) }
+        if !selectedIDs.isDisjoint(with: ids) { selectedFiles = Set(selectedFiles.map(edited)) }
+        if let current = currentFile, ids.contains(current.id) { currentFile = edited(current) }
+        var cache = metadataCache
+        for item in items { editMetadata(&cache[item.url.standardizedFileURL, default: ExifMetadata()]) }
+        metadataCache = cache
+    }
+
+    /// 編集を反映するカタログの記録。`byPath`（フォルダ表示）では、同じファイルを取り込んだ全カタログの
+    /// 記録をそろえて更新する。カタログ表示では、その項目の記録だけ。
+    nonisolated private static func records(
+        for item: FileItem, byPath: Bool, in context: NSManagedObjectContext
+    ) -> [MediaItem] {
+        let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+        if !byPath, let uuid = item.uuid {
+            request.predicate = NSPredicate(format: "id == %@", uuid as CVarArg)
         } else {
-            var meta = ExifMetadata()
-            meta.rating = rating
-            metadataCache[item.url.standardizedFileURL] = meta
+            let path = item.url.path
+            var paths = [path]
+            if path.hasPrefix("/var/") { paths.append("/private" + path) }
+            if path.hasPrefix("/private/var/") { paths.append(String(path.dropFirst(8))) }
+            request.predicate = NSPredicate(format: "originalPath IN %@", paths)
         }
+        return (try? context.fetch(request)) ?? []
+    }
 
-        // Update allFiles and fileItems (optimistic in-place update)
-        // allFiles is the source for applyFilter in folder mode, so rating must be updated immediately.
-        if let idx = allFiles.firstIndex(where: { $0.id == item.id }) {
-            allFiles[idx].rating = rating
-        }
-        if let idx = fileItems.firstIndex(where: { $0.id == item.id }) {
-            fileItems[idx].rating = rating
-        }
-        // Wait, GridView uses FileItem. If FileItem doesn't have rating, how is it shown?
-        // GridView uses AsyncThumbnailView. Does it show rating?
-        // DetailView shows rating.
-        // If FileItem doesn't have rating property, we can't update it in FileItem.
-        // But we should check if FileItem has rating.
-        // FileItem definition:
-        // public struct FileItem: Identifiable, Hashable, Sendable { ... var rating: Int? ... }
-        // Let's assume it has it or we need to add it?
-        // Checking FileItem definition...
-        // If it doesn't, we can't update it. But the user issue was about LABELS.
-        // Labels ARE in FileItem.
-
-        // For Rating, we just persist.
-
-        Task {
-            // Update Core Data
-            let context = persistenceController.newBackgroundContext()
-            await context.perform {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-
-                if let uuid = item.uuid {
-                    request.predicate = NSPredicate(format: "id == %@", uuid as CVarArg)
-                } else {
-                    // Fallback: Search by Path (for Folder Mode items not yet linked)
-                    request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                }
-
-                if let mediaItems = try? context.fetch(request), !mediaItems.isEmpty {
-                    for mediaItem in mediaItems {
-                        mediaItem.rating = Int16(rating)
-                    }
-                    self.saveCatalogChanges(context)
-                    Logger.shared.log(
-                        "MainViewModel: Saved rating \(rating) for item \(item.url.lastPathComponent)"
-                    )
-                } else {
-                    Logger.shared.log(
-                        "MainViewModel: No MediaItem found for rating update: \(item.url.lastPathComponent)"
-                    )
-                }
-            }
-
-            // Write to file (XMP/Exif)
-            await self.writeMetadataBatch(to: [item.url], rating: rating, label: nil)
-
-            await MainActor.run {
-                self.applyFilter()
-            }
-        }
+    func updateRating(for item: FileItem, rating: Int) {
+        updateRating(for: [item], rating: rating)
     }
 
     func updateColorLabel(for item: FileItem, label: String?) {
@@ -2924,179 +2975,41 @@ public class MainViewModel: ObservableObject {
     }
 
     func updateRating(for items: [FileItem], rating: Int) {
-        // 1. Update Metadata Cache + allFiles/fileItems (Optimistic) - Skip RAW in Folders mode
-        for item in items {
-            // In Folders mode, skip RAW files
-            if appMode == .folders
-                && FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
-            {
-                continue
-            }
+        let targets = editableItems(items)
+        guard !targets.isEmpty else { return }
+        let byPath = appMode == .folders
+        applyEdit(to: targets, { $0.rating = rating }, metadata: { $0.rating = rating })
 
-            if var meta = metadataCache[item.url.standardizedFileURL] {
-                meta.rating = rating
-                metadataCache[item.url.standardizedFileURL] = meta
-            } else {
-                var meta = ExifMetadata()
-                meta.rating = rating
-                metadataCache[item.url.standardizedFileURL] = meta
-            }
-
-            // Also update allFiles and fileItems in-place so applyFilter reflects immediately
-            if let idx = allFiles.firstIndex(where: { $0.id == item.id }) {
-                allFiles[idx].rating = rating
-            }
-            if let idx = fileItems.firstIndex(where: { $0.id == item.id }) {
-                fileItems[idx].rating = rating
-            }
-        }
-
-        // 2. Persist (Async)
         Task {
             // Update Core Data
             let context = persistenceController.newBackgroundContext()
             await context.perform {
-                for item in items {
-                    let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                    if let uuid = item.uuid {
-                        request.predicate = NSPredicate(format: "id == %@", uuid as CVarArg)
-                    } else {
-                        request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                    }
-
-                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
-                    for mediaItem in (try? context.fetch(request)) ?? [] {
+                for item in targets {
+                    for mediaItem in Self.records(for: item, byPath: byPath, in: context) {
                         mediaItem.rating = Int16(rating)
                     }
                 }
                 self.saveCatalogChanges(context)
             }
 
-            // Write to File (Batch) - Filter RAW files in Folders mode
-            let editableItems: [FileItem]
-            if self.appMode == .folders {
-                editableItems = items.filter {
-                    !FileConstants.rawExtensions.contains($0.url.pathExtension.lowercased())
-                }
-            } else {
-                editableItems = items
-            }
-            let urls = editableItems.map { $0.url }
-            await self.writeMetadataBatch(to: urls, rating: rating, label: nil)
-
-            await MainActor.run {
-                self.applyFilter()
-            }
+            // Write to File (Batch)
+            await self.writeMetadataBatch(to: targets.map(\.url), rating: rating, label: nil)
+            self.applyFilter()
         }
     }
 
     func updateColorLabel(for items: [FileItem], label: String?) {
-        // Batch update to prevent UI thrashing
+        let targets = editableItems(items)
+        guard !targets.isEmpty else { return }
+        let byPath = appMode == .folders
+        applyEdit(to: targets, { $0.colorLabel = label }, metadata: { $0.colorLabel = label })
 
-        // Update Metadata Cache (Optimistic)
-        for item in items {
-            // In Folders mode, skip RAW files
-            if appMode == .folders
-                && FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
-            {
-                continue
-            }
-
-            if var meta = metadataCache[item.url.standardizedFileURL] {
-                meta.colorLabel = label
-                metadataCache[item.url.standardizedFileURL] = meta
-            } else {
-                var meta = ExifMetadata()
-                meta.colorLabel = label
-                metadataCache[item.url.standardizedFileURL] = meta
-            }
-        }
-
-        var updatedItems: [FileItem] = []
-
-        // 1. Update allFiles and fileItems
-        for item in items {
-            // In Folders mode, skip RAW files for in-memory update (they are read-only)
-            if appMode == .folders
-                && FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
-            {
-                continue
-            }
-
-            var updatedItem: FileItem?
-
-            // Update allFiles
-            if let index = allFiles.firstIndex(where: { $0.id == item.id }) {
-                var newItem = allFiles[index]
-                newItem.colorLabel = label
-                allFiles[index] = newItem
-                updatedItems.append(newItem)
-                updatedItem = newItem
-            }
-
-            // Update fileItems
-            if let index = fileItems.firstIndex(where: { $0.id == item.id }) {
-                var newItem = fileItems[index]
-                newItem.colorLabel = label
-                fileItems[index] = newItem
-                if updatedItem == nil { updatedItem = newItem }
-            }
-
-            // Update selectedFiles
-            if let oldItem = selectedFiles.first(where: { $0.id == item.id }) {
-                var newItem = oldItem
-                newItem.colorLabel = label
-                replaceSelected(oldItem, with: newItem)
-                if updatedItem == nil { updatedItem = newItem }
-            }
-
-            // Update currentFile
-            if currentFile?.id == item.id {
-                if let updated = updatedItem {
-                    currentFile = updated
-                } else {
-                    var newItem = currentFile!
-                    newItem.colorLabel = label
-                    currentFile = newItem
-                }
-            }
-
-            // Update Metadata Cache
-            if var meta = metadataCache[item.url.standardizedFileURL] {
-                meta.colorLabel = label
-                metadataCache[item.url.standardizedFileURL] = meta
-            } else {
-                var meta = ExifMetadata()
-                meta.colorLabel = label
-                metadataCache[item.url.standardizedFileURL] = meta
-            }
-        }
-
-        // 2. Update selectedFiles (Batch)
-        var selection = selectedFiles
-        for newItem in updatedItems {
-            if let oldSelected = selection.first(where: { $0.id == newItem.id }) {
-                selection.remove(oldSelected)
-                selection.insert(newItem)
-            }
-        }
-        if selection != selectedFiles { selectedFiles = selection }
-
-        // 3. Persist (Async)
         Task {
             // Update Core Data
             let context = persistenceController.newBackgroundContext()
             await context.perform {
-                for item in items {
-                    let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                    if let uuid = item.uuid {
-                        request.predicate = NSPredicate(format: "id == %@", uuid as CVarArg)
-                    } else {
-                        request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                    }
-
-                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
-                    for mediaItem in (try? context.fetch(request)) ?? [] {
+                for item in targets {
+                    for mediaItem in Self.records(for: item, byPath: byPath, in: context) {
                         mediaItem.colorLabel = label
                     }
                 }
@@ -3104,13 +3017,9 @@ public class MainViewModel: ObservableObject {
             }
 
             // Write to File (Batch)
-            let urls = items.map { $0.url }
             // For label update, we pass rating: nil (preserve rating)
-            await self.writeMetadataBatch(to: urls, rating: nil, label: label ?? "")
-
-            await MainActor.run {
-                self.applyFilter()
-            }
+            await self.writeMetadataBatch(to: targets.map(\.url), rating: nil, label: label ?? "")
+            self.applyFilter()
         }
     }
 
@@ -3123,6 +3032,9 @@ public class MainViewModel: ObservableObject {
 
     /// Apply lens maker or lens name. Updates `metadataCache`, Core Data when a `MediaItem` exists, and embedded metadata on non-RAW files via ExifTool (same RAW/file split as rating).
     public func applyLensMetadata(for items: [FileItem], field: LensMetadataField) {
+        let targets = editableItems(items)
+        guard !targets.isEmpty else { return }
+        let byPath = appMode == .folders
         let updateMake: Bool
         let makeRaw: String?
         let updateModel: Bool
@@ -3140,69 +3052,48 @@ public class MainViewModel: ObservableObject {
             modelRaw = s
         }
 
-        for item in items {
-            // Match rating batch: skip in-memory EXIF cache updates for RAW in folder mode
-            if appMode == .folders,
-                FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
-            {
-                continue
-            }
-
-            let urlKey = item.url.standardizedFileURL
-            if var meta = metadataCache[urlKey] {
-                if updateMake, let s = makeRaw {
-                    let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    meta.lensMake = v.isEmpty ? nil : v
-                }
-                if updateModel, let s = modelRaw {
-                    let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    meta.lensModel = v.isEmpty ? nil : v
-                }
-                metadataCache[urlKey] = meta
-            } else {
-                var meta = ExifMetadata()
-                if updateMake, let s = makeRaw {
-                    let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    meta.lensMake = v.isEmpty ? nil : v
-                }
-                if updateModel, let s = modelRaw {
-                    let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                    meta.lensModel = v.isEmpty ? nil : v
-                }
-                metadataCache[urlKey] = meta
-            }
+        // 書き込む値（空白だけなら消す）。Core Data のキューでも使うので、先に決めておく。
+        func cleaned(_ s: String?) -> String? {
+            let v = s?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return v.isEmpty ? nil : v
         }
+        let newMake = updateMake && makeRaw != nil ? cleaned(makeRaw) : nil
+        let newModel = updateModel && modelRaw != nil ? cleaned(modelRaw) : nil
+        let setsMake = updateMake && makeRaw != nil
+        let setsModel = updateModel && modelRaw != nil
+        let edit: @Sendable (inout String?, inout String?) -> Void = { make, model in
+            if setsMake { make = newMake }
+            if setsModel { model = newModel }
+        }
+        var cache = metadataCache
+        for item in targets {
+            var meta = cache[item.url.standardizedFileURL] ?? ExifMetadata()
+            edit(&meta.lensMake, &meta.lensModel)
+            cache[item.url.standardizedFileURL] = meta
+        }
+        metadataCache = cache
 
         Task {
             let context = persistenceController.newBackgroundContext()
             await context.perform {
-                for item in items {
-                    let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                    if let uuid = item.uuid {
-                        request.predicate = NSPredicate(format: "id == %@", uuid as CVarArg)
-                    } else {
-                        request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                    }
-                    guard let mediaItem = try? context.fetch(request).first else { continue }
-
-                    let exif = mediaItem.exifData ?? ExifData(context: context)
-                    if mediaItem.exifData == nil {
-                        exif.id = UUID()
-                        mediaItem.exifData = exif
-                    }
-                    if updateMake, let s = makeRaw {
-                        let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                        exif.lensMake = v.isEmpty ? nil : v
-                    }
-                    if updateModel, let s = modelRaw {
-                        let v = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                        exif.lensModel = v.isEmpty ? nil : v
+                for item in targets {
+                    for mediaItem in Self.records(for: item, byPath: byPath, in: context) {
+                        let exif = mediaItem.exifData ?? ExifData(context: context)
+                        if mediaItem.exifData == nil {
+                            exif.id = UUID()
+                            mediaItem.exifData = exif
+                        }
+                        var make = exif.lensMake
+                        var model = exif.lensModel
+                        edit(&make, &model)
+                        exif.lensMake = make
+                        exif.lensModel = model
                     }
                 }
                 self.saveCatalogChanges(context)
             }
 
-            let urlsForExif = items.compactMap { item -> URL? in
+            let urlsForExif = targets.compactMap { item -> URL? in
                 let ext = item.url.pathExtension.lowercased()
                 if FileConstants.rawExtensions.contains(ext) { return nil }
                 return item.url
@@ -3230,6 +3121,7 @@ public class MainViewModel: ObservableObject {
         updateLensModel: Bool,
         lensModel: String?
     ) async {
+        let urls = urls.filter { !FileTransfer.isInsidePhotosLibrary($0) }
         guard !urls.isEmpty, updateLensMake || updateLensModel else { return }
         var args: [String] = []
         if updateLensMake, let s = lensMake {
@@ -3254,86 +3146,13 @@ public class MainViewModel: ObservableObject {
     // MARK: - Favorite and Flag Status
 
     func toggleFavorite(for items: [FileItem]) {
-        // guard appMode == .catalog else { return } // Allow for non-catalog too (RGB only)
-
-        // Determine target state
         // If ALL are favorites -> Turn OFF
         // Otherwise (mixed or all off) -> Turn ON
-        // In Folders mode, only consider editable files (non-RAW)
-        let editableItems: [FileItem]
-        if appMode == .folders {
-            editableItems = items.filter {
-                !FileConstants.rawExtensions.contains($0.url.pathExtension.lowercased())
-            }
-        } else {
-            editableItems = items
-        }
-
-        // If no editable items, do nothing (or default to false)
-        guard !editableItems.isEmpty else { return }
-
-        let allFavorites = editableItems.allSatisfy { $0.isFavorite == true }
-        let newStatus = !allFavorites
-
-        // Batch update allFiles and fileItems
-        var updatedItems: [FileItem] = []
-
-        for item in items {
-            // In Folders mode, skip RAW files for in-memory update (they are read-only)
-            if appMode == .folders
-                && FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
-            {
-                continue
-            }
-
-            var updatedItem: FileItem?
-
-            // Update allFiles
-            if let index = allFiles.firstIndex(where: { $0.id == item.id }) {
-                var newItem = allFiles[index]
-                newItem.isFavorite = newStatus
-                allFiles[index] = newItem
-                updatedItems.append(newItem)
-                updatedItem = newItem
-            }
-
-            // Update fileItems
-            if let index = fileItems.firstIndex(where: { $0.id == item.id }) {
-                var newItem = fileItems[index]
-                newItem.isFavorite = newStatus
-                fileItems[index] = newItem
-                if updatedItem == nil { updatedItem = newItem }
-            }
-
-            // Update selectedFiles
-            if let oldItem = selectedFiles.first(where: { $0.id == item.id }) {
-                var newItem = oldItem
-                newItem.isFavorite = newStatus
-                replaceSelected(oldItem, with: newItem)
-                if updatedItem == nil { updatedItem = newItem }
-            }
-
-            // Update currentFile
-            if currentFile?.id == item.id {
-                if let updated = updatedItem {
-                    currentFile = updated
-                } else {
-                    var newItem = currentFile!
-                    newItem.isFavorite = newStatus
-                    currentFile = newItem
-                }
-            }
-
-            // Update Metadata Cache
-            if var meta = metadataCache[item.url.standardizedFileURL] {
-                meta.isFavorite = newStatus
-                metadataCache[item.url.standardizedFileURL] = meta
-            } else {
-                var meta = ExifMetadata()
-                meta.isFavorite = newStatus
-                metadataCache[item.url.standardizedFileURL] = meta
-            }
-        }
+        let targets = editableItems(items)
+        guard !targets.isEmpty else { return }
+        let byPath = appMode == .folders
+        let newStatus = !targets.allSatisfy { $0.isFavorite == true }
+        applyEdit(to: targets, { $0.isFavorite = newStatus }, metadata: { $0.isFavorite = newStatus })
 
         // Update Core Data
         let controller = self.persistenceController
@@ -3341,27 +3160,8 @@ public class MainViewModel: ObservableObject {
             guard let self = self else { return }
             let context = controller.container.viewContext
             await context.perform {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                for item in items {
-                    if let uuid = item.uuid {
-                        request.predicate = NSPredicate(format: "id == %@", uuid as CVarArg)
-                    } else {
-                        request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                    }
-
-                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
-                    for mediaItem in (try? context.fetch(request)) ?? [] {
-                        // Toggle logic inside loop to match memory update
-                        // But we need to know the NEW status.
-                        // Since we iterate, we can't easily batch this if status differs per item.
-                        // But toggleFavorite is usually called on selection.
-                        // If selection has mixed state, toggle might be weird.
-                        // Usually "Toggle" means "Flip".
-                        // But here we rely on memory state.
-                        // Let's use the memory state we just updated?
-                        // But we are in detached task.
-                        // We should pass the new status map or just re-fetch and toggle?
-                        // Use the newStatus calculated from the selection state
+                for item in targets {
+                    for mediaItem in Self.records(for: item, byPath: byPath, in: context) {
                         mediaItem.isFavorite = newStatus
                     }
                 }
@@ -3375,75 +3175,16 @@ public class MainViewModel: ObservableObject {
 
         // Persist to File Metadata (XMP/Exif)
         // This handles non-catalog files (RGB) and updates catalog files too.
-        // writeMetadataBatch filters out RAWs internally, but we filter here too to be safe and avoid any side effects.
-        let urls = editableItems.map { $0.url }
         Task {
-            await writeMetadataBatch(to: urls, rating: nil, label: nil, isFavorite: newStatus)
+            await writeMetadataBatch(to: targets.map(\.url), rating: nil, label: nil, isFavorite: newStatus)
         }
     }
 
     func setFlagStatus(for items: [FileItem], status: Int16) {
-        // guard appMode == .catalog else { return } // Allow for non-catalog too (RGB only)
-
-        // Batch update allFiles and fileItems
-        var updatedItems: [FileItem] = []
-
-        for item in items {
-            // In Folders mode, skip RAW files for in-memory update (they are read-only)
-            if appMode == .folders
-                && FileConstants.rawExtensions.contains(item.url.pathExtension.lowercased())
-            {
-                continue
-            }
-
-            var updatedItem: FileItem?
-
-            // Update allFiles
-            if let index = allFiles.firstIndex(where: { $0.id == item.id }) {
-                var newItem = allFiles[index]
-                newItem.flagStatus = status
-                allFiles[index] = newItem
-                updatedItems.append(newItem)
-                updatedItem = newItem
-            }
-
-            // Update fileItems
-            if let index = fileItems.firstIndex(where: { $0.id == item.id }) {
-                var newItem = fileItems[index]
-                newItem.flagStatus = status
-                fileItems[index] = newItem
-                if updatedItem == nil { updatedItem = newItem }
-            }
-
-            // Update selectedFiles
-            if let oldItem = selectedFiles.first(where: { $0.id == item.id }) {
-                var newItem = oldItem
-                newItem.flagStatus = status
-                replaceSelected(oldItem, with: newItem)
-                if updatedItem == nil { updatedItem = newItem }
-            }
-
-            // Update currentFile
-            if currentFile?.id == item.id {
-                if let updated = updatedItem {
-                    currentFile = updated
-                } else {
-                    var newItem = currentFile!
-                    newItem.flagStatus = status
-                    currentFile = newItem
-                }
-            }
-
-            // Update Metadata Cache
-            if var meta = metadataCache[item.url.standardizedFileURL] {
-                meta.flagStatus = Int(status)
-                metadataCache[item.url.standardizedFileURL] = meta
-            } else {
-                var meta = ExifMetadata()
-                meta.flagStatus = Int(status)
-                metadataCache[item.url.standardizedFileURL] = meta
-            }
-        }
+        let targets = editableItems(items)
+        guard !targets.isEmpty else { return }
+        let byPath = appMode == .folders
+        applyEdit(to: targets, { $0.flagStatus = status }, metadata: { $0.flagStatus = Int(status) })
 
         // Update Core Data
         let controller = self.persistenceController
@@ -3451,16 +3192,8 @@ public class MainViewModel: ObservableObject {
             guard let self = self else { return }
             let context = controller.container.viewContext
             await context.perform {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                for item in items {
-                    if let uuid = item.uuid {
-                        request.predicate = NSPredicate(format: "id == %@", uuid as CVarArg)
-                    } else {
-                        request.predicate = NSPredicate(format: "originalPath == %@", item.url.path)
-                    }
-
-                    // パスで探した場合、同じファイルを取り込んだ全カタログの記録をそろえて更新する。
-                    for mediaItem in (try? context.fetch(request)) ?? [] {
+                for item in targets {
+                    for mediaItem in Self.records(for: item, byPath: byPath, in: context) {
                         mediaItem.flagStatus = status
                         mediaItem.isFlagged = (status != 0)  // Update legacy field
                     }
@@ -3474,9 +3207,8 @@ public class MainViewModel: ObservableObject {
         }
 
         // Persist to File Metadata (XMP/Exif)
-        let urls = items.map { $0.url }
         Task {
-            await writeMetadataBatch(to: urls, rating: nil, label: nil, flagStatus: Int(status))
+            await writeMetadataBatch(to: targets.map(\.url), rating: nil, label: nil, flagStatus: Int(status))
         }
     }
 
@@ -3494,7 +3226,7 @@ public class MainViewModel: ObservableObject {
     // Removing duplicate definitions here
 
     func selectNext() {
-        guard let current = currentFile, let index = fileItems.firstIndex(of: current) else {
+        guard let current = currentFile, let index = fileItems.firstIndex(where: { $0.id == current.id }) else {
             if let first = fileItems.first {
                 selectFile(first)
             }
@@ -3506,7 +3238,7 @@ public class MainViewModel: ObservableObject {
     }
 
     func selectPrevious() {
-        guard let current = currentFile, let index = fileItems.firstIndex(of: current) else {
+        guard let current = currentFile, let index = fileItems.firstIndex(where: { $0.id == current.id }) else {
             return
         }
         if index > 0 {
@@ -3524,7 +3256,18 @@ public class MainViewModel: ObservableObject {
         currentFile = nil
     }
 
+    /// サムネイルのキャッシュを捨てたときに増やす。一覧はこれが変わると表示中のセルを読み直す。
+    @Published private(set) var thumbnailCacheGeneration = 0
+
     func regenerateThumbnails(for items: [FileItem]) {
+        // サムネイル・プレビューのディスクとメモリのキャッシュを捨ててから読み直す（フォルダ表示でも）。
+        let urls = items.map(\.url)
+        Task { [weak self] in
+            await Task.detached(priority: .userInitiated) {
+                ThumbnailGenerator.shared.removeCachedImages(for: urls)
+            }.value
+            self?.thumbnailCacheGeneration += 1
+        }
         let uuids = items.compactMap(\.uuid)
         guard !uuids.isEmpty else { return }
 
@@ -3760,9 +3503,7 @@ public class MainViewModel: ObservableObject {
     }
 
     func performDelete() {
-        for item in itemsToDelete {
-            deleteFile(item)
-        }
+        deleteItems(itemsToDelete)
         itemsToDelete = []
         showDeleteConfirmation = false
 
@@ -3787,7 +3528,9 @@ public class MainViewModel: ObservableObject {
     @Published var errorMessage = ""
 
     func moveFolderToTrash(_ url: URL) {
-        print("DEBUG moveFolderToTrash called: \(url.path)")
+        guard !FileTransfer.isInsidePhotosLibrary(url) else {
+            return presentError(FileTransfer.TransferError.insidePhotosLibrary(url).localizedDescription)
+        }
         do {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
             Logger.shared.log("MainViewModel: Moved folder to trash \(url.path)")
@@ -3811,6 +3554,10 @@ public class MainViewModel: ObservableObject {
     }
 
     func createFolder(at parentURL: URL, name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard FileTransfer.isValidFolderName(name) else {
+            return presentError("「\(name)」はフォルダ名に使えません。")
+        }
         let newURL = parentURL.appendingPathComponent(name)
         do {
             try FileManager.default.createDirectory(at: newURL, withIntermediateDirectories: false)
@@ -3930,6 +3677,11 @@ public class MainViewModel: ObservableObject {
                                     if let exif = metadata[url] {
                                         item.rating = Int16(min(max(exif.rating ?? 0, 0), 5))
                                         item.colorLabel = exif.colorLabel
+                                        // キーワードが何かあるだけで false / 0 になるので、付いているときだけ反映する。
+                                        if exif.isFavorite == true { item.isFavorite = true }
+                                        if let flag = exif.flagStatus, flag != 0 {
+                                            item.flagStatus = Int16(min(max(flag, -1), 1))
+                                        }
                                     }
                                 case .preferCatalog:
                                     self.writeMetadata(to: url, rating: Int(item.rating), label: item.colorLabel,
@@ -3950,9 +3702,7 @@ public class MainViewModel: ObservableObject {
                 }
                 ThumbnailGenerationService.shared.cancelGeneration(for: deleted.map(\.0))
                 if currentCatalog?.objectID == catalogID {
-                    for (_, uuid) in deleted {
-                        if let uuid { ThumbnailCacheService.shared.deleteThumbnail(for: uuid) }
-                    }
+                    deleteOfflinePreviews(deleted.compactMap(\.1))
                     await refreshCatalogAfterImport(catalogID)
                     ThumbnailGenerationService.shared.enqueue(items: imported)
                 }
@@ -4008,6 +3758,7 @@ public class MainViewModel: ObservableObject {
         to url: URL, rating: Int, label: String?, isFavorite: Bool? = nil, flagStatus: Int? = nil
     ) {
         // RAW には書き込まない（カタログにだけ保存する）。
+        guard !FileTransfer.isInsidePhotosLibrary(url) else { return }
         guard !FileConstants.rawExtensions.contains(url.pathExtension.lowercased()) else {
             Logger.shared.log("Skipping ExifTool write for RAW file: \(url.lastPathComponent)")
             return
@@ -4029,7 +3780,11 @@ public class MainViewModel: ObservableObject {
         flagStatus: Int? = nil
     ) async {
         // RAW には書き込まない（カタログにだけ保存する）。
-        let safeUrls = urls.filter { !FileConstants.rawExtensions.contains($0.pathExtension.lowercased()) }
+        // 写真ライブラリの中のオリジナルも書き換えない。
+        let safeUrls = urls.filter {
+            !FileConstants.rawExtensions.contains($0.pathExtension.lowercased())
+                && !FileTransfer.isInsidePhotosLibrary($0)
+        }
         guard !safeUrls.isEmpty else { return }
         let args = ExifToolWriter.arguments(rating: rating, label: label, isFavorite: isFavorite, flagStatus: flagStatus)
         guard !args.isEmpty else { return }
@@ -4051,15 +3806,16 @@ public class MainViewModel: ObservableObject {
     /// 最後の書き込みが終わるまで止めたままにする（以前は Bool で、先に終わった方が解除していた）。
     nonisolated private func beginMetadataWrite() async {
         await MainActor.run { self.metadataWriteCount += 1 }
-        FileSystemMonitor.shared.suspend()
+        fileSystemMonitor.suspend()
     }
 
     nonisolated private func endMetadataWrite() {
         Task {
             // 書き込みで起きた変更通知を拾ってから再開する。
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            FileSystemMonitor.shared.resume()
             await MainActor.run { self.metadataWriteCount = max(0, self.metadataWriteCount - 1) }
+            // 止めていた間に変更があれば、ここで一度だけ読み直す（件数を戻した後でないと無視される）。
+            fileSystemMonitor.resume()
         }
     }
 
@@ -4089,39 +3845,63 @@ public class MainViewModel: ObservableObject {
     private func updateCatalogPaths(_ moves: [(from: URL, to: URL)]) async {
         guard !moves.isEmpty else { return }
         let renames = moves.map { (from: $0.from.standardizedFileURL.path, to: $0.to.path) }
-        let controller = self.persistenceController
-        let context = controller.newBackgroundContext()
+        let context = persistenceController.newBackgroundContext()
 
-        await context.perform {
-            // ファイルはパスの一致でまとめて引く。フォルダの中身は前方一致で引く。
-            let exact = NSPredicate(format: "originalPath IN %@", renames.map(\.from))
-            let nested = renames.map { NSPredicate(format: "originalPath BEGINSWITH %@", $0.from + "/") }
-            var items: [MediaItem] = []
-            for predicates in ([exact] + nested).chunked(into: 200) {
-                let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
-                request.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
-                items += (try? context.fetch(request)) ?? []
-            }
-            guard !items.isEmpty else { return }
-            Logger.shared.log("Catalog Update: Found \(items.count) items for \(renames.count) moved paths")
-
-            let destinations = Dictionary(renames.map { ($0.from, $0.to) }, uniquingKeysWith: { first, _ in first })
-            for mediaItem in items {
-                guard let oldPath = mediaItem.originalPath else { continue }
-                if let newPath = destinations[oldPath] {
-                    mediaItem.originalPath = newPath
-                } else if let rename = renames.first(where: { oldPath.hasPrefix($0.from + "/") }) {
-                    mediaItem.originalPath = rename.to + oldPath.dropFirst(rename.from.count)
-                }
-            }
-
+        let outcome: (error: String?, removed: [(NSManagedObjectID, UUID?)]) = await context.perform {
             do {
+                // ファイルはパスの一致でまとめて引く。フォルダの中身は前方一致で引く。
+                let exact = NSPredicate(format: "originalPath IN %@", renames.map(\.from))
+                let nested = renames.map { NSPredicate(format: "originalPath BEGINSWITH %@", $0.from + "/") }
+                var items: [MediaItem] = []
+                for predicates in ([exact] + nested).chunked(into: 200) {
+                    let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+                    request.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: predicates)
+                    items += try context.fetch(request)
+                }
+                guard !items.isEmpty else { return (nil, []) }
+                Logger.shared.log("Catalog Update: Found \(items.count) items for \(renames.count) moved paths")
+
+                let destinations = Dictionary(renames.map { ($0.from, $0.to) }, uniquingKeysWith: { first, _ in first })
+                for mediaItem in items {
+                    guard let oldPath = mediaItem.originalPath else { continue }
+                    if let newPath = destinations[oldPath] {
+                        mediaItem.originalPath = newPath
+                    } else if let rename = renames.first(where: { oldPath.hasPrefix($0.from + "/") }) {
+                        mediaItem.originalPath = rename.to + oldPath.dropFirst(rename.from.count)
+                    }
+                }
+
+                // 移動先は空いていた（上書きしない）ので、移動先のパスに残っている同じカタログの別の記録は、
+                // 無くなったファイルのもの。同じパスの記録が 2 件にならないように消す。
+                struct Key: Hashable { let catalog: NSManagedObjectID?; let path: String? }
+                let moving = Set(items.map(\.objectID))
+                let taken = Set(items.map { Key(catalog: $0.catalog?.objectID, path: $0.originalPath) })
+                var removed: [(NSManagedObjectID, UUID?)] = []
+                for paths in items.compactMap(\.originalPath).chunked(into: 400) {
+                    let request: NSFetchRequest<MediaItem> = MediaItem.fetchRequest()
+                    request.predicate = NSPredicate(format: "originalPath IN %@", paths)
+                    for record in try context.fetch(request)
+                    where !moving.contains(record.objectID) && !record.isDeleted
+                        && taken.contains(Key(catalog: record.catalog?.objectID, path: record.originalPath)) {
+                        removed.append((record.objectID, record.id))
+                        context.delete(record)
+                    }
+                }
+
                 try context.save()
                 Logger.shared.log("Catalog Update: Successfully saved new paths.")
+                return (nil, removed)
             } catch {
-                Logger.shared.log("Catalog Update: Failed to save context: \(error)")
+                context.rollback()
+                Logger.shared.log("Catalog Update: Failed to update paths: \(error)")
+                return (error.localizedDescription, [])
             }
         }
+        if let error = outcome.error {
+            presentError("ファイルは移動しましたが、カタログを更新できませんでした。このまま「Update Catalog」を実行すると、移動した写真の評価などが失われます。\n\(error)")
+        }
+        ThumbnailGenerationService.shared.cancelGeneration(for: outcome.removed.map(\.0))
+        deleteOfflinePreviews(outcome.removed.compactMap(\.1))
 
         // Trigger Catalog Refresh if active
         await MainActor.run { [weak self] in

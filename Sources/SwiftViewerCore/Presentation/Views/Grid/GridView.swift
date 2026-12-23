@@ -178,7 +178,7 @@ struct GridItemWrapper<Content: View>: View {
             viewModel.select(item, modifier: .init(NSEvent.modifierFlags), autoScroll: false)
             if NSApp.currentEvent?.clickCount == 2 { viewModel.activateItem(item) }
         }
-        .background(viewModel.selectedFiles.contains(item) ? Color.accentColor.opacity(0.2) : Color.clear)
+        .background(viewModel.isSelected(item) ? Color.accentColor.opacity(0.2) : Color.clear)
         .cornerRadius(8)
         // カレント（詳細ペインの画像・キー操作と範囲選択の基準）を枠線で示す。
         .overlay {
@@ -187,7 +187,7 @@ struct GridItemWrapper<Content: View>: View {
             }
         }
         .contextMenu {
-            let targetItems = viewModel.selectedFiles.contains(item) ? Array(viewModel.selectedFiles) : [item]
+            let targetItems = viewModel.isSelected(item) ? Array(viewModel.selectedFiles) : [item]
             
             // Photos Library のアイテムはカタログ未登録のためコレクション追加は不可
             if viewModel.appMode == .catalog && !viewModel.isPhotosMode && !viewModel.collections.isEmpty {
@@ -208,7 +208,10 @@ struct GridItemWrapper<Content: View>: View {
             
             Divider()
             
-            if let collection = viewModel.currentCollection {
+            if viewModel.isPhotosMode {
+                // 写真ライブラリのオリジナルは削除できない。
+                EmptyView()
+            } else if let collection = viewModel.currentCollection {
                 Button("Remove from Collection", role: .destructive) {
                     viewModel.removeFromCollection(targetItems, collection: collection)
                 }

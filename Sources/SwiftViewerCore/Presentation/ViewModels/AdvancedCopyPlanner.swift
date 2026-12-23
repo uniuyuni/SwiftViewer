@@ -127,8 +127,11 @@ enum AdvancedCopyPlanner {
         return names.joined(separator: "/")
     }
 
-    private static func formatter(_ format: String) -> DateFormatter {
+    static func formatter(_ format: String) -> DateFormatter {
         let formatter = DateFormatter()
+        // フォルダ名は利用者の暦（和暦など）や言語に左右されない。
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = format
         return formatter
     }
@@ -143,32 +146,79 @@ enum AdvancedCopyPlanner {
     /// `source` を `folder` へコピーする。同じ名前で中身の違うファイルがあれば、上書きせず
     /// `名前_2.拡張子` のように別名でコピーする（別のカードやフォルダの IMG_0001 同士など）。
     static func copy(_ source: URL, into folder: URL) -> Outcome {
+        copy(group: [source], into: folder)[0]
+    }
+
+    /// 同じ撮影の組（同じフォルダの同じ名前で拡張子違い。RAW と JPEG など）を、まとめて同じ別名の
+    /// 番号でコピーする（片方だけ `_2` になって組が崩れないように）。結果は `sources` の順。
+    static func copy(group sources: [URL], into folder: URL) -> [Outcome] {
         let manager = FileManager.default
-        let name = source.deletingPathExtension().lastPathComponent
-        let ext = source.pathExtension
-        var destination = folder.appendingPathComponent(source.lastPathComponent)
-        var suffix = 2
-        while manager.fileExists(atPath: destination.path) {
-            if isSameFile(source, destination) { return .alreadyPresent }
-            let candidate = ext.isEmpty ? "\(name)_\(suffix)" : "\(name)_\(suffix).\(ext)"
-            destination = folder.appendingPathComponent(candidate)
+        func destination(_ source: URL, _ suffix: Int) -> URL {
+            var name = source.deletingPathExtension().lastPathComponent
+            if suffix > 1 { name += "_\(suffix)" }
+            let ext = source.pathExtension
+            return folder.appendingPathComponent(ext.isEmpty ? name : "\(name).\(ext)")
+        }
+        var suffix = 1
+        while sources.contains(where: {
+            let url = destination($0, suffix)
+            return manager.fileExists(atPath: url.path) && !isSameFile($0, url)
+        }) {
             suffix += 1
         }
-        do {
-            // copyItem は行き先が既にあれば失敗するので、上書きは起きない。拡張属性・日付も保つ。
-            try manager.copyItem(at: source, to: destination)
-            return .copied(destination)
-        } catch {
-            return .failed("\(source.lastPathComponent): \(error.localizedDescription)")
+        return sources.map { source in
+            let url = destination(source, suffix)
+            if manager.fileExists(atPath: url.path) { return .alreadyPresent }
+            do {
+                // copyItem は行き先が既にあれば失敗するので、上書きは起きない。拡張属性・日付も保つ。
+                try manager.copyItem(at: source, to: url)
+                return .copied(url)
+            } catch {
+                return .failed("\(source.lastPathComponent): \(error.localizedDescription)")
+            }
         }
+    }
+
+    /// `files` を、同じフォルダの同じ名前（拡張子を除く）ごとの組に分ける。並びは最初に現れた順。
+    static func pairGroups(_ files: [URL]) -> [[URL]] {
+        var order: [String] = []
+        var groups: [String: [URL]] = [:]
+        for file in files {
+            let key = file.deletingPathExtension().path.lowercased()
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(file)
+        }
+        return order.map { groups[$0]! }
     }
 
     private static func isSameFile(_ a: URL, _ b: URL) -> Bool {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
         guard let va = try? a.resourceValues(forKeys: keys), let vb = try? b.resourceValues(forKeys: keys),
             let sa = va.fileSize, sa == vb.fileSize,
-            let da = va.contentModificationDate, let db = vb.contentModificationDate
+            let da = va.contentModificationDate, let db = vb.contentModificationDate,
+            abs(da.timeIntervalSince(db)) < 2
         else { return false }
-        return abs(da.timeIntervalSince(db)) < 2
+        // 大きさ固定の RAW は、別のカメラで同じ名前・大きさ・時刻になり得るので、中身も確かめる。
+        return hasSameEnds(a, b, size: sa)
+    }
+
+    /// 先頭と末尾の 1 MiB ずつを比べる（先頭には撮影日時やカメラの番号を含むメタデータがある）。
+    /// 読めなければ別のファイルとして扱う。
+    private static func hasSameEnds(_ a: URL, _ b: URL, size: Int) -> Bool {
+        let chunk = 1 << 20
+        do {
+            let first = try FileHandle(forReadingFrom: a)
+            defer { try? first.close() }
+            let second = try FileHandle(forReadingFrom: b)
+            defer { try? second.close() }
+            for offset in [0, max(0, size - chunk)] {
+                try first.seek(toOffset: UInt64(offset))
+                try second.seek(toOffset: UInt64(offset))
+                if try first.read(upToCount: chunk) != second.read(upToCount: chunk) { return false }
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 }

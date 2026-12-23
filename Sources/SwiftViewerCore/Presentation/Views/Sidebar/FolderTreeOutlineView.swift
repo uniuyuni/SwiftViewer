@@ -642,7 +642,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
 
         /// 内部のドラッグ（グリッド・ツリー）は選択か 1 件、外部（Finder など）はペーストボードの URL。
         private func dropSourceURLs(for info: NSDraggingInfo) -> [URL] {
-            if DragState.shared.isValid, let dragged = DragState.shared.currentDragSource {
+            if let dragged = DragState.shared.source(in: info.draggingPasteboard) {
                 return FolderDropOperation.internalSources(
                     dragged: dragged, selected: (actions.dragAndDrop?.selectedFiles() ?? []).map(\.url))
             }
@@ -652,7 +652,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
         }
 
         private func dropItems(for info: NSDraggingInfo) -> [FileItem] {
-            if DragState.shared.isValid, let dragged = DragState.shared.currentDragSource {
+            if let dragged = DragState.shared.source(in: info.draggingPasteboard) {
                 let selected = actions.dragAndDrop?.selectedFiles() ?? []
                 if selected.contains(where: { $0.url == dragged }) { return selected }
                 return [fileItem(for: dragged)]
@@ -675,10 +675,11 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             if let cachedDrop, cachedDrop.key == key { return cachedDrop.operation }
             let sources = dropSourceURLs(for: info)
             guard !sources.isEmpty else { return nil }
-            // ボリュームは先頭の 1 件で見る（内部のドラッグは同じフォルダの中身が普通）。
+            // 全部が行き先と同じボリュームのときだけ移動にする。件数が多くても読むのは親フォルダの数だけ。
+            let parents = Array(Set(sources.map { $0.deletingLastPathComponent() }))
             let operation = FolderDropOperation.resolve(
                 sources: sources, target: target.url,
-                sameVolume: FolderDropOperation.sameVolume(sources: Array(sources.prefix(1)), target: target.url),
+                sameVolume: FolderDropOperation.sameVolume(sources: parents, target: target.url),
                 option: option, command: command)
             cachedDrop = (key, operation)
             return operation

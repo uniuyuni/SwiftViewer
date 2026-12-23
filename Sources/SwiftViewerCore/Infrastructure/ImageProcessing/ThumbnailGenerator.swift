@@ -11,7 +11,8 @@ class ThumbnailGenerator {
     private let detailCache: NSCache<NSString, DetailImage> = {
         let cache = NSCache<NSString, DetailImage>()
         cache.countLimit = 3
-        cache.totalCostLimit = 160 * 1024 * 1024
+        // RAW を16ビット浮動小数点で現像した画像（1画素8バイト）も持てる大きさ。
+        cache.totalCostLimit = 384 * 1024 * 1024
         return cache
     }()
 
@@ -50,8 +51,12 @@ class ThumbnailGenerator {
         return store.thumbnail(for: id, maxEdge: edge)
     }
 
-    static func visibleThumbnailSize(for side: CGFloat) -> CGSize {
-        let pixels = (side / 64).rounded(.up) * 64
+    /// 一覧で作るサムネイルの画素数（ポイント × 画面の倍率を 64 単位に切り上げ）。
+    /// セルと先行作成で同じ大きさになるよう、接続中の画面の最大の倍率を使う。
+    @MainActor
+    static func visibleThumbnailSize(for side: CGFloat, scale: CGFloat? = nil) -> CGSize {
+        let scale = scale ?? NSScreen.screens.map(\.backingScaleFactor).max() ?? 1
+        let pixels = (side * scale / 64).rounded(.up) * 64
         return CGSize(width: pixels, height: pixels)
     }
 
@@ -107,7 +112,7 @@ class ThumbnailGenerator {
     }
 
     private func detailKey(for item: FileItem) -> NSString {
-        "\(item.url.path)_\(item.modificationDate?.timeIntervalSinceReferenceDate ?? 0)" as NSString
+        "\(item.url.path)_\(item.modificationDate?.timeIntervalSinceReferenceDate ?? 0)_\(Self.fileStamp(item.url))" as NSString
     }
 
     private func loadDetailImage(for item: FileItem, previewSide: CGFloat) async -> DetailImage? {
@@ -165,8 +170,10 @@ class ThumbnailGenerator {
         guard !Task.isCancelled else { return nil }
         let cacheKey = thumbnailKey(for: url, size: size, revision: revision)
         if let cached = ImageCacheService.shared.image(forKey: cacheKey) { return cached }
+        // 詳細表示（.selected）は、非可逆の HEIC で保存するディスクキャッシュを使わず、毎回元ファイルから作る。
+        let usesDisk = priority != .selected
         // 先に作っておいた（または前回作った）サムネイルはディスクから読む。
-        if let stored = diskCache.image(forKey: cacheKey) {
+        if usesDisk, let stored = diskCache.image(forKey: cacheKey) {
             let thumbnail = Self.wrap(stored)
             if priority != .background { ImageCacheService.shared.setImage(thumbnail, forKey: cacheKey) }
             return thumbnail
@@ -178,17 +185,17 @@ class ThumbnailGenerator {
         if priority != .background { markInFlight(cacheKey, true) }
         defer { if priority != .background { markInFlight(cacheKey, false) } }
 
-        if let image = autoreleasepool(invoking: {
-            makePreview(for: url, maxEdge: max(Int(max(size.width, size.height)), 1), orientation: orientation)
-        }) {
+        if let image = await makeImage(
+            for: url, maxEdge: max(Int(max(size.width, size.height)), 1), orientation: orientation) {
+            // 取り消されても、作り終えた画像は次に使えるよう保存する（画面には返さない）。
+            if usesDisk { diskCache.store(image, forKey: cacheKey) }
             guard !Task.isCancelled else { return nil }
             let thumbnail = Self.wrap(image)
-            diskCache.store(image, forKey: cacheKey)
             // 先行作成分はメモリに置かず、ディスクだけに残す。
             if priority != .background { ImageCacheService.shared.setImage(thumbnail, forKey: cacheKey) }
             return thumbnail
         }
-        // 先行作成では、メモリにしか置けない旧経路（動画など）は使わない。
+        // 先行作成では、メモリにしか置けない旧経路は使わない。
         guard priority != .background else { return nil }
         return await legacyThumbnail(for: url, size: size, orientation: orientation, revision: revision)
     }
@@ -221,10 +228,33 @@ class ThumbnailGenerator {
     }
 
     private func thumbnailKey(for url: URL, size: CGSize, revision: Date?) -> String {
-        // 更新日時が渡されなければファイルから読む。0 に固定すると、ファイルを差し替えても古いサムネイルが出続ける。
-        let date = revision
-            ?? (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        return "\(url.path)_\(Int(size.width))x\(Int(size.height))_\(date?.timeIntervalSinceReferenceDate ?? 0)_v17"
+        // 渡される更新日時（カタログの値）だけでは外部で編集されたことに気づけないので、実ファイルの状態も含める。
+        // 「パス\0」で始める形は、キャッシュがファイル単位で消すために使う。
+        "\(url.path)\0\(Int(size.width))x\(Int(size.height))_"
+            + "\(revision?.timeIntervalSinceReferenceDate ?? 0)_\(Self.fileStamp(url))_v18"
+    }
+
+    /// 実ファイルの更新日時と大きさ（読めなければ 0）。URL のリソース値は古い値が残るので stat を使う。
+    private static func fileStamp(_ url: URL) -> String {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return "0" }
+        return "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)_\(info.st_size)"
+    }
+
+    /// 指定したファイルのサムネイル・プレビューのキャッシュ（ディスクとメモリ）を捨てる。
+    /// 「サムネイルを再生成」などで使う。ディスクの削除を終えてから戻る。
+    func removeCachedImages(for urls: [URL]) {
+        diskCache.removeEntries(for: urls)
+        ImageCacheService.shared.removeImages(for: urls)
+        detailCache.removeAllObjects()
+    }
+
+    /// 画像は埋め込みプレビューなどから、動画は先頭のフレームから作る。
+    private func makeImage(for url: URL, maxEdge: Int, orientation: Int?) async -> CGImage? {
+        if FileConstants.allowedVideoExtensions.contains(url.pathExtension.lowercased()) {
+            return await VideoThumbnailGenerator.shared.generateThumbnail(for: url, maxEdge: maxEdge)
+        }
+        return autoreleasepool { makePreview(for: url, maxEdge: maxEdge, orientation: orientation) }
     }
 
     private func legacyThumbnail(for url: URL, size: CGSize, orientation: Int?, revision: Date? = nil) async -> NSImage? {
@@ -237,6 +267,9 @@ class ThumbnailGenerator {
         
         let ext = url.pathExtension.lowercased()
         let isRaw = FileConstants.rawExtensions.contains(ext)
+        // 動画はここまでの先頭フレーム取得だけで扱う（ファイル全体を読む下の経路には回さない）。
+        // RAW 動画（braw・r3d・crm）は、AVFoundation が開けなければ下の RAW の経路を試す。
+        if !isRaw && FileConstants.allowedVideoExtensions.contains(ext) { return nil }
         
         // For RAW files, prioritize CGImageSource to use embedded preview with Manual Rotation
         // Skip RAF because ImageIO incorrectly rotates the already-upright embedded thumbnail
@@ -393,9 +426,7 @@ class ThumbnailGenerator {
         guard !Task.isCancelled else { return (nil, nil) }
 
         let side = needsPreview ? max(previewSide, needsThumbnail ? 600 : 1) : 600
-        let generated = autoreleasepool {
-            makePreview(for: url, maxEdge: side, orientation: orientation)
-        }
+        let generated = await makeImage(for: url, maxEdge: side, orientation: orientation)
         let decoded: CGImage?
         if let generated {
             decoded = generated

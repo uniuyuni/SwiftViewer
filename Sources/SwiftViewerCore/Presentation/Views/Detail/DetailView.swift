@@ -420,7 +420,8 @@ struct ZoomableImageView: View {
         }
 
         let result = await generator.resolveDetailImage(
-            for: item, previewSide: max(screen.width, screen.height))
+            // 画面の大きさはポイントなので、Retina では倍率を掛けて画素数にする。
+            for: item, previewSide: max(screen.width, screen.height) * displayScale)
         guard !Task.isCancelled else { return }
 
         // 選択が変わっても、次の画像が用意できるまで現在の描画を保持する。

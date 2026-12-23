@@ -112,7 +112,7 @@ struct InspectorView: View {
 
     private func multiSelectionView(selection: [FileItem]) -> some View {
         // Check if at least one item is editable
-        let anyEditable = selection.contains { !isRAW($0) }
+        let anyEditable = !viewModel.isPhotosMode && selection.contains { !isRAW($0) }
         let metadata = selection.map { viewModel.metadataCache[$0.url.standardizedFileURL] }
 
         return VStack(alignment: .leading, spacing: 16) {
@@ -162,7 +162,7 @@ struct InspectorView: View {
 
             // Favorite (Available in both modes, read-only for RAW in Folders)
             // if viewModel.appMode == .catalog { // Removed to allow RGB editing in Folders
-            if true {
+            Group {
                 HStack {
                     Text("Favorite")
                     Spacer()
@@ -207,6 +207,7 @@ struct InspectorView: View {
                     }
                 }
             }
+            .disabled(viewModel.isPhotosMode)
 
             // Color Label
             HStack {
@@ -220,7 +221,7 @@ struct InspectorView: View {
             }
 
             if !anyEditable {
-                Text("Editing disabled for RAW files.")
+                Text(viewModel.isPhotosMode ? "Editing disabled for Photos libraries." : "Editing disabled for RAW files.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -312,9 +313,11 @@ struct InspectorView: View {
     }
 
     private func isEditable(_ item: FileItem) -> Bool {
+        // 写真ライブラリのオリジナルは書き換えない。
+        if viewModel.isPhotosMode { return false }
         if isRAW(item) {
-            // RAW files are editable ONLY in Catalog mode AND NOT in Photos mode
-            return viewModel.appMode == .catalog && viewModel.selectedPhotosGroupID == nil
+            // RAW files are editable ONLY in Catalog mode
+            return viewModel.appMode == .catalog
         }
         return true
     }
@@ -453,7 +456,7 @@ struct InspectorView: View {
                 }
                 
                 if !isEditable(item) {
-                    Text("Editing disabled for RAW files.")
+                    Text(viewModel.isPhotosMode ? "Editing disabled for Photos libraries." : "Editing disabled for RAW files.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -38,31 +38,41 @@ public class CollectionRepository: CollectionRepositoryProtocol {
         collection.name = name
         collection.type = "regular"
         collection.catalog = catalog
-        try context.save()
+        try saveOrRollback()
         return collection
     }
     
     public func renameCollection(_ collection: Collection, to newName: String) throws {
         collection.name = newName
-        try context.save()
+        try saveOrRollback()
     }
     
     public func deleteCollection(_ collection: Collection) throws {
         context.delete(collection)
-        try context.save()
+        try saveOrRollback()
     }
     
     public func addMediaItems(_ items: [MediaItem], to collection: Collection) throws {
         let currentItems = collection.mediaItems?.mutableCopy() as? NSMutableSet ?? NSMutableSet()
         currentItems.addObjects(from: items)
         collection.mediaItems = currentItems
-        try context.save()
+        try saveOrRollback()
     }
     
     public func removeMediaItems(_ items: [MediaItem], from collection: Collection) throws {
         let currentItems = collection.mediaItems?.mutableCopy() as? NSMutableSet ?? NSMutableSet()
         items.forEach { currentItems.remove($0) }
         collection.mediaItems = currentItems
-        try context.save()
+        try saveOrRollback()
+    }
+
+    /// 保存できなければ変更を取り消す（未保存の変更が viewContext に残らないように）。
+    private func saveOrRollback() throws {
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
     }
 }

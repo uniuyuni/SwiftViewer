@@ -3,6 +3,12 @@ import AppKit
 import CoreImage
 
 class RawImageLoader {
+    /// 広色域・階調を落とさないよう、拡張レンジの作業色空間と16ビット浮動小数点で現像する。
+    private static let context = CIContext(options: [
+        .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
+        .workingFormat: CIFormat.RGBAh
+    ])
+
     static func loadRaw(url: URL) -> NSImage? {
         // 0. Check existence first to avoid unnecessary work/errors
         if !FileManager.default.fileExists(atPath: url.path) {
@@ -14,8 +20,9 @@ class RawImageLoader {
         // 1. Try Core Image (CIFilter) - Robust for RAWs
         if let filter = CIFilter(imageURL: url, options: nil) {
             if let outputImage = filter.outputImage {
-                let context = CIContext()
-                if let cgImage = context.createCGImage(outputImage, from: outputImage.extent) {
+                if let cgImage = context.createCGImage(
+                    outputImage, from: outputImage.extent, format: .RGBAh,
+                    colorSpace: CGColorSpace(name: CGColorSpace.extendedDisplayP3)!) {
                     loadedImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
                 }
             }

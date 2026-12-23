@@ -22,7 +22,7 @@ class CatalogRepository: CatalogRepositoryProtocol {
         catalog.createdDate = Date()
         catalog.modifiedDate = Date()
         
-        try context.save()
+        try saveOrRollback()
         return catalog
     }
     
@@ -37,18 +37,25 @@ class CatalogRepository: CatalogRepositoryProtocol {
         request.predicate = NSPredicate(format: "catalog == %@", catalog)
         let thumbnailIDs = try context.fetch(request).compactMap(\.id)
         context.delete(catalog)
+        try saveOrRollback()
+        // 保存先は今のカタログのものを先に確定し、削除はメインスレッドの外でまとめて行う。
+        let previews = ThumbnailCacheService.shared.offlinePreviews()
+        Task.detached(priority: .utility) { previews?.delete(ids: thumbnailIDs) }
+    }
+
+    func renameCatalog(_ catalog: Catalog, newName: String) throws {
+        catalog.name = newName
+        catalog.modifiedDate = Date()
+        try saveOrRollback()
+    }
+
+    /// 保存できなければ変更を取り消す（未保存の変更が残ると、以後の保存や Library の切り替えが止まる）。
+    private func saveOrRollback() throws {
         do {
             try context.save()
         } catch {
             context.rollback()
             throw error
         }
-        thumbnailIDs.forEach { ThumbnailCacheService.shared.deleteThumbnail(for: $0) }
-    }
-
-    func renameCatalog(_ catalog: Catalog, newName: String) throws {
-        catalog.name = newName
-        catalog.modifiedDate = Date()
-        try context.save()
     }
 }

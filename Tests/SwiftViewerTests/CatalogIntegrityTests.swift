@@ -27,11 +27,20 @@ final class CatalogIntegrityTests: XCTestCase {
         XCTAssertEqual(item.colorLabel, "Red")
         XCTAssertEqual(item.exifData?.cameraModel, "Camera")
 
-        // ファイルに書かれていれば、その値を使う。
+        // 同期などの経路では、ファイルに値があってもカタログの評価を変えない。
+        metadata.rating = 0
+        metadata.flagStatus = 0
+        metadata.isFavorite = false
+        MediaRepository.applyExifMetadata(metadata, to: item, in: context)
+        XCTAssertEqual(item.rating, 4)
+        XCTAssertEqual(item.flagStatus, 1)
+        XCTAssertTrue(item.isFavorite)
+
+        // ファイル側を選んだときや新規の取り込みでは、書かれている値を使う。
         metadata.rating = 2
         metadata.flagStatus = -1
         metadata.isFavorite = false
-        MediaRepository.applyExifMetadata(metadata, to: item, in: context)
+        MediaRepository.applyUserMetadata(metadata, to: item)
         XCTAssertEqual(item.rating, 2)
         XCTAssertEqual(item.flagStatus, -1)
         XCTAssertFalse(item.isFavorite)
