@@ -4,7 +4,7 @@
 - バージョン **2.128**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
 
-## コード点検の指摘の修正（2026-12-23、ブランチ `claude/review-fixes`、2.128）
+## コード点検の指摘の修正（2026-12-23、2.128）
 
 - 依頼（ユーザー）：コードを点検し（「コードの点検」）、指摘を「全部直して」。点検は 4 領域（ファイル操作／カタログ・Core Data／画像処理・キャッシュ／状態・画面）を pr-review-toolkit の code-reviewer で並行実施、主な指摘は Lead が該当行で確認。指摘の一覧（A 6・B 13・C 約 15）は共有メモ `side-session-notes/…/SwiftViewer-code-review.md`。修正は Sonnet 2 体（画像処理は別 worktree、他は本体）、Lead が差分を点検して統合。
 - A（誤操作・消失・落ちる）：評価直後の矢印キーで先頭へ飛ぶ（選択・カレントを ID で扱い、編集は `applyEdit` で一括）／グリッドのドラッグ情報が残り Finder からのドロップで別の写真が移動（終了で解除し、ペーストボードに同じ URL があるときだけ内部扱い）／コピー失敗で行き先の他人のファイルを消す（一時名へコピーして `renamex_np(RENAME_EXCL)`）／異常な XMP の数値で落ちる（`Int(exactly:)`、`clamping`）／写真ライブラリ表示でオリジナルに書き込む（編集・削除・移動・改名を `.photoslibrary` 内では禁止、UI も無効）／同期・サムネイル生成がファイルの Rating=0 などでカタログの評価を上書き（撮影情報だけ反映、評価などは新規取り込みと「ファイル側を使う」だけ）。
@@ -13,7 +13,7 @@
 - 決定：B10 は既存の記録の値を上書きせず、カタログで空の項目だけ Lightroom の値で埋める（同じ JSON の再取り込みはプレビュー作成の再開にも使うため。残した件数を完了表示に出す）。RAW 詳細はディスクに保存しない（可逆保存は容量が大きい）。メモリ上限はサムネイル＋大きい画像で最大 820 MB、詳細キャッシュ 384 MB。
 - テスト：追加 `ReviewFixTests`・`ImageReviewFixTests`。既存の変更は仕様変更（`CatalogIntegrityTests`）と非同期削除の完了待ち（`RegressionTests`・`CatalogMixedDurabilityTests`）、再開時の通知（`FileSystemMonitorTests`）、Lightroom の確認追加。全体テスト（重いものを含む `./run_tests.sh`）493 件、失敗 0、スキップ 15、約 7.6 分、キャッシュなし。その後の警告修正の後に関係するテスト 33 件成功。新しい警告なし。リリース構成で 2.128 のアプリと ZIP を作り直した。
 - 未確認（GUI・実機）：ドラッグ（特に SwiftUI `.onDrag` から）、複数ウインドウと閉じた後の解放、全画面のキー、写真ライブラリ表示での無効化、Retina での見た目、実際の RAW・動画・外付け／exFAT／SMB での移動、Lightroom プラグイン（Lua は実行環境が無く未確認）、保存失敗時の表示、取り込みのメモリ削減量。
-- 次の手順：ユーザーの実機確認。コミット・push はユーザーの判断待ち。画像処理の修正は worktree（`.claude/worktrees/agent-ad153d37b1c3899bd`、ブランチ `worktree-agent-ad153d37b1c3899bd`）から作業ツリーへ当てた（統合後は不要）。
+- 次の手順：ユーザーの実機確認。2026-12-24 にユーザーの指示で main へ fast-forward 統合して push 済み（96b5d50）。作業ブランチ `claude/review-fixes` と画像処理の worktree（ブランチ `worktree-agent-ad153d37b1c3899bd`、中身は main に統合済みを確認）は削除し、worktree と作業用フォルダの中身は `~/.Trash/SwiftViewer_cleanup_20261224/` へ移した（ゴミ箱を空にすると空く）。リモートブランチ `origin/claude/project-thread-p5jih5`・`r738vr`・`x9lo6s` の削除は未承認のまま。
 
 ## リポジトリの整理（2026-12-23、main、コード変更なし・バージョンは 2.127 のまま）
 
@@ -22,7 +22,7 @@
 - 実行（ユーザー承認済み）：worktree 3 つ（`.worktrees/advcopy`・`inspector`・`sortmove`。すべて main にマージ済み、未コミットの変更なし、12/6〜7 以降未使用）を `~/.Trash/SwiftViewer_cleanup_20261223/worktrees/` へ移して `git worktree prune`（計 ≈1.44 GB、ゴミ箱を空にすると空く）。マージ済みのローカルブランチ 13 本を削除。追跡していた `build.log`（2025-12 の xcodebuild ログ、ユーザーのホームのパス入り）を git から外してゴミ箱フォルダへ。`.gitignore` に `*.log`・`xcuserdata/`・`DerivedData/` を追加。
 - 残したもの：ローカルブランチ `claude/drop-frame-reference`（未マージ 1 コミット、SwiftUI 版の枠の参考。2.113 で置き換え済み）。本体の `.build`（≈475 MB、再ビルドで戻る）。`screenshot.png`（README）・`icon.png`（generate_icons.sh）。
 - 未実施（別の承認待ち）：リモートブランチ `origin/claude/project-thread-p5jih5`・`r738vr`（マージ済み）・`x9lo6s`（main より古い設計書の 5 コミット）の削除。`build.log` は履歴には残る（履歴の書き換えはしない）。
-- 次の手順：この整理のコミットと push はユーザーの判断待ち。その後、ユーザーの指示でコードの点検。
+- 次の手順：整理は 3e35688 としてコミットし、2026-12-24 に push 済み。
 
 ## カーソルの点滅・.svdata・インスペクターのレンズ欄・詳細コピーのフォルダ分け案・カタログ管理画面の案（2026-12-11、ブランチ `claude/project-thread-0dqiyf`、2.123〜2.124）
 
