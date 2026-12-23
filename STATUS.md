@@ -4,6 +4,15 @@
 - バージョン **2.127**。macOS 向けの Swift／SwiftUI／AppKit アプリ。カタログには Core Data、画像の読み込みには Image I/O を使用する。
 - Lightroom Classic 取り込みはメタデータ、元ファイルのパス、通常プレビューのオフライン移行に対応。通常取り込みと Lightroom 移行のオフライン画像は macOS 標準 HEIC で保存する。
 
+## リポジトリの整理（2026-12-23、main、コード変更なし・バージョンは 2.127 のまま）
+
+- 依頼：ディスク整理の一環でリポジトリだけ整理（コードの点検・修正は後でユーザーが改めて指示）。
+- 調査結果：main = origin/main（c16bc71）、未コミット・stash なし。GitHub は公開リポジトリ。履歴全体に秘密情報（パスワード・API キー・鍵ファイル）は見つからなかった。
+- 実行（ユーザー承認済み）：worktree 3 つ（`.worktrees/advcopy`・`inspector`・`sortmove`。すべて main にマージ済み、未コミットの変更なし、12/6〜7 以降未使用）を `~/.Trash/SwiftViewer_cleanup_20261223/worktrees/` へ移して `git worktree prune`（計 ≈1.44 GB、ゴミ箱を空にすると空く）。マージ済みのローカルブランチ 13 本を削除。追跡していた `build.log`（2025-12 の xcodebuild ログ、ユーザーのホームのパス入り）を git から外してゴミ箱フォルダへ。`.gitignore` に `*.log`・`xcuserdata/`・`DerivedData/` を追加。
+- 残したもの：ローカルブランチ `claude/drop-frame-reference`（未マージ 1 コミット、SwiftUI 版の枠の参考。2.113 で置き換え済み）。本体の `.build`（≈475 MB、再ビルドで戻る）。`screenshot.png`（README）・`icon.png`（generate_icons.sh）。
+- 未実施（別の承認待ち）：リモートブランチ `origin/claude/project-thread-p5jih5`・`r738vr`（マージ済み）・`x9lo6s`（main より古い設計書の 5 コミット）の削除。`build.log` は履歴には残る（履歴の書き換えはしない）。
+- 次の手順：この整理のコミットと push はユーザーの判断待ち。その後、ユーザーの指示でコードの点検。
+
 ## カーソルの点滅・.svdata・インスペクターのレンズ欄・詳細コピーのフォルダ分け案・カタログ管理画面の案（2026-12-11、ブランチ `claude/project-thread-0dqiyf`、2.123〜2.124）
 
 - 依頼（ユーザー、5 点）：(1) フォルダ作成ダイアログのカーソルを点滅させる、(2) 詳細コピーにカメラ・レンズ・年・月のフォルダ分け、(3) インスペクターのレンズメーカー・レンズ名を通常表示に戻し、情報が無いときだけダブルクリックで入力（複数選択も）、(4) 新しいカタログのフォルダに古い .svdata が付く、(5) カタログ管理画面の刷新。

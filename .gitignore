@@ -9,3 +9,6 @@ TESTFILES/
 *.jpg
 build_*
 test_*
+*.log
+xcuserdata/
+DerivedData/
