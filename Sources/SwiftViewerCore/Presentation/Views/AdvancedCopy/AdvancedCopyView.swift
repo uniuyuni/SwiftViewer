@@ -31,9 +31,6 @@ public struct AdvancedCopyView: View {
             viewModel.refresh()
         }
         .frame(minWidth: 900, minHeight: 600)
-        .task {
-            await viewModel.loadRootFolders()
-        }
         // Trigger preview updates explicitly when options change
         .onChange(of: viewModel.organizeIntoFolders) { _, _ in viewModel.updatePreview() }
         .onChange(of: viewModel.folderLevels) { _, _ in viewModel.updatePreview() }

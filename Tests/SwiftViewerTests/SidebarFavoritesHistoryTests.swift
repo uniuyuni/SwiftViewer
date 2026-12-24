@@ -106,7 +106,10 @@ final class SidebarFavoritesHistoryTests: XCTestCase {
         let closed = SidebarPaneLayout.heights(available: 1000, panes: panes(collapsed: ["favorites", "history"]))
         XCTAssertEqual(closed, [260, 24, 692, 24], "閉じた枠は見出しだけ、空きはフォルダツリーへ")
         let treeClosed = SidebarPaneLayout.heights(available: 1000, panes: panes(collapsed: ["locations"]))
-        XCTAssertEqual(treeClosed, [736, 120, 24, 120], "フォルダツリーも閉じたら一番上の枠へ")
+        XCTAssertEqual(treeClosed, [260, 120, 24, 596], "フォルダツリーも閉じたら上に詰め、空きは一番下へ")
+        let allClosed = SidebarPaneLayout.heights(
+            available: 1000, panes: panes(collapsed: ["library", "favorites", "locations", "history"]))
+        XCTAssertEqual(allClosed, [24, 24, 24, 928], "全部閉じたら見出しが上から並ぶ")
     }
 
     func testShortWindowShrinksLowerPanesToTheirMinimum() {

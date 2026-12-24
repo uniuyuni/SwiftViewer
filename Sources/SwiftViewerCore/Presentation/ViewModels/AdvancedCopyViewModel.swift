@@ -16,28 +16,27 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     let sourceTree: FolderTreeModel
     let destinationTree: FolderTreeModel
     private var refreshObserver: NSObjectProtocol?
+    private var volumeObservers: [NSObjectProtocol] = []
+    private var keyWindowObserver: NSObjectProtocol?
+    /// 閉じている間にディスクの抜き差しがあった（次に前面へ出たときに根を読み直す）。
+    private var needsRootsReload = false
+    private let defaults: UserDefaults
+    private let rootsProvider: @Sendable () -> [FileItem]
 
     @Published var selectedSourceFolder: URL? {
         didSet {
-            // Immediate feedback
+            guard oldValue != selectedSourceFolder else { return }
             if let url = selectedSourceFolder {
-                // Only load if changed
-                if oldValue != url {
-                    loadFiles(from: url)
-                    UserDefaults.standard.set(url.path, forKey: "advancedCopySource")
-                }
-            } else {
-                isLoading = false
+                defaults.set(url.path, forKey: Self.sourceDefaultsKey)
             }
+            loadFiles()
         }
     }
     @Published var includeSubfolders: Bool = true {
         didSet {
             // コピー元のツリーの件数に、下位フォルダを含めた件数も「12 (340)」のように出す。
             sourceTree.includesSubfolderCounts = includeSubfolders
-            if let url = selectedSourceFolder {
-                loadFiles(from: url)
-            }
+            if selectedSourceFolder != nil { loadFiles() }
         }
     }
 
@@ -46,6 +45,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         didSet {
             fileIDs = files.map(\.id)
             allFileIDs = Set(fileIDs)
+            filesSignature &+= 1
         }
     }
     /// `files` の ID を同じ順に並べたもの（範囲選択で使う）。
@@ -63,7 +63,12 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     }
     /// カレント（キー操作と範囲選択の基準）。
     @Published var currentFileID: String?
-    @Published var isLoading: Bool = false
+    /// 一覧の読み込み・予定のフォルダ作り・既存ファイルの確認は別々に数える。一つの印を共有すると、
+    /// 予定を作っている間に選び直したコピー元が「読み込み中」とみなされて読まれない。
+    @Published private var isListing = false
+    @Published private var isPreviewing = false
+    @Published private var isCheckingExisting = false
+    var isLoading: Bool { isListing || isPreviewing || isCheckingExisting }
 
     /// コピーから外すファイル。範囲（⇧）の扱いは本体の一覧と同じ規則（`ListSelection`）。
     /// ただし普通のクリックも⌘クリックと同じく、押すたびに外す／戻すを切り替える
@@ -115,7 +120,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     @Published var selectedDestinationFolder: URL? {
         didSet {
             if let url = selectedDestinationFolder {
-                UserDefaults.standard.set(url.path, forKey: Self.destinationDefaultsKey)
+                defaults.set(url.path, forKey: Self.destinationDefaultsKey)
             }
             updatePreview()
         }
@@ -123,6 +128,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     /// 前回のコピー先。2.118 までは保存と読み出しのキーが食い違い（"advancedCopyDest" と
     /// "advancedCopyDestination"）、前回のコピー先が戻らなかった。保存されている方に揃える。
     static let destinationDefaultsKey = "advancedCopyDest"
+    static let sourceDefaultsKey = "advancedCopySource"
 
     // View Settings
     @Published var thumbnailSize: CGFloat = 100.0
@@ -130,11 +136,14 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     @Published var virtualFolders: [FileItem] = [] {
         didSet {
             destinationTree.setVirtualFolders(virtualFolders)
-            // 予定のフォルダ（日付フォルダ）が見えるよう、コピー先のフォルダを開いておく。
-            if !virtualFolders.isEmpty, let destination = selectedDestinationFolder {
-                destinationTree.reveal(destination, expandingTarget: true)
-            }
+            revealPlannedFolders()
         }
+    }
+
+    /// 予定のフォルダ（日付フォルダ）が見えるよう、コピー先のフォルダを開いておく。
+    private func revealPlannedFolders() {
+        guard !virtualFolders.isEmpty, let destination = selectedDestinationFolder else { return }
+        destinationTree.reveal(destination, expandingTarget: true)
     }
 
     // Maps a virtual folder URL to the set of source file IDs that would land in it.
@@ -169,18 +178,14 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
 
     // Options
     @Published var addToCatalog: Bool = false
-    @Published var selectedCatalog: Catalog? {
-        didSet {
-            if let url = selectedSourceFolder {
-                loadFiles(from: url)
-            }
-        }
-    }
+    @Published var selectedCatalog: Catalog?
     // Removed grayOutExisting in Round 5
+
+    private var checkTask: Task<Void, Never>?
 
     func unselectExistingFiles() {
         guard let dest = selectedDestinationFolder else { return }
-        isLoading = true
+        isCheckingExisting = true
         processingStage = "Checking existing files..."
 
         let selected = files.filter { selectedFileIDs.contains($0.id) }
@@ -188,10 +193,10 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         let split = splitEvents
         let gap = eventSplitGap
         let format = dateFormat
-        Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
+        checkTask?.cancel()
+        checkTask = Task.detached(priority: .userInitiated) { [weak self] in
             // コピーと同じ振り分けで行き先を決め、同じ名前のファイルがあれば外す。
-            let sources = await Self.planSources(selected, levels: levels, fast: false)
+            let sources = await Self.planSources(selected, readsExif: true)
             var toDeselect: Set<String> = []
             for group in AdvancedCopyPlanner.plan(
                 sources, levels: levels, splitEvents: split, gapMinutes: gap, dayFormat: format)
@@ -203,22 +208,20 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                 }
             }
             let idsToDeselect = toDeselect
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
                 self.selectedFileIDs.subtract(idsToDeselect)
-                self.isLoading = false
+                self.isCheckingExisting = false
                 self.statusMessage = "Deselected \(idsToDeselect.count) existing files."
             }
         }
     }
 
     /// 振り分けに使う日付とメタデータを読む。日付は撮影日時（EXIF）→ ファイルの作成日時の順。
-    /// `fast`（プレビューで 1000 件を超えるとき）はカメラ・レンズの段が無ければ EXIF を読まない。
-    nonisolated static func planSources(
-        _ files: [FileItem], levels: Set<AdvancedCopyPlanner.Level>, fast: Bool
-    ) async -> [AdvancedCopyPlanner.Source] {
-        let needsMetadata = levels.contains(where: \.needsMetadata)
+    /// `readsExif` が false なら EXIF を読まず、ファイルの日付だけにする（件数の多いプレビュー）。
+    nonisolated static func planSources(_ files: [FileItem], readsExif: Bool) async -> [AdvancedCopyPlanner.Source] {
         var exifData: [URL: ExifMetadata] = [:]
-        if !fast || needsMetadata {
+        if readsExif {
             let imageURLs = files.map(\.url).filter {
                 FileConstants.allowedImageExtensions.contains($0.pathExtension.lowercased())
             }
@@ -230,6 +233,28 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                 ?? (try? FileManager.default.attributesOfItem(atPath: file.url.path)[.creationDate] as? Date)
             return AdvancedCopyPlanner.Source(file: file, date: date, metadata: metadata)
         }
+    }
+
+    /// 今の一覧を読んだ結果（予定のフォルダ作り用）。コピー先やフォルダ分けの設定を変えても、一覧が同じなら読み直さない
+    /// （`ExifReader` のキャッシュは 4,000 件までで、それを超える一覧では毎回全部読み直しになる）。
+    /// コピーと既存の確認には使わない：読めなかった写真の再試行や、本体で書き換えたメタデータを反映するため。
+    struct SourceRead {
+        let signature: Int
+        let readsExif: Bool
+        let task: Task<[AdvancedCopyPlanner.Source], Never>
+    }
+    private(set) var sourceRead: SourceRead?
+
+    /// プレビュー用に今の一覧を読む。1000 件を超えるときは、カメラ・レンズの段が無ければ EXIF を読まない。
+    private func readSources(levels: Set<AdvancedCopyPlanner.Level>) -> Task<[AdvancedCopyPlanner.Source], Never> {
+        let readsExif = files.count <= 1000 || levels.contains(where: \.needsMetadata)
+        if let read = sourceRead, read.signature == filesSignature, read.readsExif || !readsExif { return read.task }
+        sourceRead?.task.cancel()
+        processingStage = readsExif ? "Reading Metadata (\(files.count))..." : "Generating Preview..."
+        let files = files
+        let task = Task.detached(priority: .userInitiated) { await Self.planSources(files, readsExif: readsExif) }
+        sourceRead = SourceRead(signature: filesSignature, readsExif: readsExif, task: task)
+        return task
     }
 
     /// ⌘A：1件でもコピーから外れていれば全件をコピーに入れ、全件入っていれば全件外す。
@@ -307,7 +332,14 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
     @Published var catalogs: [Catalog] = []
 
     /// `loadsFolders` が false なら、カタログとフォルダを読み込まない（テストで一覧だけを使うため）。
-    init(loadsFolders: Bool = true, defaults: UserDefaults = .standard) {
+    init(
+        loadsFolders: Bool = true, defaults: UserDefaults = .standard,
+        rootsProvider: @escaping @Sendable () -> [FileItem] = {
+            FileSystemService.shared.getRootFolders(calculateCounts: false)
+        }
+    ) {
+        self.defaults = defaults
+        self.rootsProvider = rootsProvider
         sourceTree = FolderTreeModel(defaults: defaults, defaultsKey: "advancedCopyExpandedSourceFolders")
         destinationTree = FolderTreeModel(defaults: defaults, defaultsKey: "advancedCopyExpandedDestinationFolders")
         super.init()
@@ -321,11 +353,36 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                 self?.destinationTree.reloadExpanded()
             }
         }
+        // カード・外付けディスクの抜き差しで、両方のツリーの根を読み直す（メイン画面と同じ）。
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            volumeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    // つないだ直後はボリュームの準備ができていないことがある。
+                    if name == NSWorkspace.didMountNotification { try? await Task.sleep(for: .seconds(1)) }
+                    await self?.volumesChanged()
+                }
+            })
+        }
+        keyWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let window = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self, self.needsRootsReload, let window, window === self.window else { return }
+                self.needsRootsReload = false
+                Task { await self.loadRootFolders() }
+            }
+        }
         if loadsFolders { refresh() }
     }
 
     deinit {
-        if let refreshObserver { NotificationCenter.default.removeObserver(refreshObserver) }
+        volumeObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        for observer in [refreshObserver, keyWindowObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     func refresh() {
@@ -355,92 +412,71 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         }
     }
 
-    // Caching
-    private var lastProcessedDestination: URL?
-    private var lastProcessedOptions: String = ""  // Composite key of options that affect structure
-    private var lastProcessedFilesSignature: Int = 0  // Bumped each time `files` is reloaded
+    /// 予定のフォルダを決めるものすべて。同じなら作り直さない。
+    private struct PreviewKey: Equatable {
+        var destination: URL
+        var levels: Set<AdvancedCopyPlanner.Level>
+        var splitEvents: Bool
+        var gap: Int
+        var dateFormat: String
+        var filesSignature: Int
+    }
+    /// `virtualFolders` を作ったときの条件。
+    private var shownPreview: PreviewKey?
 
     private var loadingTask: Task<Void, Never>?
-
     private var previewTask: Task<Void, Never>?
 
-    func updatePreview(force: Bool = false) {
-        guard let destination = selectedDestinationFolder else {
-            virtualFolders = []
-            virtualFolderFileMapping = [:]
-            return
-        }
-
-        Logger.shared.log(
-            "AdvancedCopyViewModel: updatePreview called. Files: \(files.count), Dest: \(destination.path)"
-        )
-
-        // Construct a unique key for the current options that affect folder structure
-        let levels = activeFolderLevels
-        let currentOptions =
-            "\(levels.map(\.rawValue).sorted())-\(splitEvents)-\(eventSplitGap)-\(dateFormat)"
-        let currentSignature = filesSignature
-
-        // Check cache (selection no longer affects the structure)
-        if !force && destination == lastProcessedDestination
-            && currentOptions == lastProcessedOptions
-            && currentSignature == lastProcessedFilesSignature
-        {
-            Logger.shared.log("AdvancedCopyViewModel: Using cached preview.")
-            return
-        }
-
-        guard !levels.isEmpty, !files.isEmpty else {
-            virtualFolders = []
-            virtualFolderFileMapping = [:]
-            self.lastProcessedDestination = destination
-            self.lastProcessedOptions = currentOptions
-            self.lastProcessedFilesSignature = currentSignature
-            return
-        }
-
-        isLoading = true
-        processingStage = "Generating Preview..."
+    private func cancelPreview() {
         previewTask?.cancel()
+        previewTask = nil
+        isPreviewing = false
+    }
 
-        // Capture values to avoid data race
-        let currentFiles = files
-        let currentDateFormat = dateFormat
-        let currentSplitEvents = splitEvents
-        let currentGap = eventSplitGap
+    func updatePreview() {
+        // 作りかけの古い予定が、後から今の予定を上書きしないようにする。
+        cancelPreview()
+        guard let destination = selectedDestinationFolder else {
+            shownPreview = nil
+            virtualFolders = []
+            virtualFolderFileMapping = [:]
+            return
+        }
 
-        previewTask = Task.detached(priority: .userInitiated) {
-            defer {
-                Task { @MainActor in
-                    if !Task.isCancelled { self.isLoading = false }
-                }
-            }
-            // 1000 件を超えるときは、カメラ・レンズの段が無ければ EXIF を読まずにファイルの日付で出す。
-            let fast = currentFiles.count > 1000
-            if !fast || levels.contains(where: \.needsMetadata) {
-                await MainActor.run { self.processingStage = "Reading Metadata (\(currentFiles.count))..." }
-            }
-            let sources = await Self.planSources(currentFiles, levels: levels, fast: fast)
+        let key = PreviewKey(
+            destination: destination, levels: activeFolderLevels, splitEvents: splitEvents, gap: eventSplitGap,
+            dateFormat: dateFormat, filesSignature: filesSignature)
+        if key == shownPreview {
+            // 予定は同じでも、コピー先やその上のフォルダが閉じられていれば開き直して見せる。
+            revealPlannedFolders()
+            return
+        }
+
+        guard !key.levels.isEmpty, !files.isEmpty else {
+            shownPreview = key
+            virtualFolders = []
+            virtualFolderFileMapping = [:]
+            return
+        }
+
+        isPreviewing = true
+        let read = readSources(levels: key.levels)
+        previewTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let sources = await read.value
             if Task.isCancelled { return }
             let groups = AdvancedCopyPlanner.plan(
-                sources, levels: levels, splitEvents: currentSplitEvents, gapMinutes: currentGap,
-                dayFormat: currentDateFormat)
-            if Task.isCancelled { return }
+                sources, levels: key.levels, splitEvents: key.splitEvents, gapMinutes: key.gap,
+                dayFormat: key.dateFormat)
             let (result, mapping) = Self.previewFolders(groups, destination: destination)
 
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                guard self.selectedDestinationFolder == destination else { return }
-
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                self.shownPreview = key
                 self.virtualFolders = result
                 self.virtualFolderFileMapping = mapping
-
-                self.lastProcessedDestination = destination
-                self.lastProcessedOptions = currentOptions
-                self.lastProcessedFilesSignature = currentSignature
+                self.isPreviewing = false
                 Logger.shared.log(
-                    "AdvancedCopyViewModel: Preview updated with \(mapping.count) destination folders."
-                )
+                    "AdvancedCopyViewModel: Preview updated with \(mapping.count) destination folders.")
             }
         }
     }
@@ -472,197 +508,112 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
         return (folders.values.sorted { $0.url.path < $1.url.path }, mapping)
     }
 
+    /// 一覧（`files`）が変わるたびに増える番号。
     private var filesSignature: Int = 0
+    private var rootsGeneration = 0
 
-    private let fileSystemService = FileSystemService.shared
-
+    /// 根（ボリュームと標準のフォルダ）を読み直す。選んでいるフォルダが無くなっていれば（ディスクを外した
+    /// など）選択を外し、選択が無ければ前回のフォルダに戻す。
     func loadRootFolders() async {
-        // Source: Volumes + Standard Folders
-        // Disable file counting for performance (Round 9 fix)
-        // FileSystemService methods are now nonisolated (synchronous)
-
-        // Move to background to avoid blocking main thread
-        let (sourceRoots, destRoots) = await Task.detached(priority: .userInitiated) {
-            // getRootFolders now includes volumes, so we don't need to call getMountedVolumes separately
-            let roots = FileSystemService.shared.getRootFolders(calculateCounts: false)
-            return (roots, roots)
+        rootsGeneration += 1
+        let generation = rootsGeneration
+        let provider = rootsProvider
+        let oldSource = selectedSourceFolder
+        let oldDestination = selectedDestinationFolder
+        // 2.128 までは前回のコピー元が無いと「/」を選んで保存していた。ディスク全体を読むことになるので戻さない。
+        let wantedSource = oldSource ?? savedFolder(Self.sourceDefaultsKey).flatMap { $0.path == "/" ? nil : $0 }
+        let wantedDestination = oldDestination ?? savedFolder(Self.destinationDefaultsKey)
+        let (roots, source, destination) = await Task.detached(priority: .userInitiated) {
+            let roots = provider()
+            return (roots, wantedSource.flatMap { Self.reachable($0, roots: roots) },
+                    wantedDestination.flatMap { Self.reachable($0, roots: roots) })
         }.value
+        // 後から始めた読み込みの方が新しい（抜き差しが続いたとき）。
+        guard generation == rootsGeneration else { return }
 
-        self.sourceRootFolders = sourceRoots
-        self.destinationRootFolders = destRoots
-
-        // Auto-select last mounted volume OR last used folder
-
-        // Auto-select last mounted volume OR last used folder
-        if let lastSource = UserDefaults.standard.string(forKey: "advancedCopySource") {
-            let url = URL(fileURLWithPath: lastSource)
-
-            // Validate if the path is on a currently mounted volume
-            var isValid = false
-            if url.path.hasPrefix("/Volumes/") {
-                // Check if the volume root exists in our detected volumes
-                // This prevents accessing stale/unmounted volumes which can hang or crash
-                let volumeName = url.pathComponents.count > 2 ? url.pathComponents[2] : ""
-                if !volumeName.isEmpty {
-                    let volumeRoot = URL(fileURLWithPath: "/Volumes/\(volumeName)")
-                    // sourceRoots contains volumes + standard folders.
-                    // We can check if the volume root is in sourceRoots
-                    if sourceRoots.contains(where: { $0.url.path == volumeRoot.path }) {
-                        // Volume is mounted, now check if directory exists
-                        var isDir: ObjCBool = false
-                        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                            && isDir.boolValue
-                        {
-                            isValid = true
-                        }
-                    } else {
-                        Logger.shared.log(
-                            "Last source volume '/Volumes/\(volumeName)' is not mounted. Resetting to default."
-                        )
-                    }
-                }
-            } else {
-                // Standard path (e.g. /Users/...)
-                var isDir: ObjCBool = false
-                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                    && isDir.boolValue
-                {
-                    isValid = true
-                }
-            }
-
-            if isValid {
-                self.selectedSourceFolder = url
-            } else if let firstRoot = sourceRoots.first {
-                self.selectedSourceFolder = firstRoot.url
-            }
-        } else if let firstRoot = sourceRoots.first {
-            self.selectedSourceFolder = firstRoot.url
-        }
-
-        if let lastDest = UserDefaults.standard.string(forKey: Self.destinationDefaultsKey) {
-            Logger.shared.log("AdvancedCopyViewModel: Loading last destination: \(lastDest)")
-            let url = URL(fileURLWithPath: lastDest)
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-                && isDir.boolValue
-            {
-                self.selectedDestinationFolder = url
-            } else {
-                self.destinationRootFolders = destRoots
-            }
-        } else {
-            self.destinationRootFolders = destRoots
-        }
-
-        if let lastSource = UserDefaults.standard.string(forKey: "advancedCopySource") {
-            Logger.shared.log("AdvancedCopyViewModel: Loading last source: \(lastSource)")
+        sourceRootFolders = roots
+        destinationRootFolders = roots
+        // 読んでいる間にユーザーが選び直していたら、そちらを残す。
+        if selectedSourceFolder == oldSource, source != oldSource { selectedSourceFolder = source }
+        if selectedDestinationFolder == oldDestination, destination != oldDestination {
+            selectedDestinationFolder = destination
         }
 
         // 選んでいるフォルダまで祖先を開き、行を選んで見える位置へ出す。
-        if let dest = self.selectedDestinationFolder {
-            destinationTree.reveal(dest, expandingTarget: !virtualFolders.isEmpty)
+        if let destination = selectedDestinationFolder {
+            destinationTree.reveal(destination, expandingTarget: !virtualFolders.isEmpty)
         }
-        if let source = self.selectedSourceFolder {
+        if let source = selectedSourceFolder {
             sourceTree.reveal(source)
         }
     }
 
-    func loadFiles(from url: URL) {
-        // Prevent redundant loading if already processing the same folder
-        if isLoading && selectedSourceFolder == url {
-            Logger.shared.log("AdvancedCopyViewModel: Already loading \(url.path), skipping.")
+    /// 閉じたウインドウは再利用のため残るので、見えない間はカードを読み始めない（取り出しの邪魔にもなる）。
+    private func volumesChanged() async {
+        if let window, !window.isVisible, !window.isMiniaturized {
+            needsRootsReload = true
+        } else {
+            await loadRootFolders()
+        }
+    }
+
+    private func savedFolder(_ key: String) -> URL? {
+        defaults.string(forKey: key).map { URL(fileURLWithPath: $0) }
+    }
+
+    /// 今あるフォルダなら `url`。外したボリュームのパスには触らない（応答が返らないことがあるため）。
+    nonisolated private static func reachable(_ url: URL, roots: [FileItem]) -> URL? {
+        let components = url.pathComponents
+        if components.count > 2, components[1] == "Volumes",
+           !roots.contains(where: { $0.url.path == "/Volumes/\(components[2])" }) { return nil }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+            ? url : nil
+    }
+
+    /// 選んでいるコピー元の一覧を読む。前の読み込みは取り消す。
+    private func loadFiles() {
+        loadingTask?.cancel()
+        loadingTask = nil
+        cancelPreview()
+        checkTask?.cancel()
+        isCheckingExisting = false
+        sourceRead?.task.cancel()
+        sourceRead = nil
+        files = []
+        currentFileID = nil
+
+        guard let url = selectedSourceFolder else {
+            isListing = false
+            selectedFileIDs = []
+            updatePreview()
             return
         }
 
-        // Cancel previous task
-        loadingTask?.cancel()
-
-        // Reset state immediately
-        self.isLoading = true
-        self.processingStage = "Listing Files..."
-        self.files = []
-        self.currentFileID = nil
-
-        // Capture values to avoid accessing MainActor properties from detached task
-        let recursive = self.includeSubfolders
-        // let grayOut = self.grayOutExisting // Removed
-        // let catalogID = self.selectedCatalog?.objectID // Unused
-
-        Logger.shared.log("DEBUG: AdvancedCopy loadFiles from \(url.path)")
+        isListing = true
+        processingStage = "Listing Files..."
+        let recursive = includeSubfolders
         loadingTask = Task.detached(priority: .userInitiated) { [weak self] in
-            // Background work
-            if Task.isCancelled { return }
-
-            do {
-                // 1. Get Files (Slow I/O)
-                // Use the captured 'recursive' value
-                // FileSystemService methods are now nonisolated (synchronous)
-                // Add timeout using Task.sleep
-                let allFiles: [FileItem]
-
-                allFiles = try await withThrowingTaskGroup(of: [FileItem].self) { group in
-                    group.addTask {
-                        // Skip metadata for performance
-                        return try FileSystemService.shared.getFiles(
-                            in: url, recursive: recursive, fetchMetadata: false)
-                    }
-
-                    group.addTask {
-                        try await Task.sleep(nanoseconds: 10 * 1_000_000_000)  // 10 seconds timeout
-                        Logger.shared.log("AdvancedCopyViewModel: loadFiles timed out.")
-                        throw CancellationError()
-                    }
-
-                    guard let result = try await group.next() else { return [] }
-                    group.cancelAll()
-                    return result
-                }
-
-                if Task.isCancelled { return }
-
-                // 2. Check duplicates (Core Data)
-                // mediaFiles is now allFiles since filtering is done in getFiles
-                let mediaFiles = allFiles
-
-                let processedFiles: [FileItem]
-
-                // 2. Check duplicates (Core Data) - Removed grayOut logic
-                processedFiles = mediaFiles
-
-                if Task.isCancelled { return }
-
-                // 3. Sort
-                let sortedFiles = FileSortService.sortFiles(
-                    processedFiles, by: .name, ascending: true)
-
-                // 4. Update UI
-                await MainActor.run { [weak self] in
-                    guard let self = self else { return }
-                    // Double check if we are still looking at the same folder
-                    guard self.selectedSourceFolder == url else { return }
-
-                    self.files = sortedFiles
-                    self.currentFileID = nil
-                    self.filesSignature &+= 1
-                    // Auto-select all files by default
-                    self.selectedFileIDs = Set(sortedFiles.map { $0.id })
-                    self.isLoading = false
-
-                    // Force preview update AFTER state is settled
-                    // We dispatch this asynchronously to allow the current layout pass (grid update) to complete first
-                    Task { @MainActor in
-                        self.updatePreview(force: true)
-                    }
-                }
-            } catch {
-                if !Task.isCancelled {
+            let result = Result {
+                FileSortService.sortFiles(
+                    try FileSystemService.shared.getFiles(in: url, recursive: recursive, fetchMetadata: false),
+                    by: .name, ascending: true)
+            }
+            await MainActor.run { [weak self] in
+                // 取り消された読み込みは途中までの一覧を返すので使わない。
+                guard let self, !Task.isCancelled else { return }
+                self.isListing = false
+                switch result {
+                case .success(let files):
+                    self.files = files
+                    // 読み込み直後は全件をコピーする。
+                    self.selectedFileIDs = Set(files.map(\.id))
+                case .failure(let error):
                     Logger.shared.log("Error loading files: \(error)")
-                    await MainActor.run { [weak self] in
-                        guard let self = self else { return }
-                        self.isLoading = false
-                    }
+                    self.selectedFileIDs = []
+                    self.statusMessage = "Could not read the source folder: \(error.localizedDescription)"
                 }
+                self.updatePreview()
             }
         }
     }
@@ -682,7 +633,7 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
 
         isCopying = true
         copyProgress = 0.0
-        statusMessage = "Copying \(filesToCopy.count) items..."
+        statusMessage = "Preparing to copy \(filesToCopy.count) items..."
 
         // Capture values for detached task
         let levels = self.activeFolderLevels
@@ -704,13 +655,13 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                 events = [("", filesToCopy)]
             } else {
                 await MainActor.run { self.statusMessage = "Reading Metadata (\(filesToCopy.count))..." }
-                let sources = await Self.planSources(filesToCopy, levels: levels, fast: false)
-                await MainActor.run { self.statusMessage = "Analyzing dates..." }
+                let sources = await Self.planSources(filesToCopy, readsExif: true)
                 events = AdvancedCopyPlanner.plan(
                     sources, levels: levels, splitEvents: splitEvents, gapMinutes: eventSplitGap,
                     dayFormat: dayFormat)
             }
 
+            await MainActor.run { self.statusMessage = "Copying 0 of \(filesToCopy.count)..." }
             var skipped = 0
             var failures: [String] = []
             for event in events {
@@ -741,7 +692,11 @@ class AdvancedCopyViewModel: NSObject, ObservableObject {
                     let now = Date()
                     if now.timeIntervalSince(lastUpdate) > 0.1 || current == total {
                         let progress = current / total
-                        await MainActor.run { self.copyProgress = progress }
+                        let done = Int(current)
+                        await MainActor.run {
+                            self.copyProgress = progress
+                            self.statusMessage = "Copying \(done) of \(filesToCopy.count)..."
+                        }
                         lastUpdate = now
                     }
                 }

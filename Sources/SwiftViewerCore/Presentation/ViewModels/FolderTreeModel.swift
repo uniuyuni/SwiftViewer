@@ -479,7 +479,14 @@ final class FolderTreeModel {
     @discardableResult
     func reveal(_ url: URL, expandingTarget: Bool = false) -> Task<FolderNode?, Never> {
         let path = url.standardizedFileURL.path
-        if let selected = selectedNode, selected.url.path == path {
+        if let selected = selectedNode, selected.url.path == path, isAttached(selected) {
+            if expandingTarget {
+                // 上のフォルダが閉じられていると、予定のフォルダが見えない。
+                var ancestors: [FolderNode] = []
+                var node = selected
+                while let parent = node.parent { ancestors.append(parent); node = parent }
+                ancestors.reversed().forEach(expand)
+            }
             onChange?(.select(selected))
             if expandingTarget { expand(selected) }
             return Task { selected }
@@ -517,6 +524,16 @@ final class FolderTreeModel {
             if expandingTarget { expand(node) }
             return node
         }
+    }
+
+    /// 今のツリーにつながっているノードか（読み直しで消えて作り直されたフォルダの、古いノードではないか）。
+    private func isAttached(_ node: FolderNode) -> Bool {
+        var node = node
+        while let parent = node.parent {
+            guard parent.children.contains(where: { $0 === node }) else { return false }
+            node = parent
+        }
+        return roots.contains { $0 === node }
     }
 
     private func expand(_ node: FolderNode) {

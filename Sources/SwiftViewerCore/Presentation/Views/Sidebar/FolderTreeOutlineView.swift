@@ -174,6 +174,8 @@ final class FolderCellView: NSTableCellView {
 final class FolderOutlineView: NSOutlineView {
     var menuProvider: ((FolderNode) -> NSMenu?)?
     var onDragLeft: (() -> Void)?
+    /// 2 度押しの 1 回目を押したときに開いていたか（詳細コピーでは 1 回目でコピー先が開くため）。
+    private(set) var wasExpandedOnFirstClick = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -194,6 +196,10 @@ final class FolderOutlineView: NSOutlineView {
     /// 開閉印は 1 回押しの部品。2 度押しの 2 回目は無視して、閉じ直したり別の操作にならないようにする。
     override func mouseDown(with event: NSEvent) {
         if event.clickCount > 1, isOnDisclosure(event) { return }
+        if event.clickCount == 1 {
+            let item = item(atRow: row(at: convert(event.locationInWindow, from: nil)))
+            wasExpandedOnFirstClick = item.map { isItemExpanded($0) } ?? false
+        }
         super.mouseDown(with: event)
     }
 
@@ -539,7 +545,7 @@ struct FolderTreeOutlineView: NSViewRepresentable {
             let row = outline.clickedRow
             guard row >= 0, let node = outline.item(atRow: row) as? FolderNode,
                   model.isExpandable(node) else { return }
-            if outline.isItemExpanded(node) { outline.collapseItem(node) } else { outline.expandItem(node) }
+            if outline.wasExpandedOnFirstClick { outline.collapseItem(node) } else { outline.expandItem(node) }
         }
 
         // MARK: ドラッグ元

@@ -17,12 +17,13 @@ struct SidebarPaneLayout {
         var isFlexible = false
     }
 
-    /// 残りを受け取る枠：開いている `isFlexible` の枠。無ければ一番上の枠。
+    /// 残りを受け取る枠：開いている `isFlexible` の枠。無ければ一番下の枠（枠を上に詰め、空きを下に残す）。
     static func flexibleIndex(_ panes: [Pane]) -> Int {
-        panes.firstIndex { $0.isFlexible && !$0.isCollapsed } ?? 0
+        panes.firstIndex { $0.isFlexible && !$0.isCollapsed } ?? panes.count - 1
     }
 
-    /// 枠ごとの高さ（境目の太さは除いた `available` を配る）。閉じた枠は見出しの高さ。
+    /// 枠ごとの高さ（境目の太さは除いた `available` を配る）。閉じた枠は見出しの高さ
+    /// （一番下の枠が残りを受け取るときは、見出しの下が空きになる）。
     /// 足りないときは、残りを受け取る枠が最小になるまで、下の枠から順に最小の高さまで縮める。
     static func heights(available: CGFloat, panes: [Pane]) -> [CGFloat] {
         guard !panes.isEmpty else { return [] }
@@ -237,7 +238,9 @@ struct SidebarPaneStack: NSViewRepresentable {
             guard let (upper, lower) = SidebarPaneLayout.drag(
                 divider: dividerIndex, proposedUpper: proposedFromTop - top, heights: heights, panes: panes)
             else { return splitView.isFlipped ? current : splitView.bounds.height - current }
-            for (index, height) in [(dividerIndex, upper), (dividerIndex + 1, lower)] {
+            // 残りを受け取る枠の高さは空きで決まるので覚えない（覚えると、フォルダツリーを開いたときに場所を取る）。
+            for (index, height) in [(dividerIndex, upper), (dividerIndex + 1, lower)]
+            where index != SidebarPaneLayout.flexibleIndex(panes) {
                 panes[index].preferredHeight = height
                 defaults.set(Double(height), forKey: Self.heightKey(panes[index].id))
             }

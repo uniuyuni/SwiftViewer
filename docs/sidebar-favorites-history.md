@@ -135,7 +135,7 @@
 ## 13. 実装との差（2.121、2.122 で更新）
 
 - 2.122 から Collections・Catalogs・Photos もそれぞれ独立した枠（中身は List、`SidebarListPane`）。6 つの枠すべてが同じ見出し（三角を常に出し、どこを押しても開閉、少し暗い帯）で開閉し、開いている枠どうしの境目で高さを変えられる。Collections の枠はカタログモードで Photos モードでないときだけ出す（枠が増減したら NSSplitView の中身を作り直す）。開閉の状態はまとめて `UserDefaults` の `sidebarCollapsedPanes`、高さは枠ごとに `SidebarPaneHeight.<id>`。
-- 残りの高さを受け取るのは Locations（閉じていれば一番上の枠）。2.121 の `SidebarPaneHeight.library` と 2.120 までの `SidebarFolderTreeHeight` からの移行は 2.122 でやめた（一番上の枠が変わったため。初回は既定の高さ）。
+- 残りの高さを受け取るのは Locations。閉じていれば枠を上に詰め、空きは一番下に残す（2.129。それまでは一番上の枠が受け取り、閉じた枠が下に寄っていた）。2.121 の `SidebarPaneHeight.library` と 2.120 までの `SidebarFolderTreeHeight` からの移行は 2.122 でやめた（一番上の枠が変わったため。初回は既定の高さ）。
 - NSSplitView の子の frame を自分で動かしたあとは `needsLayout` を立てる。`needsDisplay` だけでは古い位置に境目の線が残る（プレビューの左右分割 `PersistentSplitView` も同じ）。
 - 閉じた枠の中のツリーは画面から外す（開き直すと作り直す。開いた状態・選択はモデルが持つので戻る）。
 - 行の間へのドロップは、ドラッグ元が許す操作（.link → .generic → .copy の順）で受ける。ツリーの行からのドラッグは .link を許さないため。
